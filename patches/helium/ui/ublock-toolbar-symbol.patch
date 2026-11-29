@@ -1,0 +1,295 @@
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -11,6 +11,7 @@
+ #include <cmath>
+ 
+ #include "base/apple/foundation_util.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+@@ -22,8 +23,10 @@
+ #include "chrome/browser/ui/views/helium/native_download_progress.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_frame_separator.h"
++#include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
++#include "skia/ext/skia_utils_mac.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_manager.h"
+@@ -920,6 +923,59 @@
+   return NativeToolbarSymbolForName(name.UTF8String, size, color);
+ }
+ 
++gfx::ImageSkia NativeUBlockToolbarIcon(bool filtering,
++                                       const std::string& count,
++                                       const gfx::Size& size,
++                                       SkColor color) {
++  NSColor* ink = skia::SkColorToSRGBNSColor(color);
++  // Tint the SF mask once, using the same renderer as adjacent toolbar buttons.
++  // The slash symbol positions the shared outline lower and to the right.
++  constexpr NSPoint kSlashAlignment = {-0.3125, 0.625};
++  // uBlock abbreviates thousands and millions (for example, ">1k" and "1M").
++  const bool show_number = filtering && !count.empty() && count.size() <= 2 &&
++                           count.find_first_not_of("0123456789") == std::string::npos;
++  const char* symbol = "shield";
++  if (!filtering) {
++    symbol = "shield.slash";
++  } else if (!count.empty() && !show_number) {
++    symbol = "exclamationmark.shield";
++  }
++  NSImage* shield = gfx::NSImageFromImageSkia(RenderToolbarSymbol(
++      symbol, std::min(size.width(), size.height()), color, 16,
++      filtering ? NSZeroPoint : kSlashAlignment));
++  NSString* text = show_number ? base::SysUTF8ToNSString(count) : nil;
++  NSImage* image = [NSImage
++       imageWithSize:NSMakeSize(size.width(), size.height())
++             flipped:NO
++      drawingHandler:^BOOL(NSRect bounds) {
++        NSSize glyph = shield.size;
++        [shield drawInRect:NSMakeRect(NSMidX(bounds) - glyph.width / 2,
++                                      NSMidY(bounds) - glyph.height / 2,
++                                      glyph.width, glyph.height)];
++        if (text.length == 0) {
++          return YES;
++        }
++        NSDictionary* attributes = @{
++          NSFontAttributeName : [NSFont boldSystemFontOfSize:7],
++          NSForegroundColorAttributeName : ink,
++        };
++        const NSSize label = [text sizeWithAttributes:attributes];
++        // Keep two-digit counts inside the shield's side strokes.
++        constexpr CGFloat kInnerWidth = 9;
++        const CGFloat scale = MIN(1, kInnerWidth / label.width);
++        [NSGraphicsContext saveGraphicsState];
++        NSAffineTransform* transform = [NSAffineTransform transform];
++        [transform translateXBy:NSMidX(bounds) - 0.25 yBy:NSMidY(bounds) + 0.5];
++        [transform scaleBy:scale];
++        [transform concat];
++        [text drawAtPoint:NSMakePoint(-label.width / 2, -label.height / 2)
++            withAttributes:attributes];
++        [NSGraphicsContext restoreGraphicsState];
++        return YES;
++      }];
++  return gfx::ImageSkiaFromNSImage(image);
++}
++
+ SkColor NativeTabCaptureColor(const views::View* view) {
+   NSView* native = view->GetWidget()->GetNativeView().GetNativeNSView();
+   __block SkColor result = SK_ColorRED;
+--- /dev/null
++++ b/chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_TOOLBAR_ICON_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_TOOLBAR_ICON_H_
++
++#include <string>
++
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/image/image_skia.h"
++
++namespace helium {
++gfx::ImageSkia NativeUBlockToolbarIcon(bool filtering,
++                                       const std::string& count,
++                                       const gfx::Size& size,
++                                       SkColor color);
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_TOOLBAR_ICON_H_
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
+@@ -48,6 +48,60 @@
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/mouse_constants.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_foreground_color.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/extension_action.h"
++#include "extensions/browser/extension_action_manager.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/common/manifest.h"
++
++namespace {
++
++ui::ImageModel GetUBlockToolbarIcon(base::WeakPtr<ToolbarActionView> view,
++                                    content::WebContents* contents,
++                                    int tab_id,
++                                    const std::string& id,
++                                    const gfx::Size& size) {
++  auto* context = contents->GetBrowserContext();
++  const auto* extension =
++      extensions::ExtensionRegistry::Get(context)->enabled_extensions().GetByID(
++          id);
++  const auto* action = extension
++                           ? extensions::ExtensionActionManager::Get(context)
++                                 ->GetExtensionAction(*extension)
++                           : nullptr;
++  if (!action) {
++    return {};
++  }
++  const std::string badge = action->GetDisplayBadgeText(tab_id);
++  // Preserve uBlock's warning artwork and yellow badge during startup.
++  if (badge == "!") {
++    return {};
++  }
++  // Bundled uBlock writes "(off)" into the tab title when filtering is paused,
++  // even when its user has turned off display of the numeric badge.
++  const bool filtering = !action->GetTitle(tab_id).ends_with(" (off)");
++  return ui::ImageModel::FromImageGenerator(
++      base::BindRepeating(
++          [](base::WeakPtr<ToolbarActionView> view, bool filtering,
++             const std::string& badge, gfx::Size size,
++             const ui::ColorProvider* colors) {
++            if (!view || !colors) {
++              return gfx::ImageSkia();
++            }
++            return helium::NativeUBlockToolbarIcon(
++                filtering, badge, size,
++                GetToolbarForegroundColor(view.get(), view->GetVisualState()));
++          },
++          view, filtering, badge, size),
++      size);
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_MAC)
++
+ class ToolbarActionView::ContextMenuObserver
+     : public ExtensionContextMenuController::Observer {
+  public:
+@@ -205,11 +259,22 @@
+ void ToolbarActionView::UpdateState() {
+   content::WebContents* web_contents = delegate_->GetCurrentWebContents();
+   GetViewAccessibility().SetName(view_model_->GetAccessibleName(web_contents));
+-  if (!sessions::SessionTabHelper::IdForTab(web_contents).is_valid()) {
++  const auto tab_id = sessions::SessionTabHelper::IdForTab(web_contents);
++  if (!tab_id.is_valid()) {
+     return;
+   }
+ 
+-  ui::ImageModel icon = view_model_->GetIcon(web_contents, GetPreferredSize());
++  ui::ImageModel icon;
++#if BUILDFLAG(IS_MAC)
++  if (extensions::Manifest::IsUBlockComponent(view_model_->GetId())) {
++    icon = GetUBlockToolbarIcon(weak_factory_.GetWeakPtr(), web_contents,
++                                tab_id.id(), view_model_->GetId(),
++                                GetPreferredSize());
++  }
++#endif
++  if (icon.IsEmpty()) {
++    icon = view_model_->GetIcon(web_contents, GetPreferredSize());
++  }
+   if (!icon.IsEmpty()) {
+     SetImageModel(views::Button::STATE_NORMAL, icon);
+     SetImageModel(views::Button::STATE_DISABLED,
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -4,8 +4,6 @@
+ 
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ 
+-#include "ui/gfx/image/image_skia_operations.h"
+-
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -29,6 +27,7 @@
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_foreground_color.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
+ #include "components/user_education/common/user_education_class_properties.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -48,6 +47,7 @@
+ #include "ui/display/screen.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/image/image_skia_operations.h"
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/views/animation/ink_drop.h"
+@@ -275,39 +275,46 @@
+   SetLabelSideSpacing(highlight_radius / 2);
+ }
+ 
+-SkColor ToolbarButton::GetForegroundColor(ButtonState state) const {
+-  if (helium::IsFloatingToolbarControl(this)) {
+-    const auto role = state == STATE_DISABLED
+-        ? helium::NativeGlassColorRole::kDisabledLabel
++SkColor GetToolbarForegroundColor(const views::View* view,
++                                  views::Button::ButtonState state,
++                                  bool has_promo) {
++  using enum views::Button::ButtonState;
++  if (helium::IsFloatingToolbarControl(view)) {
++    const auto role =
++        state == STATE_DISABLED  ? helium::NativeGlassColorRole::kDisabledLabel
+         : state == STATE_PRESSED ? helium::NativeGlassColorRole::kToolbarPressed
+         : state == STATE_HOVERED ? helium::NativeGlassColorRole::kToolbarHover
+                                  : helium::NativeGlassColorRole::kToolbarLabel;
+-    if (auto color = helium::NativeGlassColor(this, role)) {
++    if (auto color = helium::NativeGlassColor(view, role)) {
+       return *color;
+     }
+   }
+   if (auto color =
+-          helium::NativeGlassControlColor(this, state != STATE_DISABLED)) {
++          helium::NativeGlassControlColor(view, state != STATE_DISABLED)) {
+     return *color;
+   }
+-  const auto* color_provider = GetColorProvider();
+-  if (has_in_product_help_promo_) {
++  const auto* color_provider = view->GetColorProvider();
++  if (has_promo) {
+     return color_provider->GetColor(kColorToolbarFeaturePromoHighlight);
+   }
+   switch (state) {
+-    case ButtonState::STATE_HOVERED:
++    case STATE_HOVERED:
+       return color_provider->GetColor(kColorToolbarButtonIconHovered);
+-    case ButtonState::STATE_PRESSED:
++    case STATE_PRESSED:
+       return color_provider->GetColor(kColorToolbarButtonIconPressed);
+-    case ButtonState::STATE_DISABLED:
++    case STATE_DISABLED:
+       return color_provider->GetColor(kColorToolbarButtonIconInactive);
+-    case ButtonState::STATE_NORMAL:
++    case STATE_NORMAL:
+       return color_provider->GetColor(kColorToolbarButtonIcon);
+     default:
+       NOTREACHED();
+   }
+ }
+ 
++SkColor ToolbarButton::GetForegroundColor(ButtonState state) const {
++  return GetToolbarForegroundColor(this, state, has_in_product_help_promo_);
++}
++
+ void ToolbarButton::UpdateIconsWithColors(const gfx::VectorIcon& icon,
+                                           SkColor normal_color,
+                                           SkColor hovered_color,
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/toolbar_foreground_color.h
+@@ -0,0 +1,14 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_TOOLBAR_FOREGROUND_COLOR_H_
++#define CHROME_BROWSER_UI_VIEWS_TOOLBAR_TOOLBAR_FOREGROUND_COLOR_H_
++
++#include "ui/views/controls/button/button.h"
++
++SkColor GetToolbarForegroundColor(const views::View* view,
++                                  views::Button::ButtonState state,
++                                  bool has_promo = false);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_TOOLBAR_FOREGROUND_COLOR_H_
