@@ -1,0 +1,2642 @@
+--- src.orig/chrome/browser/ui/views/extensions/extension_context_menu_controller.cc
++++ src/chrome/browser/ui/views/extensions/extension_context_menu_controller.cc
+@@ -48,6 +48,17 @@
+ 
+   views::Widget* const parent = source->GetWidget();
+ 
++#if BUILDFLAG(IS_MAC)
++  // A model-backed context menu uses AppKit's NSMenu runner on macOS.
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model, run_types,
++      base::BindRepeating(&ExtensionContextMenuController::OnMenuClosed,
++                          base::Unretained(this)));
++  chrome_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(parent);
++  observer_->OnContextMenuShown();
++  menu_runner_->RunMenuAt(parent, nullptr, gfx::Rect(point, gfx::Size(1, 1)),
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++#else
+   // Unretained() is safe here as ToolbarActionView will always outlive the
+   // menu. Any action that would lead to the deletion of |this| first triggers
+   // the closing of the menu through lost capture.
+@@ -68,6 +79,7 @@
+           views::Button::AsButton(source)->button_controller()),
+       source->GetAnchorBoundsInScreen(), views::MenuAnchorPosition::kTopLeft,
+       source_type);
++#endif
+ }
+ 
+ bool ExtensionContextMenuController::IsMenuRunning() const {
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_item_view.h"
+ 
+ #include <memory>
+@@ -44,15 +45,56 @@
+ #include "ui/views/vector_icons.h"
+ #include "ui/views/view_class_properties.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/image/image_skia_operations.h"
++#include "ui/views/background.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include "ui/accessibility/ax_mode.h"
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ namespace {
+ 
+ constexpr int EXTENSION_CONTEXT_MENU = 13;
+ constexpr int EXTENSION_PINNING = 14;
+ 
++#if BUILDFLAG(IS_MAC)
++void SetSymbol(HoverButton* button, const char* symbol,
++               ui::ColorId disabled_color) {
++  constexpr int kCanvasSize = 20;
++  auto image = [symbol](ui::ColorId tint, bool dimmed) {
++    return ui::ImageModel::FromImageGenerator(
++        base::BindRepeating(
++            [](const char* name, ui::ColorId tint, bool dimmed,
++               const ui::ColorProvider* colors) {
++              auto image = helium::NativeToolbarSymbolForName(
++                  name, kCanvasSize, colors->GetColor(tint),
++                  helium::kNativeDownloadSymbolPointSize);
++              return dimmed ? gfx::ImageSkiaOperations::CreateTransparentImage(
++                                  image, 0.7)
++                            : image;
++            },
++            symbol, tint, dimmed),
++        gfx::Size(kCanvasSize, kCanvasSize));
++  };
++  const auto active = image(ui::kColorLabelForeground, false);
++  button->SetImageModel(views::Button::STATE_NORMAL,
++                        image(ui::kColorLabelForeground, true));
++  button->SetImageModel(views::Button::STATE_HOVERED, active);
++  button->SetImageModel(views::Button::STATE_PRESSED, active);
++  button->SetImageModel(views::Button::STATE_DISABLED,
++                        image(disabled_color, false));
++}
++#endif
++
+ std::u16string GetPinButtonTooltip(bool is_force_pinned, bool is_pinned) {
+   int tooltip_id = IDS_EXTENSIONS_PIN_TO_TOOLBAR;
+   if (is_force_pinned) {
+@@ -85,6 +127,10 @@
+  public:
+   using HoverButton::HoverButton;
+ 
++#if BUILDFLAG(IS_MAC)
++  helium::popover_row::ActionTarget target{*this};
++#endif
++
+   void StateChanged(views::Button::ButtonState old_state) override {
+     views::LabelButton::StateChanged(old_state);
+ 
+@@ -195,10 +241,125 @@
+   std::move(builder).BuildChildren();
+ 
+   SetupContextMenuButton();
++#if BUILDFLAG(IS_MAC)
++  SetSymbol(context_menu_button_, "ellipsis", kColorExtensionMenuIconDisabled);
++  SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
++  SetMinimumCrossAxisSize(helium::popover_row::kSingleLineHeight);
++  SetBorder(views::CreateEmptyBorder(
++      gfx::Insets::TLBR(0, helium::popover_row::kLeadingInset, 0, 2)));
++  primary_action_button_->SetProperty(views::kCrossAxisAlignmentKey,
++                                      views::LayoutAlignment::kStretch);
++  set_context_menu_controller(context_menu_controller_.get());
++  for (views::View* child : children()) {
++    auto* button = views::Button::AsButton(child);
++    button->SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON);
++    child->set_context_menu_controller(context_menu_controller_.get());
++    if (child != primary_action_button_) {
++      // Keep keyboard navigation and layout stable while the artwork is hidden.
++      button->SetBorder(nullptr);
++      const int size = helium::kNativeDownloadButtonSize;
++      // FlexLayout clamps negative margins. Reserve the non-overlapping width
++      // here, then extend the paired controls into their shared edge in Layout.
++      using helium::popover_row::SharedEdge;
++      SharedEdge edge = SharedEdge::kNone;
++      if (pin_button_) {
++        edge = button == context_menu_button_ ? SharedEdge::kLeading
++                                              : SharedEdge::kTrailing;
++      }
++      const auto margins = static_cast<ExtensionsMenuHoverButton*>(button)->target.SetEdge(edge);
++      button->SetPreferredSize(gfx::Size(size + std::min(0, margins.left()) +
++                                         std::min(0, margins.right()), size));
++      button->SetProperty(views::kMarginsKey,
++                          gfx::Insets::TLBR(0, std::max(0, margins.left()), 0, 0));
++      button->SetAnimateOnStateChange(false);
++      static_cast<HoverButton*>(button)->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++      helium::ConfigureNativePopoverHighlight(*child, /*is_icon_button=*/true);
++      child->SetPaintToLayer();
++      child->layer()->SetFillsBoundsOpaquely(false);
++      child->layer()->SetOpacity(0);
++      action_subscriptions_.push_back(button->AddStateChangedCallback(
++          base::BindRepeating(&ExtensionMenuItemView::OnActionStateChanged,
++                              base::Unretained(this))));
++    }
++  }
++#endif
+ }
+ 
+ ExtensionMenuItemView::~ExtensionMenuItemView() = default;
+ 
++#if BUILDFLAG(IS_MAC)
++void ExtensionMenuItemView::Layout(PassKey) {
++  LayoutSuperclass<views::FlexLayoutView>(this);
++  if (!pin_button_) {
++    return;
++  }
++  const int size = helium::kNativeDownloadButtonSize;
++  const int overlap = 2 * helium::popover_row::kSharedActionEdge;
++  const int end = GetContentsBounds().right();
++  context_menu_button_->SetBounds(end - size, context_menu_button_->y(), size, size);
++  pin_button_->SetBounds(end - 2 * size + overlap, pin_button_->y(), size, size);
++}
++
++void ExtensionMenuItemView::AddedToWidget() {
++  if (auto* focus = GetFocusManager()) {
++    focus->AddFocusChangeListener(this);
++  }
++}
++
++void ExtensionMenuItemView::RemovedFromWidget() {
++  if (auto* focus = GetFocusManager()) {
++    focus->RemoveFocusChangeListener(this);
++  }
++}
++
++void ExtensionMenuItemView::OnMouseEntered(const ui::MouseEvent& event) {
++  UpdateHighlight(true, GetFocusManager()->GetFocusedView());
++}
++
++void ExtensionMenuItemView::OnMouseExited(const ui::MouseEvent& event) {
++  UpdateHighlight(false, GetFocusManager()->GetFocusedView());
++}
++
++void ExtensionMenuItemView::OnDidChangeFocus(views::View*, views::View* now) {
++  UpdateHighlight(IsMouseHovered(), now);
++}
++
++void ExtensionMenuItemView::OnActionStateChanged() {
++  if (auto* focus = GetFocusManager()) {
++    UpdateHighlight(IsMouseHovered(), focus->GetFocusedView());
++  }
++}
++
++void ExtensionMenuItemView::UpdateHighlight(bool hovered, views::View* focused) {
++  const bool show_actions = hovered || Contains(focused);
++  bool action_highlighted = false;
++  for (auto* button : {pin_button_.get(), context_menu_button_.get()}) {
++    if (!button) {
++      continue;
++    }
++    button->layer()->SetOpacity(show_actions ? 1 : 0);
++    action_highlighted |= button == focused ||
++                          button->GetState() == views::Button::STATE_HOVERED ||
++                          button->GetState() == views::Button::STATE_PRESSED;
++  }
++  const bool highlighted = (primary_action_button_->HasFocus() ||
++                            (hovered && primary_action_button_->GetEnabled())) &&
++                           !action_highlighted;
++  if (highlighted != (background() != nullptr)) {
++    SetBackground(highlighted ? views::CreateRoundedRectBackground(
++                                    kColorHoverButtonBackgroundHovered,
++                                    gfx::RoundedCornersF(
++                                        helium::kNativePopoverRowCornerRadius),
++                                    gfx::Insets::VH(1, 0))
++                              : nullptr);
++  }
++}
++#endif
++
++void ExtensionMenuItemView::UpdatePrimaryAction() {
++  primary_action_button_->UpdateState();
++}
++
+ void ExtensionMenuItemView::UpdatePinButton(bool is_force_pinned,
+                                             bool is_pinned) {
+   if (!pin_button_) {
+@@ -214,6 +375,12 @@
+                           !browser_->GetProfile()->IsOffTheRecord());
+ 
+   // Update the icon based on whether the extension is pinned.
++  const ui::ColorId disabled_icon_color_id =
++      is_pinned ? kColorExtensionMenuPinButtonIconDisabled
++                : kColorExtensionMenuIconDisabled;
++#if BUILDFLAG(IS_MAC)
++  SetSymbol(pin_button_, is_pinned ? "pin.slash" : "pin", disabled_icon_color_id);
++#else
+   const gfx::VectorIcon& icon =
+       is_pinned
+           ? features::IsRoundedIconsEnabled() ? kKeepOffIcon : kKeepOffOldIcon
+@@ -221,18 +388,15 @@
+                                           : kKeepOldIcon;
+   const ui::ColorId icon_color_id =
+       is_pinned ? kColorExtensionMenuPinButtonIcon : kColorExtensionMenuIcon;
+-  const ui::ColorId disabled_icon_color_id =
+-      is_pinned ? kColorExtensionMenuPinButtonIconDisabled
+-                : kColorExtensionMenuIconDisabled;
+   const int icon_size = ChromeLayoutProvider::Get()->GetDistanceMetric(
+       DISTANCE_EXTENSIONS_MENU_BUTTON_ICON_SIZE);
+-
+   pin_button_->SetImageModel(
+       views::Button::STATE_NORMAL,
+       ui::ImageModel::FromVectorIcon(icon, icon_color_id, icon_size));
+   pin_button_->SetImageModel(
+       views::Button::STATE_DISABLED,
+       ui::ImageModel::FromVectorIcon(icon, disabled_icon_color_id, icon_size));
++#endif
+ }
+ 
+ void ExtensionMenuItemView::SetupContextMenuButton() {
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
++++ src/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
+@@ -12,6 +12,9 @@
+ #include "chrome/browser/ui/views/extensions/extension_context_menu_controller.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/controls/button/button.h"
++#if BUILDFLAG(IS_MAC)
++#include "ui/views/focus/focus_manager.h"
++#endif
+ #include "ui/views/layout/flex_layout_view.h"
+ #include "ui/views/metadata/view_factory.h"
+ 
+@@ -26,6 +29,9 @@
+ // information about the extension, a button to pin the extension to the toolbar
+ // and a button for accessing the associated context menu.
+ class ExtensionMenuItemView : public views::FlexLayoutView,
++#if BUILDFLAG(IS_MAC)
++                              public views::FocusChangeListener,
++#endif
+                               public ExtensionContextMenuController::Observer {
+   METADATA_HEADER(ExtensionMenuItemView, views::FlexLayoutView)
+ 
+@@ -37,6 +43,8 @@
+   ExtensionMenuItemView& operator=(const ExtensionMenuItemView&) = delete;
+   ~ExtensionMenuItemView() override;
+ 
++  void UpdatePrimaryAction();
++
+   // Updates the pin button.
+   void UpdatePinButton(bool is_force_pinned, bool is_pinned);
+ 
+@@ -49,6 +57,17 @@
+   HoverButton* pin_button_for_testing();
+ 
+  private:
++#if BUILDFLAG(IS_MAC)
++  void Layout(PassKey) override;
++  void AddedToWidget() override;
++  void RemovedFromWidget() override;
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
++  void OnDidChangeFocus(views::View* before, views::View* now) override;
++  void OnActionStateChanged();
++  void UpdateHighlight(bool hovered, views::View* focused);
++#endif
++
+   // ExtensionContextMenuController::Observer:
+   void OnContextMenuShown() override;
+   void OnContextMenuClosed() override;
+@@ -81,6 +100,9 @@
+   raw_ptr<HoverButton> context_menu_button_ = nullptr;
+   // Controller responsible for showing the context menu for an extension.
+   std::unique_ptr<ExtensionContextMenuController> context_menu_controller_;
++#if BUILDFLAG(IS_MAC)
++  std::vector<base::CallbackListSubscription> action_subscriptions_;
++#endif
+ };
+ 
+ BEGIN_VIEW_BUILDER(/* no export */,
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_view.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_view.h"
+ 
+ #include <algorithm>
+@@ -23,6 +24,9 @@
+ #include "chrome/browser/ui/views/extensions/extension_action_delegate_desktop.h"
+ #include "chrome/browser/ui/views/extensions/extensions_container_views.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_item_view.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#endif
+ #include "chrome/grit/generated_resources.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "extensions/common/extension_features.h"
+@@ -43,6 +47,10 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ namespace {
+ // If true, allows more than one instance of the ExtensionsMenuView, which may
+ // not be the active instance in g_extensions_dialog.
+@@ -102,7 +110,12 @@
+   set_margins(gfx::Insets(0));
+ 
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++#if BUILDFLAG(IS_MAC)
++  SetShowCloseButton(false);
++  SetShowTitle(false);
++#else
+   SetShowCloseButton(true);
++#endif
+   SetTitle(IDS_EXTENSIONS_MENU_TITLE);
+ 
+   // ExtensionsMenuView::GetAccessibleWindowTitle always returns an empty
+@@ -150,6 +163,10 @@
+ 
+   DCHECK(children().empty()) << "Populate() can only be called once!";
+ 
++#if BUILDFLAG(IS_MAC)
++  AddChildView(helium::popover_row::CreateTitle(l10n_util::GetStringUTF16(IDS_EXTENSIONS_MENU_TITLE)));
++#endif
++
+   auto extension_buttons = CreateExtensionButtonsContainer();
+ 
+   // This is set so that the extensions menu doesn't fall outside the monitor in
+@@ -163,9 +180,16 @@
+   scroll_view->SetHorizontalScrollBarMode(
+       views::ScrollView::ScrollBarMode::kDisabled);
+   scroll_view->SetContents(std::move(extension_buttons));
++#if BUILDFLAG(IS_MAC)
++  scroll_view->SetBackgroundColor(std::nullopt);
++#endif
+   AddChildView(std::move(scroll_view));
+ 
++#if BUILDFLAG(IS_MAC)
++  AddChildView(helium::popover_row::CreateFooterSeparator(helium::popover_row::kPanelInset));
++#else
+   AddChildView(std::make_unique<views::Separator>());
++#endif
+ 
+   // TODO(pbos): Consider moving this a footnote view (::SetFootnoteView()).
+   // If so this needs to be created before being added to a widget, constructor
+@@ -174,6 +198,13 @@
+       EXTENSIONS_SETTINGS_ID, l10n_util::GetStringUTF16(IDS_MANAGE_EXTENSIONS),
+       base::BindRepeating(&chrome::ShowExtensions, browser_, std::string()));
+ 
++#if BUILDFLAG(IS_MAC)
++  helium::popover_row::ConfigureFooter(*footer, "gearshape", helium::popover_row::kPanelInset);
++  // The hover highlight is already inset one point vertically.
++  footer->SetProperty(views::kMarginsKey,
++                      gfx::Insets::TLBR(0, 0,
++                                        helium::popover_row::kPanelInset - 1, 0));
++#else
+   ChromeLayoutProvider* provider = ChromeLayoutProvider::Get();
+   views::LayoutProvider* layout_provider = views::LayoutProvider::Get();
+ 
+@@ -188,15 +219,16 @@
+   footer->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(
+       footer->GetInsets().top(), dialog_insets.left() + icon_spacing)));
+   footer->SetImageLabelSpacing(footer->GetImageLabelSpacing() + icon_spacing);
++  const int icon_size =
++      provider->GetDistanceMetric(DISTANCE_EXTENSIONS_MENU_BUTTON_ICON_SIZE);
+   footer->SetImageModel(views::Button::STATE_NORMAL,
+                         ui::ImageModel::FromVectorIcon(
+                             features::IsRoundedIconsEnabled()
+                                 ? vector_icons::kSettingsIcon
+                                 : vector_icons::kSettingsChromeRefreshOldIcon,
+-                            ui::kColorIcon,
+-                            provider->GetDistanceMetric(
+-                                DISTANCE_EXTENSIONS_MENU_BUTTON_ICON_SIZE)));
++                            ui::kColorIcon, icon_size));
+ 
++#endif
+   manage_extensions_button_ = footer.get();
+   AddChildView(std::move(footer));
+ 
+@@ -213,17 +245,24 @@
+ 
+ std::unique_ptr<views::View>
+ ExtensionsMenuView::CreateExtensionButtonsContainer() {
++#if !BUILDFLAG(IS_MAC)
+   views::LayoutProvider* layout_provider = views::LayoutProvider::Get();
+   const gfx::Insets dialog_insets =
+       layout_provider->GetInsetsMetric(views::InsetsMetric::INSETS_DIALOG);
++#endif
+ 
+   auto extension_buttons = std::make_unique<views::View>();
+   extension_buttons->SetLayoutManager(std::make_unique<views::BoxLayout>(
+       views::BoxLayout::Orientation::kVertical));
+   // Horizontal dialog margins are added inside the scroll view contents to have
+   // the scroll bar by the dialog border.
++#if BUILDFLAG(IS_MAC)
++  extension_buttons->SetBorder(views::CreateEmptyBorder(
++      gfx::Insets::VH(0, helium::popover_row::kPanelInset)));
++#else
+   extension_buttons->SetBorder(
+       views::CreateEmptyBorder(gfx::Insets::VH(0, dialog_insets.left())));
++#endif
+ 
+   auto create_section = [&extension_buttons](Section* section) {
+     auto container = std::make_unique<views::View>();
+@@ -237,12 +276,18 @@
+         ChromeTextContext::CONTEXT_DIALOG_BODY_TEXT_SMALL,
+         views::style::STYLE_EMPHASIZED);
+     header->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++#if BUILDFLAG(IS_MAC)
++    constexpr int kHeadingInset = helium::popover_row::kLeadingInset +
++                                  (helium::popover_row::kIconSlot - 16) / 2;
++    header->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, kHeadingInset)));
++#else
+     header->SetBorder(views::CreateEmptyBorder(
+         gfx::Insets::TLBR(ChromeLayoutProvider::Get()->GetDistanceMetric(
+                               views::DISTANCE_CONTROL_LIST_VERTICAL),
+                           0, 0, 0)));
++#endif
+     container->AddChildView(std::move(header));
+-
++#if !BUILDFLAG(IS_MAC)
+     // Add longer text that explains the section in more detail.
+     auto description = std::make_unique<views::Label>(
+         l10n_util::GetStringUTF16(section->description_string_id),
+@@ -251,6 +296,7 @@
+     description->SetMultiLine(true);
+     description->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     container->AddChildView(std::move(description));
++#endif
+ 
+     // Add a (currently empty) section for the menu items of the section.
+     auto menu_items = std::make_unique<views::View>();
+@@ -479,6 +525,14 @@
+ 
+ void ExtensionsMenuView::OnToolbarActionUpdated(
+     const ToolbarActionsModel::ActionId& action_id) {
++#if BUILDFLAG(IS_MAC)
++  for (ExtensionMenuItemView* item : extensions_menu_items_) {
++    if (item->view_model()->GetId() == action_id) {
++      item->UpdatePrimaryAction();
++      break;
++    }
++  }
++#endif
+   Update();
+ }
+ 
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_view.h
++++ src/chrome/browser/ui/views/extensions/extensions_menu_view.h
+@@ -78,6 +78,11 @@
+   // views::BubbleDialogDelegateView:
+   std::u16string GetAccessibleWindowTitle() const override;
+ 
++#if BUILDFLAG(IS_MAC)
++  void OnBeforeBubbleWidgetInit(views::Widget::InitParams* params,
++                                views::Widget* widget) const override;
++#endif
++
+   // TabStripModelObserver:
+   void OnTabChangedAt(tabs::TabInterface* tab,
+                       TabChangeType change_type) override;
+--- src.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ src/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -69,6 +69,7 @@
+ #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget.h"
++#include "chrome/browser/ui/views/extensions/extensions_menu_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/caption_button_placeholder_container.h"
+@@ -81,6 +82,12 @@
+ #include "chrome/browser/ui/views/helium/frame_corner_radius.h"
+ #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#include "ui/base/class_property.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/button_controller.h"
++#include "ui/views/controls/button/toggle_button.h"
+ #import "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ #import "chrome/browser/ui/views/helium/native_text_field_mac.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+@@ -166,7 +173,12 @@
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/native/native_view_host.h"
+ #include "ui/views/controls/scroll_view.h"
++#include "chrome/browser/ui/views/helium/native_frame_separator.h"
++#include "ui/gfx/canvas.h"
++#include "ui/views/controls/separator.h"
++#include "ui/views/controls/separator_painter.h"
+ #include "ui/views/controls/view_image_model.h"
++#include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/flex_layout_view.h"
+ #include "ui/views/layout/layout_manager_base.h"
+ #include "ui/views/layout/layout_types.h"
+@@ -2255,13 +2267,13 @@
+       colors ? colors->GetColor(color_id)
+              : icon.color().ResolveToSkColor(colors);
+   int point_size = std::max(8, size - 4);
+-  // Match the regular AppKit control font for Close. Use less emphasis for
+-  // the trailing disclosure indicator while keeping the row's hit bounds.
++  // Use the same symbol size for both directions of subpage navigation.
+   const int control_point_size =
+       base::ClampRound([NSFont systemFontSizeForControlSize:NSControlSizeRegular]);
+   if (name == "Close" || name == "CloseRounded") {
+     point_size = std::min(size, control_point_size);
+-  } else if (std::string_view(symbol) == "chevron.forward") {
++  } else if (std::string_view(symbol) == "chevron.forward" ||
++             std::string_view(symbol) == "chevron.backward") {
+     point_size = std::min(point_size, control_point_size - 1);
+   }
+   auto image =
+@@ -2281,6 +2293,10 @@
+ 
+ void ConfigurePopoverLabel(views::View* view) {
+   if (auto* label = views::AsViewClass<views::Label>(view)) {
++    if (label->GetTextContext() == views::style::CONTEXT_DIALOG_TITLE) {
++      helium::popover_row::StyleTitle(*label);
++      return;
++    }
+     // AppKit composites these labels over translucent material.
+     label->SetSubpixelRenderingEnabled(false);
+     const gfx::FontList& font = label->font_list();
+@@ -2297,7 +2313,36 @@
+   }
+ }
+ 
+-constexpr int kSiteInfoSubpageTopAdjustment = 4;
++void ConfigureExtensionsPopoverContent(views::View* view) {
++  if (auto* label = views::AsViewClass<views::Label>(view)) {
++    if (label->GetTextContext() == views::style::CONTEXT_DIALOG_TITLE) {
++      helium::popover_row::StyleTitle(*label);
++      return;
++    }
++    const bool heading = label->GetTextStyle() == views::style::STYLE_EMPHASIZED;
++    NSFont* font = [NSFont systemFontOfSize:heading ? NSFont.smallSystemFontSize
++                                                    : NSFont.systemFontSize
++                                     weight:NSFontWeightRegular];
++    label->SetSubpixelRenderingEnabled(false);
++    label->SetFontList(gfx::FontList(gfx::Font((__bridge CTFontRef)font)));
++  }
++  for (views::View* child : view->children()) {
++    ConfigureExtensionsPopoverContent(child);
++  }
++}
++
++bool PaintPopoverSeparator(const views::Separator& separator,
++                           gfx::Canvas& canvas) {
++  const auto bounds = separator.GetContentsBounds();
++  if (bounds.width() <= bounds.height() ||
++      separator.GetColorId() != ui::kColorSeparator) {
++    return false;
++  }
++  canvas.Draw1pxLine(gfx::PointF(bounds.origin()),
++                     gfx::PointF(bounds.top_right()),
++                     helium::NativeFrameSeparatorColor(separator));
++  return true;
++}
+ 
+ void ConfigureSiteInfoPopoverHeader(views::FlexLayoutView& header) {
+   views::View* back = nullptr;
+@@ -2317,25 +2362,47 @@
+ 
+   views::View* labels = &header;
+   gfx::Insets header_margins = header.GetInteriorMargin();
++  header.ClearProperty(views::kMarginsKey);
++  header_margins.set_top(0);
++  header_margins.set_bottom(0);
+   if (back) {
+-    header.SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
+-    header_margins.set_bottom(0);
+-    if (auto* title = header.GetViewByID(
+-            PageInfoViewFactory::VIEW_ID_PAGE_INFO_SUBPAGE_TITLE)) {
+-      labels = title->parent();
+-      const auto* margins = labels->GetProperty(views::kMarginsKey);
+-      labels->SetProperty(views::kMarginsKey,
+-                          gfx::Insets::VH(0, margins ? margins->right() : 0));
+-    }
+-    // Keep the title centered across the panel, independent of the Back button.
+-    auto* spacer = header.AddChildView(std::make_unique<views::View>());
++    auto* title = header.GetViewByID(
++        PageInfoViewFactory::VIEW_ID_PAGE_INFO_SUBPAGE_TITLE);
++    CHECK(title);
++    labels = title->parent();
++    labels->ClearProperty(views::kMarginsKey);
++    auto group = std::make_unique<views::View>();
++    // The hit target contributes 12 pt after the visible chevron, and the
++    // title font contributes a 1 pt side bearing before its ink.
++    constexpr int kBackTarget = 28;
++    constexpr int kTitleGap = 16;
++    constexpr int kChildSpacing = kTitleGap - 12 - 1;
++    auto* layout = group->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets(),
++        kChildSpacing));
++    layout->set_cross_axis_alignment(views::LayoutAlignment::kCenter);
++    back->SetPreferredSize(gfx::Size(kBackTarget, kBackTarget));
++    group->AddChildView(header.RemoveChildViewT(back));
++    group->AddChildView(header.RemoveChildViewT(labels));
++    layout->SetFlexForView(labels, 1);
++    // Balance Back so the title itself stays centered at every text width.
++    auto* spacer = group->AddChildView(std::make_unique<views::View>());
++    spacer->SetPreferredSize(gfx::Size(kBackTarget, kBackTarget));
+     spacer->SetCanProcessEventsWithinSubtree(false);
+-    spacer->SetPreferredSize(back->GetPreferredSize());
+-    if (const auto* padding = back->GetProperty(views::kInternalPaddingKey)) {
+-      spacer->SetProperty(views::kInternalPaddingKey, *padding);
+-    }
+-  } else {
+-    header_margins.set_top(header_margins.top() + kSiteInfoSubpageTopAdjustment);
++    group->SetProperty(views::kFlexBehaviorKey, views::FlexSpecification(
++        base::BindRepeating([](const views::View* group,
++                               const views::SizeBounds& available) {
++          auto* label = group->GetViewByID(
++              PageInfoViewFactory::VIEW_ID_PAGE_INFO_SUBPAGE_TITLE);
++          const int title_width = label->GetPreferredSize({}).width();
++          const int width = title_width + 2 * (kBackTarget + kChildSpacing);
++          return gfx::Size(available.width().min_of(width), kBackTarget);
++        })));
++    header.AddChildView(std::move(group));
++    header.SetMainAxisAlignment(views::LayoutAlignment::kCenter);
++    header.SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
++    header_margins.set_top(6);
++    header_margins.set_bottom(12);
+   }
+   header.SetInteriorMargin(header_margins);
+   for (views::View* child : labels->children()) {
+@@ -2345,12 +2412,53 @@
+         label->SetVisible(false);
+         continue;
+       }
++      label->SetBorder(
++          views::CreateEmptyBorder(back ? gfx::Insets() : helium::popover_row::kTitleInsets));
+       label->SetTextStyle(views::style::STYLE_BODY_3);
+       label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
+     }
+   }
+ }
+ 
++// Views first offers a press to the control under the pointer, then to its
++// ancestors. Handle the row itself so embedded controls keep their actions.
++class SiteInfoSwitchRowHandler : public ui::EventHandler {
++ public:
++  explicit SiteInfoSwitchRowHandler(views::ToggleButton& toggle)
++      : row_(*toggle.parent()), toggle_(toggle.GetWeakPtr()) {
++    row_->AddPostTargetHandler(this);
++    row_->SetNotifyEnterExitOnChild(true);
++    views::InkDrop::Install(&*row_, std::make_unique<views::InkDropHost>(&*row_));
++    helium::ConfigureNativePopoverHighlight(*row_, /*is_icon_button=*/false, helium::popover_row::kPanelInset);
++  }
++  ~SiteInfoSwitchRowHandler() override { row_->RemovePostTargetHandler(this); }
++
++  void OnMouseEvent(ui::MouseEvent* event) override {
++    if (event->target() != &*row_ || !toggle_ || !toggle_->GetVisible() ||
++        !toggle_->GetEnabled() || !event->IsOnlyLeftMouseButton()) {
++      return;
++    }
++    if (event->type() == ui::EventType::kMousePressed) {
++      event->SetHandled();
++    } else if (event->type() == ui::EventType::kMouseReleased &&
++               row_->HitTestPoint(event->location())) {
++      event->SetHandled();
++      toggle_->button_controller()->NotifyClick();
++    }
++  }
++
++ private:
++  const raw_ref<views::View> row_;
++  const base::WeakPtr<views::Button> toggle_;
++};
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(SiteInfoSwitchRowHandler, kSiteInfoSwitchRow)
++}  // namespace
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(SiteInfoSwitchRowHandler*)
++
++namespace {
++
+ void ConfigureSiteInfoPopoverContent(views::View* view) {
+   if (auto* layout = views::AsViewClass<views::FlexLayoutView>(view)) {
+     ConfigureSiteInfoPopoverHeader(*layout);
+@@ -2398,11 +2506,11 @@
+     scroll->SetBackgroundColor(std::nullopt);
+   }
+ 
+-  constexpr int kRowHighlightInset = 10;
++
+   if (auto* row = views::AsViewClass<HoverButton>(view)) {
+     row->SetAnimateOnStateChange(false);
+     helium::ConfigureNativePopoverHighlight(
+-        *row, /*is_icon_button=*/false, kRowHighlightInset);
++        *row, /*is_icon_button=*/false, helium::popover_row::kPanelInset);
+   }
+   if (auto* row = views::AsViewClass<RichHoverButton>(view);
+       row && row->GetActionIcon() == PageInfoViewFactory::GetLaunchIcon()) {
+@@ -2413,7 +2521,15 @@
+     row->SetNotifyEnterExitOnChild(true);
+     views::InkDrop::Install(row, std::make_unique<views::InkDropHost>(row));
+     helium::ConfigureNativePopoverHighlight(
+-        *row, /*is_icon_button=*/false, kRowHighlightInset);
++        *row, /*is_icon_button=*/false, helium::popover_row::kPanelInset);
++  }
++
++  if (auto* toggle = views::AsViewClass<views::ToggleButton>(view);
++      toggle && toggle->GetID() !=
++          PageInfoViewFactory::VIEW_ID_PERMISSION_TOGGLE_ROW_TOGGLE_BUTTON &&
++      !toggle->parent()->GetProperty(kSiteInfoSwitchRow)) {
++    toggle->parent()->SetProperty(kSiteInfoSwitchRow,
++                                  std::make_unique<SiteInfoSwitchRowHandler>(*toggle));
+   }
+ 
+   ConfigurePopoverLabel(view);
+@@ -2455,10 +2571,16 @@
+         reveal_top_);
+ 
+     auto* root = GetWidget()->GetRootView();
++    views::SetSeparatorPainter(*root, PaintPopoverSeparator);
+     if (icon_renderer_) {
+       views::SetVectorIconRenderer(*root, icon_renderer_);
+     }
+     configure_.Run(root);
++    // Native title metrics can change the height computed before Show().
++    if (auto* extensions = views::AsViewClass<ExtensionsMenuView>(
++            GetWidget()->widget_delegate()->GetContentsView())) {
++      extensions->SizeToContents();
++    }
+     root_observation_.Observe(root);
+ 
+     NSView* contents = GetNativeView().GetNativeNSView();
+@@ -2497,9 +2619,10 @@
+     } else {
+       button_rect = [positioning_view convertRect:anchor.bounds fromView:anchor];
+     }
+-    // The positioning view includes room for the one-point gap below
+-    // the button. AppKit anchors the arrow and adjusts for screen edges.
+-    const CGFloat downward_offset = positioning_view.isFlipped ? 1 : -1;
++    // Downloads and Extensions use toolbar button rects. Site Info anchors
++    // directly to the native address bar control.
++    const CGFloat gap = anchor_rect_ ? 4 : 2;
++    const CGFloat downward_offset = positioning_view.isFlipped ? gap : -gap;
+     const NSRect positioning_rect =
+         NSOffsetRect(button_rect, 0, downward_offset);
+     const NSRectEdge preferred_edge =
+@@ -2736,6 +2859,24 @@
+       base::BindRepeating(ConfigureTransparentPopoverText));
+ }
+ 
++void ExtensionsMenuView::OnBeforeBubbleWidgetInit(
++    views::Widget::InitParams* params, views::Widget* widget) const {
++  if (!anchor_widget() || GetAnchorRect().IsEmpty()) {
++    return;
++  }
++  NSView* anchor = anchor_widget()->GetNativeView().GetNativeNSView();
++  if (!anchor.window || anchor.hiddenOrHasHiddenAncestor) {
++    return;
++  }
++  auto* bubble = params->delegate->AsBubbleDialogDelegate();
++  bubble->SetArrow(views::BubbleBorder::NONE);
++  bubble->SetBackgroundColor(SK_ColorTRANSPARENT);
++  bubble->set_close_on_deactivate(false);
++  params->native_widget = new ToolbarPopoverWidget(
++      widget, anchor, GetAnchorRect(), /*reveal_top=*/true,
++      base::BindRepeating(ConfigureExtensionsPopoverContent));
++}
++
+ // Focus-loss dismissal may precede delivery to the native button. Preserve
+ // that dismissal across its tracking loop, including asynchronous destruction.
+ class HeliumSiteInfoObserver : public views::WidgetObserver {
+@@ -3711,10 +3852,7 @@
+                   constexpr int kSiteInfoContentWidth = 344;
+                   page_info->UsePopoverLayout(kSiteInfoContentWidth);
+                   gfx::Insets margins = page_info->frame_margins().contents;
+-                  // Match the Back button's leading inset, which already
+-                  // accounts for the image button's internal padding.
+-                  margins.set_top(margins.top() -
+-                                  kSiteInfoSubpageTopAdjustment);
++                  margins.set_top(0);
+                   page_info->set_margins(margins);
+                 }
+                 params->native_widget =
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_button.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_button.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_button.h"
+ 
+ #include "base/functional/bind.h"
+@@ -16,6 +17,11 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/views/border.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_ublock_action_icon.h"
++#include "ui/color/color_provider.h"
++#include "ui/views/animation/ink_drop.h"
++#endif
+ #include "ui/views/controls/button/button.h"
+ 
+ ExtensionsMenuButton::ExtensionsMenuButton(BrowserWindowInterface* browser,
+@@ -32,22 +38,44 @@
+ ExtensionsMenuButton::~ExtensionsMenuButton() = default;
+ 
+ void ExtensionsMenuButton::AddedToWidget() {
+-    ConfigureBubbleMenuItem(this, 0);
++  ConfigureBubbleMenuItem(this, 0);
++#if BUILDFLAG(IS_MAC)
++  // The containing row draws the shared hover and keyboard highlight.
++  views::InkDrop::Get(this)->SetMode(views::InkDropHost::InkDropMode::OFF);
++#endif
+   UpdateState();
+ }
+ 
+ void ExtensionsMenuButton::UpdateState() {
++#if BUILDFLAG(IS_MAC)
++  const int icon_size = helium::popover_row::kIconSlot;
++  SetImageLabelSpacing(helium::popover_row::kIconLabelGap);
++#else
+   ChromeLayoutProvider* const provider = ChromeLayoutProvider::Get();
+   const int icon_size =
+       provider->GetDistanceMetric(DISTANCE_EXTENSIONS_MENU_EXTENSION_ICON_SIZE);
+-  SetImageModel(Button::STATE_NORMAL,
+-                model_->GetIcon(GetCurrentWebContents(),
+-                                gfx::Size(icon_size, icon_size)));
++#endif
++  const gfx::Size size(icon_size, icon_size);
++  auto* contents = GetCurrentWebContents();
++  ui::ImageModel icon;
++#if BUILDFLAG(IS_MAC)
++  icon = helium::GetNativeUBlockActionIcon(contents, model_->GetId(), size,
++      base::BindRepeating([](const ui::ColorProvider& colors) {
++        return colors.GetColor(ui::kColorIcon);
++      }));
++#endif
++  if (icon.IsEmpty()) {
++    icon = model_->GetIcon(contents, size);
++  }
++  SetImageModel(Button::STATE_NORMAL, icon);
+ 
+   SetText(model_->GetActionName());
+   SetTooltipText(model_->GetTooltip(GetCurrentWebContents()));
+   SetEnabled(model_->IsEnabled(GetCurrentWebContents()));
+ 
++#if BUILDFLAG(IS_MAC)
++  SetBorder(nullptr);
++#else
+     // The vertical insets need to take into account the icon spacing, since
+     // this button's icon is larger, to align with others buttons heights. The
+     // horizontal insets was previously added to the parent view.
+@@ -55,6 +83,7 @@
+         provider->GetDistanceMetric(DISTANCE_EXTENSIONS_MENU_BUTTON_MARGIN) -
+         provider->GetDistanceMetric(DISTANCE_EXTENSIONS_MENU_ICON_SPACING);
+     SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(vertical_inset, 0)));
++#endif
+ }
+ 
+ content::WebContents* ExtensionsMenuButton::GetCurrentWebContents() const {
+--- src.orig/ui/views/controls/separator.cc
++++ src/ui/views/controls/separator.cc
+@@ -6,16 +6,30 @@
+ 
+ #include <algorithm>
+ 
++#include "ui/base/class_property.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/scoped_canvas.h"
++#include "ui/views/controls/separator_painter.h"
+ #include "ui/views/metadata/type_conversion.h"
+ #include "ui/views/property_effects.h"
+ 
++#include "ui/views/widget/widget.h"
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(views::SeparatorPainter)
++
+ namespace views {
+ 
++namespace {
++DEFINE_UI_CLASS_PROPERTY_KEY(SeparatorPainter, kSeparatorPainter, nullptr)
++}
++
++void SetSeparatorPainter(View& root, SeparatorPainter painter) {
++  root.SetProperty(kSeparatorPainter, painter);
++}
++
+ constexpr int Separator::kThickness;
+ 
+ Separator::Separator() = default;
+@@ -88,6 +102,12 @@
+ }
+ 
+ void Separator::OnPaint(gfx::Canvas* canvas) {
++  if (const auto* widget = GetWidget()) {
++    auto painter = widget->GetRootView()->GetProperty(kSeparatorPainter);
++    if (painter && painter(*this, *canvas)) {
++      return;
++    }
++  }
+   const SkColor color = GetForegroundColor();
+ 
+   // Paint background and border, if any.
+--- /dev/null
++++ src/ui/views/controls/separator_painter.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_VIEWS_CONTROLS_SEPARATOR_PAINTER_H_
++#define UI_VIEWS_CONTROLS_SEPARATOR_PAINTER_H_
++
++#include "ui/views/views_export.h"
++
++namespace gfx {
++class Canvas;
++}
++
++namespace views {
++class Separator;
++class View;
++
++// A native presentation host can paint its standard horizontal dividers.
++// Return false to keep the separator's normal painting.
++using SeparatorPainter = bool (*)(const Separator&, gfx::Canvas&);
++VIEWS_EXPORT void SetSeparatorPainter(View& root, SeparatorPainter painter);
++}  // namespace views
++
++#endif  // UI_VIEWS_CONTROLS_SEPARATOR_PAINTER_H_
+--- src.orig/ui/views/BUILD.gn
++++ src/ui/views/BUILD.gn
+@@ -241,6 +241,7 @@
+     "controls/scrollbar/scroll_bar_button.h",
+     "controls/scrollbar/scroll_bar_views.h",
+     "controls/separator.h",
++    "controls/separator_painter.h",
+     "controls/slider.h",
+     "controls/styled_label.h",
+     "controls/tabbed_pane/tabbed_pane.h",
+--- src.orig/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
++++ src/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_row_view.h"
+ 
+ #include <algorithm>
+@@ -43,7 +44,6 @@
+ #include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/vector_icons/vector_icons.h"
+-#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/l10n/time_format.h"
+@@ -58,7 +58,6 @@
+ #include "ui/display/screen.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/geometry/insets.h"
+-#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ #include "ui/gfx/image/image_util.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -80,16 +79,18 @@
+ #include "ui/views/layout/layout_provider.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/table_layout.h"
+-#include "ui/views/masked_targeter_delegate.h"
+ #include "ui/views/rect_based_targeting_utils.h"
+ #include "ui/views/style/typography.h"
+ #include "ui/views/style/typography_provider.h"
+ #include "ui/views/vector_icons.h"
+ #include "ui/views/view_class_properties.h"
+-#include "ui/views/view_targeter.h"
+ #include "ui/views/widget/root_view.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ namespace {
+ 
+ ui::ImageModel GetDefaultIcon() {
+@@ -105,10 +106,10 @@
+ }
+ 
+ constexpr int kDownloadButtonHeight = 24;
+-constexpr int kMacFileIconSize = 24;
++constexpr int kMacFileIconSize = helium::popover_row::kIconSlot;
+ 
+ gfx::Insets GetDownloadRowInsets() {
+-  return BUILDFLAG(IS_MAC) ? gfx::Insets::VH(5, 8)
++  return BUILDFLAG(IS_MAC) ? gfx::Insets::VH(5, helium::popover_row::kLeadingInset)
+                           : GetLayoutInsets(DOWNLOAD_ROW);
+ }
+ constexpr int kDownloadSubpageIconMargin = 2;
+@@ -122,8 +123,6 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ constexpr int kDownloadActionCanvas = 20;
+-constexpr int kDownloadActionMargin = 3;
+-constexpr int kSharedActionEdge = 4;
+ 
+ bool IsQuickActionHoveredOrPressed(const views::ImageButton& button) {
+   return button.IsDrawn() &&
+@@ -146,8 +145,7 @@
+   }
+ }
+ 
+-class DownloadQuickActionButton : public views::ImageButton,
+-                                  public views::MaskedTargeterDelegate {
++class DownloadQuickActionButton : public views::ImageButton {
+  public:
+   DownloadQuickActionButton(PressedCallback callback,
+                             DownloadCommands::Command command,
+@@ -156,7 +154,6 @@
+         command_(command),
+         state_changed_(std::move(state_changed)) {
+     views::ConfigureVectorImageButton(this);
+-    SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
+     const char* symbol = GetNativeDownloadActionSymbol(command);
+     SetImageModel(STATE_NORMAL, MakeIcon(symbol, /*dimmed=*/true));
+     const auto active_icon = MakeIcon(symbol, /*dimmed=*/false);
+@@ -165,19 +162,15 @@
+   }
+ 
+   gfx::Insets SetSharesInsideEdge(bool shares_inside_edge) {
+-    hit_insets_ = gfx::Insets();
+-    gfx::Insets margins = gfx::Insets::TLBR(0, kDownloadActionMargin, 0, 0);
+-    if (shares_inside_edge) {
+-      if (command_ == DownloadCommands::CANCEL) {
+-        margins.set_left(-kSharedActionEdge);
+-        hit_insets_.set_left(kSharedActionEdge);
+-      } else if (command_ == DownloadCommands::PAUSE ||
+-                 command_ == DownloadCommands::RESUME) {
+-        margins.set_right(-kSharedActionEdge);
+-        hit_insets_.set_right(kSharedActionEdge);
+-      }
++    using helium::popover_row::SharedEdge;
++    if (shares_inside_edge && command_ == DownloadCommands::CANCEL) {
++      return target_.SetEdge(SharedEdge::kLeading);
++    }
++    if (shares_inside_edge && (command_ == DownloadCommands::PAUSE ||
++                               command_ == DownloadCommands::RESUME)) {
++      return target_.SetEdge(SharedEdge::kTrailing);
+     }
+-    return margins;
++    return target_.SetEdge(SharedEdge::kNone);
+   }
+ 
+  private:
+@@ -206,17 +199,9 @@
+     }
+   }
+ 
+-  bool GetHitTestMask(SkPath* mask) const override {
+-    // Split the overlapping targets at the midpoint between their centers.
+-    gfx::Rect bounds = GetLocalBounds();
+-    bounds.Inset(hit_insets_);
+-    *mask = SkPath::Rect(gfx::RectToSkRect(GetMirroredRect(bounds)));
+-    return true;
+-  }
+-
+   const DownloadCommands::Command command_;
+   const base::RepeatingClosure state_changed_;
+-  gfx::Insets hit_insets_;
++  helium::popover_row::ActionTarget target_{*this};
+ };
+ #endif
+ 
+@@ -507,7 +492,7 @@
+ #endif
+ 
+   const int icon_label_spacing = BUILDFLAG(IS_MAC)
+-      ? 6
++      ? helium::popover_row::kIconLabelGap
+       : ChromeLayoutProvider::Get()->GetDistanceMetric(
+             views::DISTANCE_RELATED_LABEL_HORIZONTAL);
+ 
+--- /dev/null
++++ src/chrome/browser/ui/views/helium/native_popover_row_metrics.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_ROW_METRICS_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_ROW_METRICS_H_
++
++#include "ui/gfx/geometry/insets.h"
++
++namespace helium::popover_row {
++
++// Shared vertical spacing for centered toolbar popover titles.
++inline constexpr auto kTitleInsets = gfx::Insets::TLBR(12, 0, 8, 0);
++
++inline constexpr int kLeadingInset = 8;
++inline constexpr int kIconSlot = 24;
++inline constexpr int kIconLabelGap = 6;
++inline constexpr int kActionLeadingMargin = 3;
++inline constexpr int kSharedActionEdge = 4;
++inline constexpr int kSingleLineHeight = 40;
++
++inline constexpr int kFooterMargin = 8;
++
++}  // namespace helium::popover_row
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_ROW_METRICS_H_
+--- src.orig/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.cc
++++ src/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_row_list_view.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_row_view.h"
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -29,6 +30,10 @@
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/vector_icons.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ namespace {
+ 
+ // 7.5 rows * 60 px per row = 450;
+@@ -47,6 +52,9 @@
+     : creation_time_(base::Time::Now()) {
+   SetOrientation(views::LayoutOrientation::kVertical);
+   SetNotifyEnterExitOnChild(true);
++#if BUILDFLAG(IS_MAC)
++  AddChildView(helium::popover_row::CreateTitle(l10n_util::GetStringUTF16(IDS_SHOW_DOWNLOADS_MAC)));
++#endif
+ }
+ 
+ DownloadBubblePrimaryView::~DownloadBubblePrimaryView() = default;
+--- src.orig/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
++++ src/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
+@@ -19,7 +19,7 @@
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_navigation_handler.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_row_list_view.h"
+-#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/safe_browsing/core/common/features.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -39,6 +39,7 @@
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/link.h"
++#include "ui/views/controls/separator.h"
+ #include "ui/views/controls/styled_label.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
+@@ -54,6 +55,10 @@
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/window/vector_icons/vector_icons.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ namespace {
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -67,8 +72,7 @@
+                     views::style::CONTEXT_DIALOG_BODY_TEXT) {
+     SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     SetLabelStyle(views::style::STYLE_BODY_3);
+-    SetAnimateOnStateChange(false);
+-    helium::ConfigureNativePopoverHighlight(*this);
++    helium::popover_row::ConfigureFooter(*this, "arrow.down.circle", 0);
+     SetTooltipText(
+         l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_FOOTER_TOOLTIP_LABEL));
+   }
+@@ -203,12 +207,17 @@
+ }
+ 
+ void DownloadDialogView::AddFooter() {
+-  AddChildView(
+-      std::make_unique<ShowAllDownloadsButton>(base::BindRepeating(
+-          &DownloadDialogView::ShowAllDownloads, base::Unretained(this))))
+-      ->SetBorder(views::CreateEmptyBorder(
+-          BUILDFLAG(IS_MAC) ? gfx::Insets::VH(7, 12)
+-                            : GetLayoutInsets(DOWNLOAD_ROW)));
++#if BUILDFLAG(IS_MAC)
++  // The download list and footer already share the panel's 10 pt side insets.
++  AddChildView(helium::popover_row::CreateFooterSeparator(0));
++#endif
++  auto footer = std::make_unique<ShowAllDownloadsButton>(
++      base::BindRepeating(&DownloadDialogView::ShowAllDownloads,
++                          base::Unretained(this)));
++#if !BUILDFLAG(IS_MAC)
++  footer->SetBorder(views::CreateEmptyBorder(GetLayoutInsets(DOWNLOAD_ROW)));
++#endif
++  AddChildView(std::move(footer));
+ }
+ 
+ DownloadDialogView::DownloadDialogView(
+--- src.orig/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ src/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -11,6 +11,7 @@
+ #include <cmath>
+ 
+ #include "base/apple/foundation_util.h"
++#include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/themes/theme_service.h"
+@@ -23,6 +24,7 @@
+ #include "chrome/browser/ui/views/helium/native_download_progress.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_frame_separator.h"
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+@@ -32,9 +34,12 @@
+ #include "ui/color/color_provider_manager.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/image/image_skia_operations.h"
++#include "ui/gfx/image/image_skia_rep.h"
+ #include "ui/gfx/image/image_skia_util_mac.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/animation/ink_drop.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -654,6 +659,7 @@
+ 
+ namespace {
+ 
++constexpr int kDownloadToolbarArtworkSize = 17;
+ constexpr int kNativeDownloadToolbarSymbolPointSize = 15;
+ // The badge shifts the base glyph down and left in the SF Symbols canvas.
+ constexpr NSPoint kDownloadBadgeOffset = {1, 1};
+@@ -662,152 +668,90 @@
+                                    int size,
+                                    SkColor color,
+                                    int symbol_point_size,
+-                                   NSPoint offset);
++                                   NSPoint offset,
++                                   int artwork_size = 0);
++
++// Fit visible artwork into the hover circle. SF Symbols have different
++// transparent side bearings and baseline padding in their AppKit canvases.
++
++NSRect ToolbarDrawingRect(NSImage* artwork, NSSize canvas, CGFloat maximum) {
++  const auto mask = gfx::ImageSkiaFromNSImage(artwork);
++  if (mask.isNull()) {
++    return {NSZeroPoint, canvas};
++  }
++  const auto& bitmap = mask.GetRepresentation(2).GetBitmap();
++  int left = bitmap.width(), top = bitmap.height(), right = 0, bottom = 0;
++  for (int y = 0; y < bitmap.height(); ++y) {
++    for (int x = 0; x < bitmap.width(); ++x) {
++      if (SkColorGetA(bitmap.getColor(x, y)) >= 32) {
++        left = std::min(left, x);
++        right = std::max(right, x + 1);
++        top = std::min(top, y);
++        bottom = std::max(bottom, y + 1);
++      }
++    }
++  }
++  if (right <= left || bottom <= top) {
++    return {NSZeroPoint, canvas};
++  }
++  const CGFloat scale = maximum / std::max(right - left, bottom - top);
++  return NSMakeRect((canvas.width - (left + right) * scale) / 2,
++                    (canvas.height - (2 * bitmap.height() - top - bottom) * scale) / 2,
++                    bitmap.width() * scale, bitmap.height() * scale);
++}
+ 
+ }  // namespace
+ 
+ gfx::ImageSkia NativeDownloadProgressSymbol(int size, SkColor color,
+                                            int percent) {
+-  // Measure the native medium-weight symbol once at 16x resolution. The ring
+-  // radius and width come from its actual silhouette, not a second icon design.
+-  struct Geometry {
+-    NSImage* arrow;
+-    NSRect bounds;
+-    NSPoint center;
+-    CGFloat radius;
+-    CGFloat stroke;
+-  };
+-  static const Geometry geometry = [] {
+-    NSImage* arrow = [NSImage imageWithSystemSymbolName:@"arrow.down.circle"
+-                              accessibilityDescription:nil];
+-    arrow = [arrow imageWithSymbolConfiguration:
+-        [NSImageSymbolConfiguration configurationWithPointSize:
+-                                        kNativeDownloadToolbarSymbolPointSize
+-                                                       weight:NSFontWeightMedium]];
+-    const NSSize natural = arrow.size;
+-    const CGFloat fit = std::min<CGFloat>(1, std::min(20 / natural.width,
+-                                                    20 / natural.height));
+-    const NSRect glyph = NSMakeRect((20 - natural.width * fit) / 2,
+-                                    (20 - natural.height * fit) / 2,
+-                                    natural.width * fit, natural.height * fit);
+-    constexpr int scale = 16;
+-    constexpr int pixels = 20 * scale;
+-    NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc]
+-        initWithBitmapDataPlanes:nil pixelsWide:pixels pixelsHigh:pixels
+-        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+-        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+-    [NSGraphicsContext saveGraphicsState];
+-    NSGraphicsContext.currentContext =
+-        [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+-    [arrow drawInRect:NSMakeRect(glyph.origin.x * scale, glyph.origin.y * scale,
+-                                 glyph.size.width * scale, glyph.size.height * scale)];
+-    [NSGraphicsContext restoreGraphicsState];
+-    int left = pixels, right = 0, bottom = pixels, top = 0;
+-    for (int y = 0; y < pixels; ++y) {
+-      for (int x = 0; x < pixels; ++x) {
+-        if ([bitmap colorAtX:x y:y].alphaComponent > .001) {
+-          left = std::min(left, x);
+-          right = std::max(right, x);
+-          bottom = std::min(bottom, y);
+-          top = std::max(top, y);
+-        }
+-      }
+-    }
+-    const int column = (left + right) / 2;
+-    int inner = bottom;
+-    while (inner <= top &&
+-           [bitmap colorAtX:column y:inner].alphaComponent > .001) {
+-      ++inner;
+-    }
+-    // Bitmap rows run from the top, AppKit drawing coordinates from the bottom.
+-    return Geometry{arrow, glyph,
+-        NSMakePoint((left + right + 1) / (2.0 * scale),
+-                    20 - (bottom + top + 1) / (2.0 * scale)),
+-        (right - left + 1) / (2.0 * scale) - (inner - bottom) / (2.0 * scale),
+-        (inner - bottom) / static_cast<CGFloat>(scale)};
+-  }();
++  // The progress track is a circle in button coordinates. The arrow uses the
++  // same visible-artwork alignment as the other toolbar symbols.
++  const CGFloat diameter = std::min(size, kDownloadToolbarArtworkSize);
++  const CGFloat stroke = diameter / 10;
++  const CGFloat radius = (diameter - stroke) / 2;
+   const CGFloat progress = std::clamp(percent, 0, 100) / 100.0;
++  const NSPoint center = NSMakePoint(size / 2.0, size / 2.0);
++  const NSRect ring = NSMakeRect(center.x - radius, center.y - radius,
++                                 2 * radius, 2 * radius);
++  NSImage* arrow = [NSImage imageWithSystemSymbolName:@"arrow.down"
++                             accessibilityDescription:nil];
++  arrow = [arrow imageWithSymbolConfiguration:
++      [NSImageSymbolConfiguration configurationWithPointSize:16
++                                                      weight:NSFontWeightMedium]];
++  const NSRect arrow_rect = ToolbarDrawingRect(
++      arrow, NSMakeSize(size, size), diameter * 0.52);
+   NSImage* image = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
+-    [NSGraphicsContext saveGraphicsState];
+-    const CGFloat scale = std::min<CGFloat>(1, size / 20.0);
+-    NSAffineTransform* transform = [NSAffineTransform transform];
+-    [transform translateXBy:(size - 20 * scale) / 2
+-                       yBy:(size - 20 * scale) / 2];
+-    [transform scaleBy:scale];
+-    [transform concat];
+-    const CGFloat inner = geometry.radius - geometry.stroke;
+-    NSRect inside = NSMakeRect(geometry.center.x - inner,
+-                               geometry.center.y - inner, 2 * inner, 2 * inner);
+-    // Draw the SF Symbol exactly once. Dim only the unfinished portion of
+-    // its original outer ring, so progress and track cannot disagree in radius
+-    // or antialiasing. The arrow remains fully opaque throughout.
+-    [geometry.arrow drawInRect:geometry.bounds];
+-    if (progress < 1) {
+-      [NSGraphicsContext saveGraphicsState];
+-      NSBezierPath* outside = [NSBezierPath bezierPathWithRect:NSMakeRect(0, 0, 20, 20)];
+-      [outside appendBezierPathWithOvalInRect:inside];
+-      outside.windingRule = NSWindingRuleEvenOdd;
+-      [outside addClip];
+-      NSImage* opacity = [NSImage imageWithSize:NSMakeSize(20, 20) flipped:NO
+-          drawingHandler:^BOOL(NSRect mask_bounds) {
+-        [[NSColor colorWithWhite:0 alpha:.25] setFill];
+-        NSRectFillUsingOperation(mask_bounds, NSCompositingOperationCopy);
+-        if (progress > 0) {
+-          [NSColor.blackColor setFill];
+-          // A filled angular sector covers the whole SF stroke, at any radius.
+-          // Only the two endpoint disks use the measured ring centerline.
+-          NSBezierPath* sector = [NSBezierPath bezierPath];
+-          [sector moveToPoint:geometry.center];
+-          [sector lineToPoint:NSMakePoint(geometry.center.x,
+-                                          geometry.center.y + 30)];
+-          [sector appendBezierPathWithArcWithCenter:geometry.center radius:30
+-              startAngle:90 endAngle:90 - 360 * progress clockwise:YES];
+-          [sector closePath];
+-          [sector fill];
+-          const CGFloat angle = M_PI_2 - 2 * M_PI * progress;
+-          for (NSPoint cap : {NSMakePoint(geometry.center.x,
+-                                          geometry.center.y + geometry.radius),
+-                              NSMakePoint(geometry.center.x + geometry.radius * cos(angle),
+-                                          geometry.center.y + geometry.radius * sin(angle))}) {
+-            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(
+-                cap.x - geometry.stroke / 2, cap.y - geometry.stroke / 2,
+-                geometry.stroke, geometry.stroke)] fill];
+-          }
+-        }
+-        return YES;
+-      }];
+-      [opacity drawInRect:NSMakeRect(0, 0, 20, 20) fromRect:NSZeroRect
+-                operation:NSCompositingOperationDestinationIn fraction:1];
+-      [NSGraphicsContext restoreGraphicsState];
++    NSBezierPath* track = [NSBezierPath bezierPathWithOvalInRect:ring];
++    track.lineWidth = stroke;
++    [[NSColor colorWithWhite:0 alpha:progress == 1 ? 1 : 0.25] setStroke];
++    [track stroke];
++    if (progress > 0 && progress < 1) {
++      NSBezierPath* arc = [NSBezierPath bezierPath];
++      arc.lineWidth = stroke;
++      arc.lineCapStyle = NSLineCapStyleRound;
++      [arc appendBezierPathWithArcWithCenter:center radius:radius
++                                  startAngle:90 endAngle:90 - 360 * progress
++                                   clockwise:YES];
++      [NSColor.blackColor setStroke];
++      [arc stroke];
+     }
+-    [NSGraphicsContext restoreGraphicsState];
++    [arrow drawInRect:arrow_rect];
+     return YES;
+   }];
+   return gfx::ImageSkiaOperations::CreateColorMask(
+       gfx::ImageSkiaFromNSImage(image), color);
+ }
+ 
+-gfx::ImageSkia NativeToolbarSymbol(const views::View* view,
+-                                 const char* icon_name, int size,
+-                                 SkColor color) {
+-  if (!IsFloatingToolbarControl(view)) {
+-    return {};
+-  }
+-  if (icon_name && std::string_view(icon_name) == "kDownloadProgressStatusIcon") {
+-    return NativeDownloadProgressSymbol(
+-        size, color, view->GetProperty(kNativeDownloadProgressKey));
+-  }
+-  return NativeToolbarSymbolForIcon(icon_name, size, color);
+-}
+-
+-gfx::ImageSkia NativeToolbarSymbolForIcon(const char* icon_name_or_null, int size,
+-                                        SkColor color) {
++static gfx::ImageSkia ToolbarSymbolForIcon(const char* icon_name_or_null,
++                                           int size, SkColor color,
++                                           bool fit_toolbar) {
+   // Drag reordering deliberately supplies VectorIcon::EmptyIcon(), whose
+   // name is null. Preserve that empty placeholder instead of reading it.
+   if (!icon_name_or_null) {
+     return {};
+   }
++  const int download_size = fit_toolbar ? kDownloadToolbarArtworkSize : 0;
+   const std::string_view icon_name(icon_name_or_null);
+   NSString* name = nil;
+   // Only replace recognized browser artwork. Extension-provided images and
+@@ -823,24 +767,27 @@
+              icon_name == "kExtensionOldIcon") {
+     name = @"puzzlepiece.extension";
+   } else if (icon_name == "kDownloadProgressStatusIcon") {
+-    return NativeToolbarSymbolForName("arrow.down.circle.badge.clock", size,
+-                                      color, kNativeDownloadToolbarSymbolPointSize);
++    return RenderToolbarSymbol("arrow.down.circle.badge.clock", size,
++                                      color, kNativeDownloadToolbarSymbolPointSize, NSZeroPoint, download_size);
+   } else if (icon_name == "kDownloadCompleteStatusIcon") {
+     return RenderToolbarSymbol("arrow.down.circle.badge.checkmark", size, color,
+                                kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset);
++                               kDownloadBadgeOffset, download_size);
+   } else if (icon_name == "kDownloadPausedStatusIcon") {
+     return RenderToolbarSymbol("arrow.down.circle.badge.pause", size, color,
+                                kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset);
++                               kDownloadBadgeOffset, download_size);
+   } else if (icon_name == "kDownloadErrorStatusIcon") {
+     return RenderToolbarSymbol("arrow.down.circle.badge.xmark", size, color,
+                                kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset);
++                               kDownloadBadgeOffset, download_size);
+   } else if (icon_name == "kDownloadIcon" ||
+              icon_name == "kDownloadToolbarButtonChromeRefreshOldIcon") {
+-    return NativeToolbarSymbolForName("arrow.down.circle", size, color,
+-                                      kNativeDownloadToolbarSymbolPointSize);
++    if (fit_toolbar) {
++      return NativeDownloadProgressSymbol(size, color, 100);
++    }
++    return RenderToolbarSymbol("arrow.down.circle", size, color,
++                                      kNativeDownloadToolbarSymbolPointSize, NSZeroPoint);
+   } else if (icon_name == "kSplitSceneIcon" ||
+              icon_name == "kSplitSceneOldIcon") {
+     name = @"rectangle.split.2x1";
+@@ -920,7 +867,29 @@
+   if (!name) {
+     return {};
+   }
+-  return NativeToolbarSymbolForName(name.UTF8String, size, color);
++  return RenderToolbarSymbol(name.UTF8String, size, color, 16, NSZeroPoint,
++                             fit_toolbar ? kNativeToolbarArtworkSize : 0);
++}
++
++gfx::ImageSkia NativeToolbarSymbolForIcon(const char* icon_name, int size,
++                                          SkColor color) {
++  return ToolbarSymbolForIcon(icon_name, size, color, false);
++}
++
++gfx::ImageSkia NativeToolbarSymbol(const views::View* view, const char* icon_name,
++                                 int size, SkColor color, const char* symbol_override) {
++  if (!icon_name || !IsFloatingToolbarControl(view)) {
++    return {};
++  }
++  if (symbol_override) {
++    return RenderToolbarSymbol(symbol_override, size, color, 16, NSZeroPoint,
++                               kNativeToolbarArtworkSize);
++  }
++  if (std::string_view(icon_name) == "kDownloadProgressStatusIcon") {
++    return NativeDownloadProgressSymbol(
++        size, color, view->GetProperty(kNativeDownloadProgressKey));
++  }
++  return ToolbarSymbolForIcon(icon_name, size, color, true);
+ }
+ 
+ gfx::ImageSkia NativeUBlockToolbarIcon(bool filtering,
+@@ -943,11 +912,23 @@
+   NSImage* shield = gfx::NSImageFromImageSkia(RenderToolbarSymbol(
+       symbol, std::min(size.width(), size.height()), color, 16,
+       filtering ? NSZeroPoint : kSlashAlignment));
++  // Use the outline as the reference so a badge or slash cannot move it.
++  NSImage* reference = gfx::NSImageFromImageSkia(RenderToolbarSymbol(
++      "shield", std::min(size.width(), size.height()), SK_ColorBLACK, 16,
++      NSZeroPoint));
++  const NSRect shield_rect = ToolbarDrawingRect(
++      reference, NSMakeSize(size.width(), size.height()),
++      std::min<int>({kNativeToolbarArtworkSize, size.width(), size.height()}));
++  const CGFloat shield_scale = NSWidth(shield_rect) / reference.size.width;
+   NSString* text = show_number ? base::SysUTF8ToNSString(count) : nil;
+   NSImage* image = [NSImage
+        imageWithSize:NSMakeSize(size.width(), size.height())
+              flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
++        NSAffineTransform* transform = [NSAffineTransform transform];
++        [transform translateXBy:NSMinX(shield_rect) yBy:NSMinY(shield_rect)];
++        [transform scaleBy:shield_scale];
++        [transform concat];
+         NSSize glyph = shield.size;
+         [shield drawInRect:NSMakeRect(NSMidX(bounds) - glyph.width / 2,
+                                       NSMidY(bounds) - glyph.height / 2,
+@@ -964,10 +945,10 @@
+         constexpr CGFloat kInnerWidth = 9;
+         const CGFloat scale = MIN(1, kInnerWidth / label.width);
+         [NSGraphicsContext saveGraphicsState];
+-        NSAffineTransform* transform = [NSAffineTransform transform];
+-        [transform translateXBy:NSMidX(bounds) - 0.25 yBy:NSMidY(bounds) + 0.5];
+-        [transform scaleBy:scale];
+-        [transform concat];
++        NSAffineTransform* text_transform = [NSAffineTransform transform];
++        [text_transform translateXBy:NSMidX(bounds) - 0.25 yBy:NSMidY(bounds) + 0.5];
++        [text_transform scaleBy:scale];
++        [text_transform concat];
+         [text drawAtPoint:NSMakePoint(-label.width / 2, -label.height / 2)
+             withAttributes:attributes];
+         [NSGraphicsContext restoreGraphicsState];
+@@ -1027,7 +1008,7 @@
+                                    int size,
+                                    SkColor color,
+                                    int symbol_point_size,
+-                                   NSPoint offset) {
++                                   NSPoint offset, int artwork_size) {
+   if (!symbol_name) {
+     return {};
+   }
+@@ -1075,8 +1056,16 @@
+                                                          weight:NSFontWeightMedium]]) {
+     symbol = configured;
+   }
++  const NSSize canvas = NSMakeSize(size, size);
++  const NSRect toolbar_rect = artwork_size > 0
++      ? ToolbarDrawingRect(symbol, canvas, std::min(size, artwork_size))
++      : NSZeroRect;
+   NSImage* image = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
++    if (artwork_size > 0) {
++      [symbol drawInRect:toolbar_rect];
++      return YES;
++    }
+     NSSize symbol_size = symbol.size;
+     // Fit tall/wide symbols without changing the common image/target center.
+     const CGFloat scale = std::min<CGFloat>(1, std::min(
+--- src.orig/chrome/browser/ui/views/page_info/page_info_main_view.cc
++++ src/chrome/browser/ui/views/page_info/page_info_main_view.cc
+@@ -61,6 +61,7 @@
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/vector_icons.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+ #if BUILDFLAG(FULL_SAFE_BROWSING)
+@@ -357,11 +358,19 @@
+     return;
+   }
+   it->second->UsePopoverToggleStyle(automatic_downloads_reset_factory_);
++  for (views::View* child : permissions_view_->children()) {
++    if (views::IsViewClass<views::Separator>(child)) {
++      child->SetVisible(false);
++    }
++  }
+   PermissionInfoList permissions;
+   for (const auto& row : toggle_rows_) {
+     permissions.push_back(row->permission());
+   }
+   UpdateResetButton(permissions);
++  // The inline Reset can replace a full-width row inside the permission
++  // scroll view. Refit the bubble after both controls have their final layout.
++  PreferredSizeChanged();
+ }
+ 
+ void PageInfoMainView::SetPermissionInfo(
+@@ -457,10 +466,6 @@
+         content_view->AddChildView(std::make_unique<PermissionToggleRowView>(
+             ui_delegate_, navigation_handler_, permission, should_show_spacer));
+     toggle_row->AddObserver(this);
+-    if (automatic_downloads_reset_factory_ &&
+-        permission.type == ContentSettingsType::AUTOMATIC_DOWNLOADS) {
+-      toggle_row->UsePopoverToggleStyle(automatic_downloads_reset_factory_);
+-    }
+     toggle_row->SetProperty(views::kCrossAxisAlignmentKey,
+                             views::LayoutAlignment::kStretch);
+     syncable_permission_rows_.emplace(permission.type, toggle_row);
+@@ -519,11 +524,16 @@
+   // If a permission is in a non-default state or chooser object is present,
+   // show reset button.
+   reset_button_->SetVisible(false);
+-  UpdateResetButton(permission_info_list);
+   permissions_view_->AddChildView(
+       PageInfoViewFactory::CreateSeparator(separator_padding));
+ 
+-  PreferredSizeChanged();
++  if (automatic_downloads_reset_factory_ && syncable_permission_rows_.contains(
++          ContentSettingsType::AUTOMATIC_DOWNLOADS)) {
++    ApplyAutomaticDownloadsPopoverRow();
++  } else {
++    UpdateResetButton(permission_info_list);
++    PreferredSizeChanged();
++  }
+ }
+ 
+ void PageInfoMainView::UpdateResetButton(
+--- src.orig/chrome/browser/ui/views/extensions/BUILD.gn
++++ src/chrome/browser/ui/views/extensions/BUILD.gn
+@@ -80,6 +80,10 @@
+     "//chrome/browser/ui/views:bubble_menu_item_factory",
+     "//chrome/browser/ui/views:layout_provider",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/helium:native_ublock_action_icon" ]
++  }
++
+ }
+ 
+ source_set("extensions_menu_entry_view") {
+--- src.orig/chrome/browser/ui/views/helium/BUILD.gn
++++ src/chrome/browser/ui/views/helium/BUILD.gn
+@@ -58,6 +58,9 @@
+   if (is_mac) {
+     sources += [
+       "native_download_progress.h",
++      "native_popover_components.h",
++      "native_popover_components.mm",
++      "native_popover_row_metrics.h",
+       "native_frame_materials_mac.h",
+       "native_frame_materials_mac.mm",
+       "native_frame_separator.h",
+@@ -77,3 +80,24 @@
+     ]
+   }
+ }
++
++if (is_mac) {
++  source_set("native_ublock_action_icon") {
++    sources = [
++      "native_ublock_action_icon.cc",
++      "native_ublock_action_icon.h",
++    ]
++    public_deps = [
++      "//base",
++      "//skia",
++      "//ui/base",
++    ]
++    deps = [
++      ":native_frame_materials",
++      "//components/sessions",
++      "//content/public/browser",
++      "//extensions/browser",
++      "//extensions/common",
++    ]
++  }
++}
+--- /dev/null
++++ src/chrome/browser/ui/views/helium/native_ublock_action_icon.cc
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/helium/native_ublock_action_icon.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/extension_action.h"
++#include "extensions/browser/extension_action_manager.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/common/manifest.h"
++
++namespace helium {
++
++ui::ImageModel GetNativeUBlockActionIcon(
++    content::WebContents* contents,
++    const std::string& extension_id,
++    const gfx::Size& size,
++    base::RepeatingCallback<SkColor(const ui::ColorProvider&)> foreground) {
++  if (!contents || !extensions::Manifest::IsUBlockComponent(extension_id)) {
++    return {};
++  }
++  const auto tab_id = sessions::SessionTabHelper::IdForTab(contents);
++  if (!tab_id.is_valid()) {
++    return {};
++  }
++  auto* context = contents->GetBrowserContext();
++  const auto* extension =
++      extensions::ExtensionRegistry::Get(context)->enabled_extensions().GetByID(
++          extension_id);
++  const auto* action = extension
++                           ? extensions::ExtensionActionManager::Get(context)
++                                 ->GetExtensionAction(*extension)
++                           : nullptr;
++  if (!action) {
++    return {};
++  }
++  const std::string badge = action->GetDisplayBadgeText(tab_id.id());
++  // Preserve uBlock's warning artwork and yellow badge during startup.
++  if (badge == "!") {
++    return {};
++  }
++  // Bundled uBlock writes "(off)" into the tab title when filtering is paused,
++  // even when its user has turned off display of the numeric badge.
++  const bool filtering = !action->GetTitle(tab_id.id()).ends_with(" (off)");
++  return ui::ImageModel::FromImageGenerator(
++      base::BindRepeating(
++          [](bool filtering, const std::string& badge, gfx::Size size,
++             base::RepeatingCallback<SkColor(const ui::ColorProvider&)> foreground,
++             const ui::ColorProvider* colors) {
++            return colors ? NativeUBlockToolbarIcon(
++                                filtering, badge, size, foreground.Run(*colors))
++                          : gfx::ImageSkia();
++          },
++          filtering, badge, size, std::move(foreground)),
++      size);
++}
++
++}  // namespace helium
+--- /dev/null
++++ src/chrome/browser/ui/views/helium/native_ublock_action_icon.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_ACTION_ICON_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_ACTION_ICON_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/models/image_model.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace helium {
++// Returns an empty model when the extension should supply its own artwork.
++ui::ImageModel GetNativeUBlockActionIcon(
++    content::WebContents* contents,
++    const std::string& extension_id,
++    const gfx::Size& size,
++    base::RepeatingCallback<SkColor(const ui::ColorProvider&)> foreground);
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_ACTION_ICON_H_
+--- src.orig/chrome/browser/ui/views/toolbar/BUILD.gn
++++ src/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -411,6 +411,10 @@
+   if (is_mac) {
+     deps += [ "//chrome/browser/mac:sparkle_headers" ]
+   }
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/helium:native_ublock_action_icon" ]
++  }
++
+ }
+ 
+ if (!is_android) {
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
++++ src/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
+@@ -49,57 +49,8 @@
+ #include "ui/views/mouse_constants.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+-#include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
++#include "chrome/browser/ui/views/helium/native_ublock_action_icon.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_foreground_color.h"
+-#include "content/public/browser/web_contents.h"
+-#include "extensions/browser/extension_action.h"
+-#include "extensions/browser/extension_action_manager.h"
+-#include "extensions/browser/extension_registry.h"
+-#include "extensions/common/manifest.h"
+-
+-namespace {
+-
+-ui::ImageModel GetUBlockToolbarIcon(base::WeakPtr<ToolbarActionView> view,
+-                                    content::WebContents* contents,
+-                                    int tab_id,
+-                                    const std::string& id,
+-                                    const gfx::Size& size) {
+-  auto* context = contents->GetBrowserContext();
+-  const auto* extension =
+-      extensions::ExtensionRegistry::Get(context)->enabled_extensions().GetByID(
+-          id);
+-  const auto* action = extension
+-                           ? extensions::ExtensionActionManager::Get(context)
+-                                 ->GetExtensionAction(*extension)
+-                           : nullptr;
+-  if (!action) {
+-    return {};
+-  }
+-  const std::string badge = action->GetDisplayBadgeText(tab_id);
+-  // Preserve uBlock's warning artwork and yellow badge during startup.
+-  if (badge == "!") {
+-    return {};
+-  }
+-  // Bundled uBlock writes "(off)" into the tab title when filtering is paused,
+-  // even when its user has turned off display of the numeric badge.
+-  const bool filtering = !action->GetTitle(tab_id).ends_with(" (off)");
+-  return ui::ImageModel::FromImageGenerator(
+-      base::BindRepeating(
+-          [](base::WeakPtr<ToolbarActionView> view, bool filtering,
+-             const std::string& badge, gfx::Size size,
+-             const ui::ColorProvider* colors) {
+-            if (!view || !colors) {
+-              return gfx::ImageSkia();
+-            }
+-            return helium::NativeUBlockToolbarIcon(
+-                filtering, badge, size,
+-                GetToolbarForegroundColor(view.get(), view->GetVisualState()));
+-          },
+-          view, filtering, badge, size),
+-      size);
+-}
+-
+-}  // namespace
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ class ToolbarActionView::ContextMenuObserver
+@@ -266,14 +217,21 @@
+ 
+   ui::ImageModel icon;
+ #if BUILDFLAG(IS_MAC)
+-  if (extensions::Manifest::IsUBlockComponent(view_model_->GetId())) {
+-    icon = GetUBlockToolbarIcon(weak_factory_.GetWeakPtr(), web_contents,
+-                                tab_id.id(), view_model_->GetId(),
+-                                GetPreferredSize());
+-  }
++  icon = helium::GetNativeUBlockActionIcon(
++      web_contents, view_model_->GetId(), GetPreferredSize(),
++      base::BindRepeating([](base::WeakPtr<ToolbarActionView> view,
++                             const ui::ColorProvider&) -> SkColor {
++        return view ? GetToolbarForegroundColor(view.get(), view->GetVisualState())
++                    : SK_ColorTRANSPARENT;
++      }, weak_factory_.GetWeakPtr()));
+ #endif
+   if (icon.IsEmpty()) {
++#if BUILDFLAG(IS_MAC)
++    icon = view_model_->GetIcon(web_contents, GetPreferredSize(),
++                                helium::kNativeToolbarArtworkSize);
++#else
+     icon = view_model_->GetIcon(web_contents, GetPreferredSize());
++#endif
+   }
+   if (!icon.IsEmpty()) {
+     SetImageModel(views::Button::STATE_NORMAL, icon);
+--- src.orig/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ src/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -109,7 +109,7 @@
+ 
+ gfx::Insets GetPrimaryViewMargin() {
+ #if BUILDFLAG(IS_MAC)
+-  return gfx::Insets(10);
++  return gfx::Insets::TLBR(0, 10, 10, 10);
+ #else
+   return gfx::Insets::VH(ChromeLayoutProvider::Get()->GetDistanceMetric(
+                              views::DISTANCE_RELATED_CONTROL_VERTICAL),
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_button.h
++++ src/chrome/browser/ui/views/extensions/extensions_menu_button.h
+@@ -37,12 +37,13 @@
+   // HoverButton:
+   void AddedToWidget() override;
+ 
++  void UpdateState();
++
+   std::u16string_view label_text_for_testing() const {
+     return label()->GetText();
+   }
+ 
+  private:
+-  void UpdateState();
+   content::WebContents* GetCurrentWebContents() const;
+   void ButtonPressed();
+ 
+--- src.orig/chrome/browser/ui/views/controls/rich_hover_button.cc
++++ src/chrome/browser/ui/views/controls/rich_hover_button.cc
+@@ -191,6 +191,10 @@
+       subtitle_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+       subtitle_->SetAutoColorReadabilityEnabled(false);
+       base::Extend(subtitle_row_views_, AddFillerViews(children().size()));
++      // The subtitle and its spacers are part of the button's hit target.
++      for (views::View* view : subtitle_row_views_) {
++        view->SetCanProcessEventsWithinSubtree(false);
++      }
+     }
+     subtitle_->SetText(subtitle_text);
+   }
+--- src.orig/chrome/browser/ui/views/page_info/page_info_permission_content_view.cc
++++ src/chrome/browser/ui/views/page_info/page_info_permission_content_view.cc
+@@ -58,7 +58,8 @@
+     PageInfo* presenter,
+     ChromePageInfoUiDelegate* ui_delegate,
+     ContentSettingsType type,
+-    content::WebContents* web_contents)
++    content::WebContents* web_contents,
++    bool use_popover_spacing)
+     : presenter_(presenter), type_(type), ui_delegate_(ui_delegate) {
+   CHECK(web_contents);
+   web_contents_ = web_contents->GetWeakPtr();
+@@ -81,10 +82,14 @@
+ 
+   auto* permission_info_container =
+       AddChildView(std::make_unique<views::View>());
++  auto first_row_insets = button_insets;
++  if (use_popover_spacing) {
++    first_row_insets.set_top(0);
++  }
+   permission_info_container
+       ->SetLayoutManager(std::make_unique<views::FlexLayout>())
+       ->SetCrossAxisAlignment(views::LayoutAlignment::kStart)
+-      .SetInteriorMargin(button_insets);
++      .SetInteriorMargin(first_row_insets);
+ 
+   icon_ = permission_info_container->AddChildView(
+       std::make_unique<NonAccessibleImageView>());
+--- src.orig/chrome/browser/ui/views/page_info/page_info_permission_content_view.h
++++ src/chrome/browser/ui/views/page_info/page_info_permission_content_view.h
+@@ -64,7 +64,8 @@
+   PageInfoPermissionContentView(PageInfo* presenter,
+                                 ChromePageInfoUiDelegate* ui_delegate,
+                                 ContentSettingsType type,
+-                                content::WebContents* web_contents);
++                                content::WebContents* web_contents,
++                                bool use_popover_spacing = false);
+ 
+   ~PageInfoPermissionContentView() override;
+ 
+--- src.orig/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
++++ src/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
+@@ -36,7 +36,8 @@
+   security_view_ = AddChildView(std::make_unique<SecurityInformationView>(
+       ChromeLayoutProvider::Get()
+           ->GetInsetsMetric(views::INSETS_DIALOG)
+-          .left()));
++          .left(),
++      is_standalone_page));
+ 
+   if (is_standalone_page) {
+     const int bottom_margin = ChromeLayoutProvider::Get()->GetDistanceMetric(
+--- src.orig/chrome/browser/ui/views/page_info/page_info_view_factory.cc
++++ src/chrome/browser/ui/views/page_info/page_info_view_factory.cc
+@@ -30,6 +30,7 @@
+ #include "components/strings/grit/components_strings.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/color/color_id.h"
+ #include "ui/gfx/paint_vector_icon.h"
+@@ -39,7 +40,9 @@
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/separator.h"
++#include "ui/views/controls/styled_label.h"
+ #include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/fill_layout.h"
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/metadata/view_factory.h"
+ 
+@@ -51,12 +54,52 @@
+ 
+ namespace {
+ 
++class DescriptionLabelWrapper : public views::View {
++  METADATA_HEADER(DescriptionLabelWrapper, views::View)
++
++ public:
++  explicit DescriptionLabelWrapper(
++      int preferred_width,
++      std::unique_ptr<views::StyledLabel> label)
++      : preferred_width_(preferred_width) {
++    SetLayoutManager(std::make_unique<views::FillLayout>());
++    label_ = AddChildView(std::move(label));
++  }
++  ~DescriptionLabelWrapper() override = default;
++
++ private:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    CHECK(label_);
++    const int target_width = available_size.width().is_bounded()
++                                 ? available_size.width().value()
++                                 : preferred_width_;
++
++    return gfx::Size(target_width, label_->GetHeightForWidth(target_width));
++  }
++  const int preferred_width_;
++  raw_ptr<views::StyledLabel> label_ = nullptr;
++};
++
++BEGIN_METADATA(DescriptionLabelWrapper)
++END_METADATA
++
+ class PageInfoSubpageView : public views::View {
+  public:
+-  PageInfoSubpageView(std::unique_ptr<views::View> header,
++  PageInfoSubpageView(bool use_popover_spacing,
++                      std::unique_ptr<views::View> header,
+                       std::unique_ptr<views::View> content) {
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
++    // The popover header already supplies the gap above the first description.
++    if (use_popover_spacing && !content->children().empty()) {
++      auto* first = content->children().front().get();
++      if (const auto* margins = first->GetProperty(views::kMarginsKey)) {
++        auto insets = *margins;
++        insets.set_top(0);
++        first->SetProperty(views::kMarginsKey, insets);
++      }
++    }
+     AddChildView(std::move(header));
+     content_ = AddChildView(std::move(content));
+   }
+@@ -100,6 +143,14 @@
+ }
+ 
+ // static
++std::unique_ptr<views::View> PageInfoViewFactory::CreateDescriptionLabelWrapper(
++    int preferred_width,
++    std::unique_ptr<views::StyledLabel> label) {
++  return std::make_unique<DescriptionLabelWrapper>(preferred_width,
++                                                   std::move(label));
++}
++
++// static
+ std::unique_ptr<views::View> PageInfoViewFactory::CreateLabelWrapper() {
+   // Using the same constant as RichHoverButton so the labels are aligned.
+   const int icon_label_spacing = ChromeLayoutProvider::Get()->GetDistanceMetric(
+@@ -139,7 +190,7 @@
+     std::u16string title,
+     std::unique_ptr<views::View> content_view) {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(title, presenter_->GetSubjectNameForDisplay()),
++      use_popover_subpage_spacing_, CreateSubpageHeader(title, presenter_->GetSubjectNameForDisplay()),
+       std::move(content_view));
+ }
+ 
+@@ -153,7 +204,7 @@
+ 
+ std::unique_ptr<views::View> PageInfoViewFactory::CreateSecurityPageView() {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(
++      use_popover_subpage_spacing_, CreateSubpageHeader(
+           l10n_util::GetStringUTF16(IDS_PAGE_INFO_SECURITY_SUBPAGE_HEADER),
+           presenter_->GetSubjectNameForDisplay()),
+       std::make_unique<PageInfoSecurityContentView>(
+@@ -164,15 +215,15 @@
+     ContentSettingsType type,
+     content::WebContents* web_contents) {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(PageInfoUI::PermissionTypeToUIString(type),
++      use_popover_subpage_spacing_, CreateSubpageHeader(PageInfoUI::PermissionTypeToUIString(type),
+                           presenter_->GetSubjectNameForDisplay()),
+       std::make_unique<PageInfoPermissionContentView>(presenter_, ui_delegate_,
+-                                                      type, web_contents));
++                                                      type, web_contents, use_popover_subpage_spacing_));
+ }
+ 
+ std::unique_ptr<views::View> PageInfoViewFactory::CreateCookiesPageView() {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(
++      use_popover_subpage_spacing_, CreateSubpageHeader(
+           l10n_util::GetStringUTF16(IDS_PAGE_INFO_COOKIES_HEADER),
+           presenter_->GetSubjectNameForDisplay()),
+       std::make_unique<PageInfoCookiesContentView>(presenter_));
+@@ -180,7 +231,7 @@
+ 
+ std::unique_ptr<views::View> PageInfoViewFactory::CreateNoisePageView() {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(
++      use_popover_subpage_spacing_, CreateSubpageHeader(
+           l10n_util::GetStringUTF16(IDS_PAGE_INFO_HELIUM_NOISE_HEADER),
+           presenter_->GetSubjectNameForDisplay()),
+       std::make_unique<PageInfoNoiseContentView>(presenter_, ui_delegate_));
+@@ -189,7 +240,7 @@
+ std::unique_ptr<views::View>
+ PageInfoViewFactory::CreateMerchantTrustPageView() {
+   return std::make_unique<PageInfoSubpageView>(
+-      CreateSubpageHeader(
++      use_popover_subpage_spacing_, CreateSubpageHeader(
+           l10n_util::GetStringUTF16(IDS_PAGE_INFO_MERCHANT_TRUST_HEADER),
+           presenter_->GetSubjectNameForDisplay()),
+       std::make_unique<PageInfoMerchantTrustContentView>());
+--- src.orig/chrome/browser/ui/views/page_info/security_information_view.cc
++++ src/chrome/browser/ui/views/page_info/security_information_view.cc
+@@ -53,8 +53,8 @@
+ BEGIN_METADATA(SecurityInformationView, WidthAwareLabel)
+ END_METADATA
+ 
+-SecurityInformationView::SecurityInformationView(int side_margin)
+-    : side_margin_(side_margin) {
++SecurityInformationView::SecurityInformationView(int side_margin, bool is_subpage)
++    : side_margin_(side_margin), is_subpage_(is_subpage) {
+   icon_ = AddChildView(std::make_unique<NonAccessibleImageView>());
+ 
+   security_summary_label_ = AddChildView(std::make_unique<WidthAwareLabel>());
+@@ -284,7 +284,9 @@
+                  views::LayoutAlignment::kStart, 1.0f,
+                  views::TableLayout::ColumnSize::kUsePreferred, 0, 0)
+       .AddPaddingColumn(views::TableLayout::kFixedSize, side_margin)
+-      .AddPaddingRow(views::TableLayout::kFixedSize, row_insets.top())
++      .AddPaddingRow(views::TableLayout::kFixedSize,
++                     uses_popover_row_style_ && is_subpage_ ? 0
++                                                           : row_insets.top())
+       .AddRows(4, views::TableLayout::kFixedSize)
+       .AddPaddingRow(
+           views::TableLayout::kFixedSize,
+--- src.orig/chrome/browser/ui/views/page_info/security_information_view.h
++++ src/chrome/browser/ui/views/page_info/security_information_view.h
+@@ -19,7 +19,7 @@
+   METADATA_HEADER(SecurityInformationView, views::View)
+ 
+  public:
+-  explicit SecurityInformationView(int side_margin);
++  explicit SecurityInformationView(int side_margin, bool is_subpage = false);
+   SecurityInformationView(const SecurityInformationView&) = delete;
+   SecurityInformationView& operator=(const SecurityInformationView&) = delete;
+   ~SecurityInformationView() override;
+@@ -61,6 +61,7 @@
+   void AdjustContentWidth(int w);
+ 
+   const int side_margin_;
++  const bool is_subpage_;
+   bool uses_popover_row_style_ = false;
+   int min_label_width_ = 0;
+ 
+--- src.orig/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ src/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -153,7 +153,7 @@
+   return {};
+ }
+ gfx::ImageSkia NativeToolbarSymbol(const views::View*, const char*, int,
+-                                 SkColor) {
++                                 SkColor, const char*) {
+   return {};
+ }
+ std::optional<SkColor> NativeGlassColor(const views::View*, NativeGlassColorRole) {
+--- src.orig/chrome/browser/ui/views/helium/native_frame_materials.h
++++ src/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -35,7 +35,7 @@
+                                          gfx::Canvas& canvas);
+ gfx::ImageSkia NativeToolbarSymbol(const views::View* view,
+                                  const char* icon_name, int size,
+-                                 SkColor color);
++                                 SkColor color, const char* symbol_override);
+ 
+ // Semantic action overrides keep shared vector icons (e.g. Settings) distinct.
+ const char* NativeToolbarSymbolNameForAction(int action_id);
+@@ -53,6 +53,7 @@
+ #if BUILDFLAG(IS_MAC)
+ SkColor NativeTabCaptureColor(const views::View* view);
+ inline constexpr int kNativePopoverRowCornerRadius = 11;
++inline constexpr int kNativeToolbarArtworkSize = 16;
+ inline constexpr int kNativeDownloadButtonSize = 36;
+ inline constexpr int kNativeDownloadSymbolPointSize = 13;
+ void ConfigureNativePopoverHighlight(views::View& view,
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ src/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -322,12 +322,8 @@
+                                           SkColor disabled_color,
+                                           const char* native_symbol_name) {
+   const int icon_size = GetIconSize();
+-  const auto native =
+-      icon.name && native_symbol_name && helium::IsFloatingToolbarControl(this)
+-          ? helium::NativeToolbarSymbolForName(native_symbol_name, icon_size,
+-                                               SK_ColorBLACK)
+-          : helium::NativeToolbarSymbol(this, icon.name, icon_size,
+-                                        SK_ColorBLACK);
++  const auto native = helium::NativeToolbarSymbol(
++      this, icon.name, icon_size, SK_ColorBLACK, native_symbol_name);
+   if (!native.isNull()) {
+     SetAnimationDuration(base::Milliseconds(100));
+     SetAnimateOnStateChange(true);
+--- src.orig/chrome/browser/ui/extensions/extension_action_view_model.cc
++++ src/chrome/browser/ui/extensions/extension_action_view_model.cc
+@@ -285,13 +285,15 @@
+ 
+ ui::ImageModel ExtensionActionViewModel::GetIcon(
+     content::WebContents* web_contents,
+-    const gfx::Size& size) {
++    const gfx::Size& size,
++                         int artwork_size) {
+   if (!ExtensionIsValid()) {
+     return ui::ImageModel();
+   }
+ 
+-  return ui::ImageModel::FromImageSkia(
+-      gfx::ImageSkia(GetIconImageSource(web_contents, size), size));
++  auto source = GetIconImageSource(web_contents, size);
++  source->set_artwork_size(artwork_size);
++  return ui::ImageModel::FromImageSkia(gfx::ImageSkia(std::move(source), size));
+ }
+ 
+ std::u16string ExtensionActionViewModel::GetActionName() const {
+--- src.orig/chrome/browser/ui/extensions/extension_action_view_model.h
++++ src/chrome/browser/ui/extensions/extension_action_view_model.h
+@@ -73,7 +73,8 @@
+   base::CallbackListSubscription RegisterIconUpdateObserver(
+       base::RepeatingClosure observer) override;
+   ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                         const gfx::Size& size) override;
++                         const gfx::Size& size,
++                         int artwork_size = 0) override;
+   std::u16string GetActionName() const override;
+   std::u16string GetActionTitle(
+       content::WebContents* web_contents) const override;
+--- src.orig/chrome/browser/ui/extensions/icon_with_badge_image_source.cc
++++ src/chrome/browser/ui/extensions/icon_with_badge_image_source.cc
+@@ -193,11 +193,16 @@
+     skia = gfx::ImageSkiaOperations::CreateHSLShiftedImage(skia, {-1, 0, 0.6});
+   }
+ 
+-  int x_offset = std::floor(
+-      (size().width() - extensions::ExtensionAction::ActionIconSize()) / 2.0);
+-  int y_offset = std::floor(
+-      (size().height() - extensions::ExtensionAction::ActionIconSize()) / 2.0);
+-  canvas->DrawImageInt(skia, x_offset, y_offset);
++  const int base_size = extensions::ExtensionAction::ActionIconSize();
++  const int extent = artwork_size_ > 0 ? artwork_size_ : base_size;
++  const int x_offset = std::floor((size().width() - extent) / 2.0);
++  const int y_offset = std::floor((size().height() - extent) / 2.0);
++  if (extent == base_size) {
++    canvas->DrawImageInt(skia, x_offset, y_offset);
++  } else {
++    canvas->DrawImageInt(skia, 0, 0, skia.width(), skia.height(), x_offset,
++                         y_offset, extent, extent, true);
++  }
+ 
+   // Draw a badge on the provided browser action icon's canvas.
+   PaintBadge(canvas);
+--- src.orig/chrome/browser/ui/extensions/icon_with_badge_image_source.h
++++ src/chrome/browser/ui/extensions/icon_with_badge_image_source.h
+@@ -54,6 +54,7 @@
+ 
+   void SetIcon(const gfx::Image& icon);
+   void SetBadge(std::unique_ptr<Badge> badge);
++  void set_artwork_size(int size) { artwork_size_ = size; }
+   void set_grayscale(bool grayscale) { grayscale_ = grayscale; }
+   void set_paint_blocked_actions_decoration(bool should_paint) {
+     paint_blocked_actions_decoration_ = should_paint;
+@@ -89,6 +90,7 @@
+ 
+   // The base icon to draw.
+   gfx::Image icon_;
++  int artwork_size_ = 0;
+ 
+   // An optional badge to draw over the base icon.
+   std::unique_ptr<Badge> badge_;
+--- src.orig/chrome/browser/ui/toolbar/test_toolbar_action_view_model.cc
++++ src/chrome/browser/ui/toolbar/test_toolbar_action_view_model.cc
+@@ -30,7 +30,8 @@
+ 
+ ui::ImageModel TestToolbarActionViewModel::GetIcon(
+     content::WebContents* web_contents,
+-    const gfx::Size& size) {
++    const gfx::Size& size,
++                         int artwork_size) {
+   return ui::ImageModel();
+ }
+ 
+--- src.orig/chrome/browser/ui/toolbar/test_toolbar_action_view_model.h
++++ src/chrome/browser/ui/toolbar/test_toolbar_action_view_model.h
+@@ -27,7 +27,8 @@
+   base::CallbackListSubscription RegisterIconUpdateObserver(
+       base::RepeatingClosure observer) override;
+   ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                         const gfx::Size& size) override;
++                         const gfx::Size& size,
++                         int artwork_size = 0) override;
+   std::u16string GetActionName() const override;
+   std::u16string GetActionTitle(
+       content::WebContents* web_contents) const override;
+--- src.orig/chrome/browser/ui/toolbar/toolbar_action_view_model.h
++++ src/chrome/browser/ui/toolbar/toolbar_action_view_model.h
+@@ -124,7 +124,8 @@
+ 
+   // Returns the icon to use for the given |web_contents| and |size|.
+   virtual ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                                 const gfx::Size& size) = 0;
++                                 const gfx::Size& size,
++                         int artwork_size = 0) = 0;
+ 
+   // Returns the name of the action.
+   virtual std::u16string GetActionName() const = 0;
+--- src.orig/chrome/browser/ui/views/page_info/page_info_cookies_content_view.cc
++++ src/chrome/browser/ui/views/page_info/page_info_cookies_content_view.cc
+@@ -27,7 +27,6 @@
+ #include "ui/views/controls/styled_label.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
+-#include "ui/views/layout/fill_layout.h"
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/vector_icons.h"
+ #include "ui/views/view_class_properties.h"
+@@ -96,36 +95,6 @@
+ BEGIN_METADATA(ThirdPartyCookieLabelWrapper)
+ END_METADATA
+ 
+-class CookiesDescriptionLabelWrapper : public views::View {
+-  METADATA_HEADER(CookiesDescriptionLabelWrapper, views::View)
+-
+- public:
+-  explicit CookiesDescriptionLabelWrapper(
+-      int max_width,
+-      std::unique_ptr<views::StyledLabel> label)
+-      : max_width_(max_width) {
+-    SetLayoutManager(std::make_unique<views::FillLayout>());
+-    label_ = AddChildView(std::move(label));
+-  }
+-  ~CookiesDescriptionLabelWrapper() override = default;
+-
+- private:
+-  gfx::Size CalculatePreferredSize(
+-      const views::SizeBounds& available_size) const override {
+-    CHECK(label_);
+-    const int target_width = available_size.width().is_bounded()
+-                                 ? available_size.width().value()
+-                                 : max_width_;
+-
+-    return gfx::Size(target_width, label_->GetHeightForWidth(target_width));
+-  }
+-  const int max_width_;
+-  raw_ptr<views::StyledLabel> label_ = nullptr;
+-};
+-
+-BEGIN_METADATA(CookiesDescriptionLabelWrapper)
+-END_METADATA
+-
+ }  // namespace
+ 
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PageInfoCookiesContentView,
+@@ -158,7 +127,7 @@
+   // Use a wrapper for the description label to ensure its height is set
+   // correctly after subsequent text changes and styling.
+   cookies_description_wrapper_ =
+-      AddChildView(std::make_unique<CookiesDescriptionLabelWrapper>(
++      AddChildView(PageInfoViewFactory::CreateDescriptionLabelWrapper(
+           max_label_width, std::move(label)));
+   cookies_description_wrapper_->SetProperty(views::kMarginsKey, button_insets);
+ 
+--- src.orig/chrome/browser/ui/views/page_info/page_info_noise_content_view.cc
++++ src/chrome/browser/ui/views/page_info/page_info_noise_content_view.cc
+@@ -51,15 +51,15 @@
+ 
+   const auto button_insets = layout_provider->GetInsetsMetric(
+       ChromeInsetsMetric::INSETS_PAGE_INFO_HOVER_BUTTON);
+-  auto* description_label =
+-      AddChildView(std::make_unique<views::StyledLabel>());
++  auto description_label = std::make_unique<views::StyledLabel>();
+   description_label->SetText(
+       l10n_util::GetStringUTF16(IDS_PAGE_INFO_HELIUM_NOISE_DESCRIPTION));
+   description_label->SetDefaultTextStyle(views::style::STYLE_BODY_3);
+   description_label->SetDefaultEnabledColorId(kColorPageInfoForeground);
+-  description_label->SetProperty(views::kMarginsKey, button_insets);
+-  description_label->SizeToFit(PageInfoViewFactory::kMinBubbleWidth -
+-                               button_insets.width());
++  AddChildView(PageInfoViewFactory::CreateDescriptionLabelWrapper(
++                   PageInfoViewFactory::kMinBubbleWidth - button_insets.width(),
++                   std::move(description_label)))
++      ->SetProperty(views::kMarginsKey, button_insets);
+ 
+   const int vertical_margin = layout_provider->GetDistanceMetric(
+       DISTANCE_CONTENT_LIST_VERTICAL_MULTI);
+--- src.orig/chrome/browser/ui/views/page_info/page_info_view_factory.h
++++ src/chrome/browser/ui/views/page_info/page_info_view_factory.h
+@@ -17,6 +17,10 @@
+ class PageInfo;
+ class PageInfoNavigationHandler;
+ 
++namespace views {
++class StyledLabel;
++}
++
+ // A factory class that creates pages and individual views for page info.
+ class PageInfoViewFactory {
+  public:
+@@ -96,6 +100,11 @@
+   // labels). Use with flex layout only.
+   [[nodiscard]] static std::unique_ptr<views::View> CreateLabelWrapper();
+ 
++  // Measures the description at its available width as the text wraps.
++  [[nodiscard]] static std::unique_ptr<views::View> CreateDescriptionLabelWrapper(
++      int preferred_width,
++      std::unique_ptr<views::StyledLabel> label);
++
+   // ICONS:
+   // Only add helper methods for icons referenced in multiple files. If the icon
+   // is only used in one view, prefer using |GetImageModel()|.
+--- /dev/null
++++ src/chrome/browser/ui/views/helium/native_popover_components.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_COMPONENTS_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_COMPONENTS_H_
++
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ref.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/views/masked_targeter_delegate.h"
++
++namespace views {
++class Label;
++class LabelButton;
++class Separator;
++}  // namespace views
++
++namespace helium::popover_row {
++
++inline constexpr int kPanelInset = 10;
++
++void StyleTitle(views::Label& label);
++std::unique_ptr<views::Label> CreateTitle(std::u16string text);
++std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset);
++void ConfigureFooter(views::LabelButton& button,
++                     const char* symbol,
++                     int highlight_inset);
++
++// Adjacent circular controls overlap visually and divide that overlap at its
++// midpoint for input. Margins and the mirrored hit mask use the same edge.
++enum class SharedEdge { kNone, kLeading, kTrailing };
++class ActionTarget : public views::MaskedTargeterDelegate {
++ public:
++  explicit ActionTarget(views::View& button);
++  gfx::Insets SetEdge(SharedEdge edge);
++
++ private:
++  bool GetHitTestMask(SkPath* mask) const override;
++  const raw_ref<views::View> button_;
++  gfx::Insets hit_insets_;
++};
++
++}  // namespace helium::popover_row
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_POPOVER_COMPONENTS_H_
+--- /dev/null
++++ src/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++
++#import <AppKit/AppKit.h>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/separator.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/view_targeter.h"
++
++namespace helium::popover_row {
++
++void StyleTitle(views::Label& label) {
++  label.SetHorizontalAlignment(gfx::ALIGN_CENTER);
++  NSFont* font = [NSFont systemFontOfSize:NSFont.systemFontSize
++                                   weight:NSFontWeightRegular];
++  label.SetSubpixelRenderingEnabled(false);
++  label.SetFontList(gfx::FontList(gfx::Font((__bridge CTFontRef)font)));
++  label.SetLineHeight(label.font_list().GetHeight());
++}
++
++std::unique_ptr<views::Label> CreateTitle(std::u16string text) {
++  auto title =
++      std::make_unique<views::Label>(text, views::style::CONTEXT_DIALOG_TITLE);
++  StyleTitle(*title);
++  title->SetBorder(views::CreateEmptyBorder(kTitleInsets));
++  return title;
++}
++
++std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset) {
++  auto separator = std::make_unique<views::Separator>();
++  separator->SetOrientation(views::Separator::Orientation::kHorizontal);
++  separator->SetBorder(
++      views::CreateEmptyBorder(gfx::Insets::VH(0, horizontal_inset)));
++  separator->SetProperty(views::kMarginsKey, gfx::Insets::VH(kFooterMargin, 0));
++  return separator;
++}
++
++void ConfigureFooter(views::LabelButton& button,
++                     const char* symbol,
++                     int highlight_inset) {
++  button.SetImageModel(
++      views::Button::STATE_NORMAL,
++      ui::ImageModel::FromImageGenerator(
++          base::BindRepeating(
++              [](const char* name, const ui::ColorProvider* colors) {
++                return NativeToolbarSymbolForName(
++                    name, kIconSlot, colors->GetColor(ui::kColorIcon), 16);
++              },
++              symbol),
++          gfx::Size(kIconSlot, kIconSlot)));
++  button.SetImageLabelSpacing(kIconLabelGap);
++  button.SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(
++      (kSingleLineHeight - kIconSlot) / 2, highlight_inset + kLeadingInset)));
++  button.SetAnimateOnStateChange(false);
++  ConfigureNativePopoverHighlight(button, /*is_icon_button=*/false,
++                                  highlight_inset);
++}
++
++ActionTarget::ActionTarget(views::View& button) : button_(button) {
++  button.SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
++}
++
++gfx::Insets ActionTarget::SetEdge(SharedEdge edge) {
++  const int leading = edge == SharedEdge::kLeading ? kSharedActionEdge : 0;
++  const int trailing = edge == SharedEdge::kTrailing ? kSharedActionEdge : 0;
++  hit_insets_ = gfx::Insets::TLBR(0, leading, 0, trailing);
++  return gfx::Insets::TLBR(0, leading ? -leading : kActionLeadingMargin, 0,
++                           -trailing);
++}
++
++bool ActionTarget::GetHitTestMask(SkPath* mask) const {
++  gfx::Rect bounds = button_->GetLocalBounds();
++  bounds.Inset(hit_insets_);
++  *mask = SkPath::Rect(gfx::RectToSkRect(button_->GetMirroredRect(bounds)));
++  return true;
++}
++
++}  // namespace helium::popover_row
