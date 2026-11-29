@@ -25,6 +25,10 @@ for both the SF Symbol and the count. Draw counts 1–99 inside the shield in
 up. At 100 and above, including abbreviated counts, use
 `exclamationmark.shield` alone. Zero and hidden counts show the plain shield
 while filtering. Preserve uBlock’s startup warning and popup behavior.
+Dragging a pinned extension uses its displayed toolbar icon. Dropping or
+cancelling the drag restores the current tab’s shield and blocked count.
+
+[Reorder validation](../builds/2026-11-28-ublock-toolbar-reorder.json)
 
 [Paired build and toolbar verification](../builds/2026-11-28-ublock-toolbar-symbol.json)
 
