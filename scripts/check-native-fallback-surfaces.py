@@ -24,6 +24,7 @@ surface_end = frame.index('\n@end', frame.index('@implementation HeliumGlassSurf
 surface = frame[surface_start:surface_end + len('\n@end')]
 surface = surface.replace('if (@available(macOS 26, *))', 'if (@available(macOS 99, *))')
 command_class = command[command.rindex('namespace {',0,command.index('constexpr CGFloat kCommandShadowBlur')):command.index('@interface HeliumCommandResults')]
+command_class = command_class.replace('if (@available(macOS 26, *))', 'if (@available(macOS 99, *))')
 construct = command[command.index('  if (!native_->material) {'):command.index('\n}', command.index('  if (!native_->material) {'))]
 constants = command[command.index('constexpr int kShadowTopInset'):command.index('constexpr gfx::Insets')] + command[command.index('constexpr int kWidth'):command.index('// The native host handles clicks')]
 radius_source = (args.source / 'chrome/browser/ui/views/helium/frame_corner_radius_mac.mm').read_text()

@@ -32,18 +32,16 @@ command = (args.source / 'chrome/browser/ui/helium/helium_command_bar_view_mac.m
 start = command.index('  NSAppearance* appearance =')
 end = command.index('\n}', start)
 command_material = command[start:end].replace('helium::NativeGlassThemeTintColor(browser_view)', 'NativeGlassThemeTintColor(browser_view)')
-command_class = command[command.index('@interface HeliumCommandMaterial'):command.index('@interface HeliumCommandResults')]
-constants = command[command.index('constexpr int kWidth'):command.index('int CommandBarHeight')]
-if "  const bool content_aware =" in command_material:
-    policy = command_material.index("  const bool content_aware =")
-    material = command_material.index("  if (@available(macOS 26, *))", policy)
-    command_material = command_material[:policy] + command_material[material:]
+command_class = command[command.rindex('namespace {', 0, command.index('constexpr CGFloat kCommandShadowBlur')):command.index('@interface HeliumCommandResults')]
+constants = (command[command.index('constexpr int kShadowTopInset'):command.index('constexpr gfx::Insets')]
+             + command[command.index('constexpr int kWidth'):command.index('int CommandBarHeight')])
 start = colors.index('void SetNativeGlassControlAppearance(')
 bridge = colors[start:colors.index('std::optional<SkColor> NativeGlassControlColor(', start)]
 prefix = r'''
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <array>
 #include <cassert>
 #include <cstdio>
 struct CommandNative { NSView* material = nil; };
@@ -346,13 +344,14 @@ int main() {
       NSView* pane = [[NSView alloc] initWithFrame:NSMakeRect(0,0,560,68)];
       NSView* popup = MakeCommandMaterial(pane, dark, aware, &browser);
       assert(popup.subviews.count == 2);
-      NSView* backdrop = popup.subviews.firstObject;
-      NSGlassEffectView* glass = (NSGlassEffectView*)popup.subviews.lastObject;
+      NSView* clip = popup.subviews.firstObject;
+      NSGlassEffectView* glass = (NSGlassEffectView*)clip.subviews.firstObject;
       assert([glass isKindOfClass:NSGlassEffectView.class]);
-      assert(glass.contentView == pane && pane.appearance == nil);
+      assert(clip.layer.masksToBounds && glass.style == NSGlassEffectViewStyleRegular);
+      assert(popup.subviews.lastObject == pane && pane.appearance == nil);
       assert([glass.tintColor isEqual:NativeGlassThemeTintColor(&browser)]);
-      assert(glass.cornerRadius == 18 && backdrop.layer.cornerRadius == 18);
-      assert(!backdrop.hidden && Dark(popup) == bool(dark));
+      assert(glass.cornerRadius == 18 && clip.layer.cornerRadius == 18);
+      assert(Dark(popup) == bool(dark));
     }
   }
   __block NSInteger notifications = 0;

@@ -41,10 +41,20 @@ int main() { @autoreleasepool {
    pane.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
    NSTextField* input=[[NSTextField alloc] initWithFrame:NSMakeRect(16,14,200,24)];input.bordered=NO;input.drawsBackground=NO;input.stringValue=@"test query"; [pane addSubview:input];
    NSView* material=Create(dark,pane);[window.contentView addSubview:material];
-   auto* frost=(NSVisualEffectView*)material.subviews[0];
-   auto* backing=material.subviews[1];
-   auto* glass=(NSGlassEffectView*)material.subviews[2];
-   assert(material.subviews.count==4 && material.subviews[3]==pane);
+   NSView* clip = material.subviews.firstObject;
+   auto* glass = (NSGlassEffectView*)clip.subviews.firstObject;
+   auto* frost = (NSVisualEffectView*)glass.contentView.subviews.firstObject;
+   NSView* backing = frost.subviews.firstObject;
+   auto* edge = (CAShapeLayer*)material.layer.sublayers[1];
+   assert(material.subviews.count == 2 && material.subviews.lastObject == pane);
+   assert(clip.layer.masksToBounds && clip.layer.cornerRadius == kGlassCornerRadius);
+   assert([edge isKindOfClass:CAShapeLayer.class]);
+   assert([edge.fillRule isEqual:kCAFillRuleEvenOdd]);
+   assert(fabs(CGColorGetAlpha(edge.fillColor) - .10) < .001);
+   assert(edge.shadowOpacity == 0);
+   if (dark) {
+     assert(fabs(CGColorGetAlpha(glass.contentView.layer.borderColor) - .28) < .001);
+   }
    [window makeKeyWindow];[window makeFirstResponder:input];
    NSTextView* editor=(NSTextView*)input.currentEditor;assert(editor);
    editor.selectedRange=NSMakeRange(2,3);
@@ -56,16 +66,25 @@ int main() { @autoreleasepool {
      [CATransaction flush];
      NSDate* until=[NSDate dateWithTimeIntervalSinceNow:.02];
      while ([until timeIntervalSinceNow]>0) [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:until];
-     assert(CGRectEqualToRect(frost.frame,material.bounds));
+     NSRect interior = NSInsetRect(material.bounds, .5, .5);
+     interior.size.height -= 1;
+     assert(CGRectEqualToRect(frost.frame, interior));
+     assert(CGRectEqualToRect(clip.frame, material.bounds));
+     assert(CGRectEqualToRect(edge.frame, NSInsetRect(material.bounds, -.5, -.5)));
+     assert(CGRectEqualToRect(CGPathGetBoundingBox(edge.path), edge.bounds));
+     assert(!CGPathContainsPoint(edge.path, nullptr,
+         CGPointMake(CGRectGetMidX(edge.bounds), CGRectGetMidY(edge.bounds)), true));
+     assert(CGPathContainsPoint(edge.path, nullptr,
+         CGPointMake(CGRectGetMidX(edge.bounds), .25), true));
      assert(frost.material==NSVisualEffectMaterialPopover);
      assert(frost.blendingMode==NSVisualEffectBlendingModeBehindWindow);
      assert(frost.alphaValue==1);
-     assert(CGRectEqualToRect(backing.frame,material.bounds));
+     assert(CGRectEqualToRect(backing.frame,frost.bounds));
      assert(CGRectEqualToRect(glass.frame,material.bounds));
      assert(CGRectEqualToRect(pane.frame,material.bounds));
      assert(pane.superview==material && pane.alphaValue==1);
-     assert(fabs(glass.alphaValue-.3)<.001);
-     assert(glass.style==NSGlassEffectViewStyleClear);
+     assert(glass.alphaValue == 1);
+     assert(glass.style==NSGlassEffectViewStyleRegular);
      assert([glass.tintColor isEqual:helium::NativeGlassThemeTintColor(nullptr)]);
      assert(material.layer.sublayers.firstObject.contents);
      assert(input.currentEditor==editor);assert(NSEqualRanges(editor.selectedRange,NSMakeRange(2,3)));
@@ -85,7 +104,7 @@ int main() { @autoreleasepool {
    [material removeFromSuperview];
   }
   [window orderOut:nil];
-  puts("PASS: production Clear glass retains profile tone, attached content, editor focus/selection, backing and rounded shadow across 162 size/background/appearance states");
+  puts("PASS: production Regular glass retains the fine edge, profile tone, focus/selection and continuous shadow across 162 size/background/appearance states");
  }
 } }
 '''.replace('CONSTRUCTION',construction)

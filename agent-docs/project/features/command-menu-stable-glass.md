@@ -1,11 +1,16 @@
 # Stable command-menu glass
 
-Both Cmd+T and Cmd+/ use `HeliumCommandBarView`. On macOS 26, the current
-material uses native popover frost, a 32% neutral backing, and native Clear
-Liquid Glass at 30% layer opacity. AppKit draws the edge highlights and shading.
-The theme's 5%-alpha tint is applied to the glass. The older macOS material
-uses the native popover fallback. Both use the same
-[continuous shadow](command-bar-corners.md#accepted-behavior).
+Cmd+T and Cmd+/ share `HeliumCommandBarView`. On macOS 26 and later,
+the menu uses the address bar’s Regular Liquid Glass with the theme’s 5% tint.
+A clipped 18 pt rounded container confines the glass’s own shadow to the panel.
+A frosted popover face with a 32% neutral backing leaves a 1.5 pt lip of glass
+at the top and 0.5 pt elsewhere. Dark appearance shades the lip with 28% black.
+
+A 0.5 pt band of 10% black runs just outside the panel. Its hollow shape
+produces a crisp edge at Retina scale. Both materials retain the
+[continuous outer shadow](command-bar-corners.md#accepted-behavior) as the
+menu changes height. Older macOS versions use the native popover fallback.
+See the [fine-edge validation](../builds/2026-11-28-command-menu-fine-edge.json).
 
 ## November 11 material policy
 
