@@ -1,0 +1,127 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -188,6 +188,7 @@
+ 
+ @implementation HeliumCommandMaterial {
+   CALayer* _shadowLayer;
++  CAShapeLayer* _outerEdge;
+ }
+ - (instancetype)initWithFrame:(NSRect)frame {
+   if ((self = [super initWithFrame:frame])) {
+@@ -195,10 +196,23 @@
+     self.clipsToBounds = NO;
+     _shadowLayer = [CALayer layer];
+     [self.layer insertSublayer:_shadowLayer atIndex:0];
++    if (@available(macOS 26, *)) {
++      _outerEdge = [CAShapeLayer layer];
++      _outerEdge.fillColor =
++          [NSColor.blackColor colorWithAlphaComponent:.10].CGColor;
++      _outerEdge.fillRule = kCAFillRuleEvenOdd;
++      [self.layer insertSublayer:_outerEdge above:_shadowLayer];
++    }
+     [self updateShadow];
+   }
+   return self;
+ }
++- (void)viewDidChangeBackingProperties {
++  [super viewDidChangeBackingProperties];
++  if (self.window) {
++    _outerEdge.contentsScale = self.window.backingScaleFactor;
++  }
++}
+ - (void)setFrameSize:(NSSize)size {
+   [super setFrameSize:size];
+   [self updateShadow];
+@@ -220,6 +234,20 @@
+   [CATransaction setDisableActions:YES];
+   _shadowLayer.frame = frame;
+   _shadowLayer.contents = shadow;
++  if (@available(macOS 26, *)) {
++    // Fill only the half-point band outside the glass.
++    const CGFloat spread = .5;
++    _outerEdge.frame = CGRectInset(bounds, -spread, -spread);
++    NSBezierPath* rim = [NSBezierPath
++        bezierPathWithRoundedRect:_outerEdge.bounds
++                          xRadius:kGlassCornerRadius + spread
++                          yRadius:kGlassCornerRadius + spread];
++    [rim appendBezierPath:[NSBezierPath
++        bezierPathWithRoundedRect:NSInsetRect(_outerEdge.bounds, spread, spread)
++                          xRadius:kGlassCornerRadius
++                          yRadius:kGlassCornerRadius]];
++    _outerEdge.path = rim.CGPath;
++  }
+   [CATransaction commit];
+ }
+ @end
+@@ -547,32 +575,52 @@
+   if (@available(macOS 26, *)) {
+     NSView* material = [[HeliumCommandMaterial alloc] initWithFrame:pane.frame];
+     material.appearance = appearance;
+-    // Soften background detail behind the clear material.
+-    auto* frost = CreateCommandPopoverEffect(material.bounds);
+-    [material addSubview:frost];
++    NSGlassEffectView* glass =
++        [[NSGlassEffectView alloc] initWithFrame:material.bounds];
++    glass.style = NSGlassEffectViewStyleRegular;
++    glass.cornerRadius = kGlassCornerRadius;
++    glass.tintColor = helium::NativeGlassThemeTintColor(browser_view);
++    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    NSView* face = [[NSView alloc] initWithFrame:glass.bounds];
++    if (dark) {
++      face.wantsLayer = YES;
++      face.layer.cornerRadius = kGlassCornerRadius;
++      face.layer.borderWidth = 1.5;
++      face.layer.borderColor =
++          [NSColor.blackColor colorWithAlphaComponent:.28].CGColor;
++    }
++    glass.contentView = face;
+ 
+-    NSView* backdrop = [[NSView alloc] initWithFrame:material.bounds];
++    // Regular glass casts a size-dependent shadow of its own. Confine it
++    // to the panel outline so its own shadow stays inside.
++    NSView* clip = [[NSView alloc] initWithFrame:material.bounds];
++    clip.wantsLayer = YES;
++    clip.layer.cornerRadius = kGlassCornerRadius;
++    clip.layer.masksToBounds = YES;
++    clip.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [clip addSubview:glass];
++    [material addSubview:clip];
++
++    // Expose a narrow lip of native glass around the frosted face. Leave
++    // slightly more glass along the top, where the reflection catches light.
++    NSRect interior = NSInsetRect(face.bounds, .5, .5);
++    interior.size.height -= 1;
++    auto* frost = CreateCommandPopoverEffect(interior);
++    frost.layer.cornerRadius = kGlassCornerRadius - 1;
++    [face addSubview:frost];
++    NSView* backdrop = [[NSView alloc] initWithFrame:frost.bounds];
+     backdrop.wantsLayer = YES;
+-    backdrop.layer.cornerRadius = kGlassCornerRadius;
+     backdrop.layer.backgroundColor =
+         [(dark ? NSColor.blackColor : NSColor.whiteColor)
+             colorWithAlphaComponent:.32].CGColor;
+-    // Retain the profile's neutral backing at every size. Clear glass lets
+-    // the command menu supply a consistent shadow as the panel resizes.
+     backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+-    [material addSubview:backdrop];
+-    NSGlassEffectView* glass =
+-        [[NSGlassEffectView alloc] initWithFrame:material.bounds];
+-    glass.style = NSGlassEffectViewStyleClear;
+-    glass.tintColor = helium::NativeGlassThemeTintColor(browser_view);
+-    glass.cornerRadius = kGlassCornerRadius;
+-    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+-    // Blend the glass highlights over the frosting. Put the controls above
+-    // both materials so their opacity and contrast stay independent.
+-    glass.alphaValue = .3;
+-    glass.contentView = [[NSView alloc] initWithFrame:glass.bounds];
+-    [material addSubview:glass];
++    [frost addSubview:backdrop];
+ 
++    pane.wantsLayer = YES;
++    pane.layer.cornerRadius = kGlassCornerRadius;
++    pane.layer.borderWidth = .5;
++    pane.layer.borderColor =
++        [NSColor.blackColor colorWithAlphaComponent:.20].CGColor;
+     pane.frame = material.bounds;
+     [material addSubview:pane];
+     native_->material = material;
