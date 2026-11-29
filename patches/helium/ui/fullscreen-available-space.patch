@@ -1,0 +1,391 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.h
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.h
+@@ -46,6 +46,7 @@
+ @class HeliumGlassCloseButton;
+ @class HeliumSidebarDivider;
+ @class HeliumPinnedSidebarInput;
++@class NSTimer;
+ @class HeliumHeaderScrollRouter;
+ @class NSEvent;
+ @class NSView;
+@@ -136,6 +137,9 @@
+   // Calculate the y offset the top UI needs to shift down due to showing the
+   // slide down menu bar at the very top in full screen.
+   int TopUIFullscreenYOffset() const;
++  void UpdateFullscreenChromeGeometryTimer();
++  void ScheduleFullscreenChromeGeometrySample(base::TimeDelta delay);
++  void SampleFullscreenChromeGeometry();
+   void LayoutWindowControlsOverlay();
+   void UpdateFloatingWindowControls(bool presented);
+   void UpdateFloatingToolbar(const gfx::Rect& region, bool presented);
+@@ -181,6 +185,9 @@
+       caption_button_placeholder_container_ = nullptr;
+ 
+   FullscreenToolbarController* __strong fullscreen_toolbar_controller_;
++  NSTimer* __strong fullscreen_chrome_geometry_timer_ = nil;
++  base::TimeTicks fullscreen_chrome_fast_sampling_until_;
++  int fullscreen_chrome_top_offset_ = 0;
+ 
+   // The browser owns the host; the tracker tolerates client-view teardown.
+   views::ViewTracker floating_address_host_;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3901,6 +3901,7 @@
+ 
+ BrowserFrameViewMac::~BrowserFrameViewMac() {
+   page_top_drag_weak_factory_.InvalidateWeakPtrs();
++  [fullscreen_chrome_geometry_timer_ invalidate];
+   if (page_top_drag_monitor_) {
+     [NSEvent removeMonitor:page_top_drag_monitor_];
+   }
+@@ -4549,9 +4550,7 @@
+   }
+ 
+   if (HasFloatingAddressBar()) {
+-    return helium::NativeFullscreenTopControlsOffset(
+-        GetBrowserView(),
+-        [[fullscreen_toolbar_controller_ menubarTracker] menubarFraction]);
++    return fullscreen_chrome_top_offset_;
+   }
+   if (fullscreen_utils::IsInContentFullscreen(GetBrowserView()->browser())) {
+     return 0;
+@@ -4580,6 +4579,78 @@
+          (menu_bar_height + title_bar_height);
+ }
+ 
++void BrowserFrameViewMac::UpdateFullscreenChromeGeometryTimer() {
++  if (!GetBrowserView()->IsFullscreen() || !HasFloatingAddressBar() ||
++      !fullscreen_toolbar_controller_) {
++    [fullscreen_chrome_geometry_timer_ invalidate];
++    fullscreen_chrome_geometry_timer_ = nil;
++    fullscreen_chrome_fast_sampling_until_ = {};
++    fullscreen_chrome_top_offset_ = 0;
++  } else if (!fullscreen_chrome_geometry_timer_) {
++    ScheduleFullscreenChromeGeometrySample(base::TimeDelta());
++  }
++}
++
++void BrowserFrameViewMac::ScheduleFullscreenChromeGeometrySample(
++    base::TimeDelta delay) {
++  auto weak = page_top_drag_weak_factory_.GetWeakPtr();
++  fullscreen_chrome_geometry_timer_ =
++      [NSTimer timerWithTimeInterval:delay.InSecondsF()
++                             repeats:NO
++                               block:^(NSTimer*) {
++                                 if (weak) {
++                                   weak->SampleFullscreenChromeGeometry();
++                                 }
++                               }];
++  // Sample even while AppKit tracks a system menu in a nested run loop.
++  [NSRunLoop.mainRunLoop addTimer:fullscreen_chrome_geometry_timer_
++                        forMode:NSRunLoopCommonModes];
++}
++
++void BrowserFrameViewMac::SampleFullscreenChromeGeometry() {
++  fullscreen_chrome_geometry_timer_ = nil;
++  if (!GetWidget() || GetWidget()->IsClosed()) {
++    return;
++  }
++  auto* view = GetBrowserView();
++  if (!view->IsFullscreen() || !HasFloatingAddressBar()) {
++    UpdateFullscreenChromeGeometryTimer();
++    return;
++  }
++  NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  if (!window.onActiveSpace ||
++      !(window.occlusionState & NSWindowOcclusionStateVisible)) {
++    ScheduleFullscreenChromeGeometrySample(base::Milliseconds(250));
++    return;
++  }
++
++  const int previous_offset = fullscreen_chrome_top_offset_;
++  fullscreen_chrome_top_offset_ =
++      helium::NativeFullscreenTopControlsOffset(view).value_or(previous_offset);
++  const bool changed = fullscreen_chrome_top_offset_ != previous_offset;
++  const NSRect screen = window.screen.frame;
++  const NSPoint pointer = NSEvent.mouseLocation;
++  const CGFloat sampling_depth =
++      helium::kNativeFullscreenMenuBarMaxHeight + fullscreen_chrome_top_offset_;
++  const bool pointer_near_menu =
++      pointer.x >= NSMinX(screen) && pointer.x < NSMaxX(screen) &&
++      pointer.y >= NSMaxY(screen) - sampling_depth &&
++      pointer.y <= NSMaxY(screen);
++  // Continue sampling at animation cadence through the OS's hide delay,
++  // then go back to a slower cadence while the menu and pointer are settled.
++  const auto now = base::TimeTicks::Now();
++  if (changed || pointer_near_menu) {
++    fullscreen_chrome_fast_sampling_until_ = now + base::Milliseconds(500);
++  }
++  ScheduleFullscreenChromeGeometrySample(
++      now < fullscreen_chrome_fast_sampling_until_ ? base::Milliseconds(16)
++                                                   : base::Milliseconds(100));
++  if (changed) {
++    view->InvalidateLayout();
++    view->DeprecatedLayoutImmediately();
++  }
++}
++
+ void BrowserFrameViewMac::LayoutWindowControlsOverlay() {
+   const int frame_available_height =
+       GetBrowserView()->GetWebAppFrameToolbarPreferredSize().height() +
+@@ -4637,6 +4708,7 @@
+   if (!GetWidget() || GetWidget()->IsClosed() || !browser_view->toolbar()) {
+     return;
+   }
++  UpdateFullscreenChromeGeometryTimer();
+   if (!page_top_drag_monitor_ && HasFloatingAddressBar()) {
+     auto weak = page_top_drag_weak_factory_.GetWeakPtr();
+     page_top_drag_monitor_ = [NSEvent
+@@ -4797,6 +4869,7 @@
+       sidebar->IsDrawn() && browser_view->GetSideChromeRevealRatio() > 0) {
+     sidebar_header = views::View::ConvertRectToTarget(
+         sidebar, browser_view, sidebar->GetLocalBounds());
++    sidebar_header.Inset(gfx::Insets::TLBR(TopUIFullscreenYOffset(), 0, 0, 0));
+     sidebar_header.set_height(std::min(52, sidebar_header.height()));
+   }
+   const bool in_sidebar_header = sidebar_header.Contains(cursor);
+@@ -4914,7 +4987,7 @@
+       !view->IsVerticalTabStripRightAligned() && !presented && !side.IsEmpty()
+           ? side.x() + 8
+           : 8;
+-  // All chrome follows the menu-bar fraction, including a pinned sidebar.
++  // All controls follow the menu bar's live overlap.
+   const int y = 8 + TopUIFullscreenYOffset();
+   host->SetBoundsRect(
+       gfx::Rect(x, y,
+@@ -5530,6 +5603,7 @@
+   }
+   const bool detached = !view->IsZenModeSideChromePinned();
+   const bool right = view->IsVerticalTabStripRightAligned();
++  const int top_offset = TopUIFullscreenYOffset();
+   const bool show_toggle = view->GetProfile()->GetPrefs()->GetBoolean(
+       prefs::kShowVerticalTabsCollapseButton);
+   if (!detached) {
+@@ -5546,8 +5620,8 @@
+         sidebar, view, sidebar->GetLocalBounds());
+     const int outer_resize = view->IsFullscreen() ? 0 : 6;
+     const int header =
+-        right ? 10 :
+-        std::max(0, 52 + TopUIFullscreenYOffset() - input_bounds.y());
++        right ? 10 + top_offset
++              : std::max(0, 52 + top_offset - input_bounds.y());
+     input_bounds.Inset(gfx::Insets::TLBR(header, right ? 5 : outer_resize,
+                                          outer_resize,
+                                          right ? outer_resize : 5));
+@@ -5632,8 +5706,8 @@
+     // window clip; excluding them here can cut off the top of New Tab.
+     // Keep the existing tab geometry identical to the pinned sidebar.
+     const int header_clearance =
+-        right ? 10 :
+-        std::max(0, 8 + 36 + TopUIFullscreenYOffset() - bounds.y());
++        right ? 10 + top_offset
++              : std::max(0, 8 + 36 + top_offset - bounds.y());
+     floating_sidebar_material_.controlsWindow =
+         floating_sidebar_widget_->GetNativeWindow().GetNativeNSWindow();
+     // Row padding belongs inside the scrollable content. The native child
+@@ -5691,7 +5765,8 @@
+     const gfx::Rect sidebar_bounds = views::View::ConvertRectToTarget(
+         sidebar, view, sidebar->GetLocalBounds());
+     button_host->SetBounds(sidebar_bounds.right() - 36 - kGlassControlInset,
+-                           sidebar_bounds.y() + kGlassControlInset, 36, 36);
++                           sidebar_bounds.y() + top_offset + kGlassControlInset,
++                           36, 36);
+   }
+   floating_sidebar_button_.themeTintColor =
+       helium::NativeGlassThemeTintColor(view);
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1109,16 +1109,18 @@
+         top_offset = ScaleExtent(top_offset, zen.top_chrome_ratio);
+       }
+ #if BUILDFLAG(IS_MAC)
+-      if (static_cast<BrowserView*>(views().browser_view)
+-              ->browser_widget()
+-              ->GetFrameView()
+-              ->HasFloatingAddressBar()) {
+-        // Both sidebar modes follow the same AppKit menu-bar animation.
+-        top_offset = static_cast<BrowserView*>(views().browser_view)
+-                         ->browser_widget()
+-                         ->GetFrameView()
+-                         ->GetFloatingChromeTopOffset();
++      const auto* frame = static_cast<BrowserView*>(views().browser_view)
++                              ->browser_widget()
++                              ->GetFrameView();
++      int fullscreen_content_inset = 0;
++      if (frame->HasFloatingAddressBar()) {
++        // The sidebar surface reaches the top edge while its content clears
++        // the menu bar in both pinned and floating modes.
++        top_offset = 0;
++        fullscreen_content_inset = frame->GetFloatingChromeTopOffset();
+       }
++      views().vertical_tab_strip_region_view->SetFullscreenTopInsetForLayout(
++          fullscreen_content_inset);
+ #endif
+ 
+       const int vertical_tab_strip_height =
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -569,6 +569,13 @@
+   content_area_view_->SetVisible(floating_content_placeholder_->GetVisible());
+ }
+ 
++void VerticalTabStripRegionView::SetFullscreenTopInsetForLayout(int inset) {
++  if (fullscreen_top_inset_ != inset) {
++    fullscreen_top_inset_ = inset;
++    InvalidateLayout();
++  }
++}
++
+ bool VerticalTabStripRegionView::ContainsRegionView(
+     const views::View* view) const {
+   return Contains(view) || content_area_view_->Contains(view);
+@@ -590,6 +597,8 @@
+       organizer_panel_view_ ? organizer_panel_view_->GetPreferredSize()
+                             : gfx::Size();
+ 
++  const gfx::Insets content_insets =
++      interior_margin_ + gfx::Insets::TLBR(fullscreen_top_inset_, 0, 0, 0);
+   // Host size will be based on given bounds, or on preferred sizes if not
+   // specified.
+   layout.host_size = gfx::Size(
+@@ -597,10 +606,10 @@
+           std::max(tab_strip_size.width(), organizer_panel_size.width())),
+       size_bounds.height().value_or(
+           std::max(tab_strip_size.height(), organizer_panel_size.height()) +
+-          interior_margin_.height()));
++          content_insets.height()));
+   gfx::Rect available(layout.host_size);
+ 
+-  available.Inset(interior_margin_);
++  available.Inset(content_insets);
+ 
+   // Just so that there's never a zero-size tabstrip.
+   available.set_height(std::max(1, available.height()));
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -107,6 +107,7 @@
+ 
+   void SetFloatingControlsHost(views::View* host);
+   void LayoutFloatingControls();
++  void SetFullscreenTopInsetForLayout(int inset);
+   bool ContainsRegionView(const views::View* view) const override;
+ 
+   void UpdateInteriorMargin();
+@@ -256,6 +257,7 @@
+ 
+   // Padding around the content area, set by UpdateInteriorMargin().
+   gfx::Insets interior_margin_;
++  int fullscreen_top_inset_ = 0;
+ 
+   raw_ptr<VerticalTabStripHeaderView> header_view_ = nullptr;
+   raw_ptr<SidebarFooterView> footer_ = nullptr;
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -104,9 +104,10 @@
+                        : x < kSidebarTopRevealWidth;
+ }
+ 
+-// Move only by menu-bar space that is not already outside the content window.
+-int NativeFullscreenTopControlsOffset(const BrowserView* view,
+-                                      double menubar_fraction);
++inline constexpr int kNativeFullscreenMenuBarMaxHeight = 80;
++// The part of the system menu bar that currently covers fullscreen content.
++// An unavailable Window Server snapshot leaves the previous reading in place.
++std::optional<int> NativeFullscreenTopControlsOffset(const BrowserView* view);
+ // The menu bar and camera-safe strip above the available fullscreen content.
+ bool IsPointerAboveNativeFullscreenContent(const BrowserView* view,
+                                            int top_offset);
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -4,6 +4,7 @@
+ 
+ #import "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ 
++#import <CoreGraphics/CoreGraphics.h>
+ #import <objc/runtime.h>
+ 
+ #include <algorithm>
+@@ -463,8 +464,32 @@
+   return view->GetWidget()->GetNativeWindow().GetNativeNSWindow().inLiveResize;
+ }
+ 
+-int NativeFullscreenTopControlsOffset(const BrowserView* view,
+-                                      double menubar_fraction) {
++namespace {
++
++CGFloat FullscreenMenuBarOverlap(CGRect display,
++                                 CGRect menu,
++                                 CGFloat content_top_gap) {
++  constexpr CGFloat kMinimumMenuBarHeight = 18;
++  constexpr CGFloat kFrameTolerance = 1;
++  const CGFloat height = CGRectGetHeight(menu);
++  const CGFloat menu_top = CGRectGetMinY(menu) - CGRectGetMinY(display);
++  const CGFloat horizontal_origin_delta =
++      CGRectGetMinX(menu) - CGRectGetMinX(display);
++  const CGFloat width_delta = CGRectGetWidth(menu) - CGRectGetWidth(display);
++  if (height < kMinimumMenuBarHeight ||
++      height > kNativeFullscreenMenuBarMaxHeight ||
++      std::abs(horizontal_origin_delta) > kFrameTolerance ||
++      std::abs(width_delta) > kFrameTolerance ||
++      menu_top > kFrameTolerance) {
++    return 0;
++  }
++  return std::max<CGFloat>(
++      0, std::min(height, menu_top + height) - content_top_gap);
++}
++
++}  // namespace
++
++std::optional<int> NativeFullscreenTopControlsOffset(const BrowserView* view) {
+   if (!view || !view->GetWidget() || !view->IsFullscreen()) {
+     return 0;
+   }
+@@ -476,14 +501,40 @@
+   }
+   const NSRect bounds = [window convertRectToScreen:
+       [content convertRect:content.bounds toView:nil]];
+-  const CGFloat menu_height =
+-      NSApplication.sharedApplication.mainMenu.menuBarHeight;
+-  const CGFloat menu_bottom = NSMaxY(screen.frame) -
+-      menu_height * std::clamp(menubar_fraction, 0.0, 1.0);
+-  // Always-visible menus and camera safe areas may already lower the window.
+-  // Derive the remaining occlusion on every layout, including initial entry.
+-  return static_cast<int>(std::ceil(
+-      std::max<CGFloat>(0, NSMaxY(bounds) - menu_bottom)));
++  const CGFloat content_top_gap =
++      std::max<CGFloat>(0, NSMaxY(screen.frame) - NSMaxY(bounds));
++  if (content_top_gap >= kNativeFullscreenMenuBarMaxHeight) {
++    return 0;
++  }
++  NSNumber* display_id = screen.deviceDescription[@"NSScreenNumber"];
++  if (!display_id || window.windowNumber <= 0) {
++    return 0;
++  }
++  // The window and screen visible frame can both stay fixed while the menu
++  // bar slides over the window. Read its current edge from the Window Server.
++  NSArray<NSDictionary*>* windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
++      kCGWindowListOptionOnScreenAboveWindow,
++      static_cast<CGWindowID>(window.windowNumber)));
++  if (!windows) {
++    return std::nullopt;
++  }
++  const CGRect display = CGDisplayBounds(display_id.unsignedIntValue);
++  const int menu_level = CGWindowLevelForKey(kCGMainMenuWindowLevelKey);
++  CGFloat overlap = 0;
++  for (NSDictionary* info in windows) {
++    if ([info[(__bridge NSString*)kCGWindowLayer] intValue] != menu_level) {
++      continue;
++    }
++    CGRect menu;
++    NSDictionary* menu_bounds = info[(__bridge NSString*)kCGWindowBounds];
++    if (menu_bounds &&
++        CGRectMakeWithDictionaryRepresentation(
++            (__bridge CFDictionaryRef)menu_bounds, &menu)) {
++      overlap = std::max(
++          overlap, FullscreenMenuBarOverlap(display, menu, content_top_gap));
++    }
++  }
++  return static_cast<int>(std::ceil(overlap));
+ }
+ 
+ bool IsPointerInNativeWindowHoverArea(const BrowserView* view,
