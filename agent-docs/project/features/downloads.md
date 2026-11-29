@@ -61,7 +61,8 @@ filename larger and darker than its status. Keep each label on a single
 line and fade its trailing edge when it runs out of room. Reserve space
 for quick actions while their buttons are visible.
 Display the “Opening in” countdown without a trailing ellipsis.
-Keep **Show in Finder** visible whenever it is available. Use the 13 pt `folder`
+Reveal **Show in Finder** while the pointer or keyboard focus is inside its
+completed download row. Hide it again when both leave. Use the 13 pt `folder`
 SF Symbol in the filename's foreground color at 70% opacity in a 36 pt circular
 button. Hovering Finder brings the symbol to full opacity, highlights only that
 button and replaces the status text with **Show in Finder**. This replaces
