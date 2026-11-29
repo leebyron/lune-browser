@@ -11,14 +11,15 @@ import tempfile
 def check(source, arch):
     views = source / 'chrome/browser/ui/views'
     native = (views / 'helium/native_frame_materials_mac.mm').read_text()
-    start = native.index('int NativeFullscreenTopControlsOffset(')
+    start = native.rindex('namespace {', 0, native.index('CGFloat FullscreenMenuBarOverlap('))
     methods = native[start:native.index('\n}  // namespace helium', start)]
     header = (views / 'helium/native_frame_materials.h').read_text()
     constants = '\n'.join(re.findall(
         r'inline constexpr int kNative(?:(?:Top|Side)Chrome'
-        r'(?:Reveal|Retention)Distance|Toolbar(?:ControlHeight|VerticalPadding)) = \d+;',
+        r'(?:Reveal|Retention)Distance|Toolbar(?:ControlHeight|VerticalPadding)'
+        r'|FullscreenMenuBarMaxHeight) = \d+;',
         header))
-    assert len(constants.splitlines()) == 6
+    assert len(constants.splitlines()) == 7
     geometry = '\n'.join(re.findall(
         r'inline constexpr bool Is(?:WithinNativeTopChromeRetention|InNativeSidebarTopHoverColumn)'
         r'\([^}]+}', header))
@@ -31,7 +32,16 @@ def check(source, arch):
     pointer_decision = '\n'.join([
         sidebar_header, above, reveal, in_window, retention])
     assert 'helium::IsPointerAboveNativeFullscreenContent(' in frame
-    assert 'helium::NativeFullscreenTopControlsOffset(' in frame
+    assert 'helium::NativeFullscreenTopControlsOffset(view).value_or(previous_offset)' in frame
+    assert 'return fullscreen_chrome_top_offset_;' in frame
+    assert 'background->SetBoundsRect(bounds);' in frame
+    assert frame.index('background->SetBoundsRect(bounds);') < frame.index(
+        'bounds.Inset(gfx::Insets::TLBR(header_clearance, 0, 0, 0));')
+    tab_layout = (views / 'frame/layout/browser_view_tabbed_layout_impl.cc').read_text()
+    assert 'top_offset = 0;\n        fullscreen_content_inset = frame->GetFloatingChromeTopOffset();' in tab_layout
+    sidebar_layout = (views / 'frame/vertical_tab_strip_region_view.cc').read_text()
+    assert 'available.Inset(content_insets);' in sidebar_layout
+    assert 'interior_margin_ + gfx::Insets::TLBR(fullscreen_top_inset_, 0, 0, 0)' in sidebar_layout
     view = (views / 'frame/browser_view.cc').read_text()
     gap = view[view.index('  const bool has_cursor ='):]
     gap = gap[:gap.index('  bool in_hover_window')]
@@ -65,6 +75,7 @@ def check(source, arch):
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <optional>
 #define BUILDFLAG(x) 1
 struct BrowserView;
 namespace gfx {
@@ -104,21 +115,9 @@ static NSPoint pointer;
 @implementation TestEvent
 + (NSPoint)mouseLocation { return pointer; }
 @end
-@interface TestMenu : NSObject
-@property CGFloat menuBarHeight;
-@end
-@implementation TestMenu
-@end
-@interface TestApplication : NSObject
-@property(strong) TestMenu* mainMenu;
-+ (instancetype)sharedApplication;
-@end
-static TestApplication* application;
-@implementation TestApplication
-+ (instancetype)sharedApplication { return application; }
-@end
 @interface TestScreen : NSObject
 @property NSRect frame;
+@property NSDictionary* deviceDescription;
 @end
 @implementation TestScreen
 @end
@@ -137,6 +136,7 @@ static TestApplication* application;
 @property(strong) TestContent* contentView;
 @property CGFloat backingScaleFactor;
 @property NSPoint origin;
+@property NSInteger windowNumber;
 - (NSRect)convertRectToScreen:(NSRect)r;
 - (NSPoint)convertPointFromScreen:(NSPoint)p;
 @end
@@ -186,12 +186,29 @@ struct BrowserView {
 namespace fullscreen_utils {
 bool IsInContentFullscreen(const BrowserView* view) { return view->content_fullscreen; }
 }
+static CGRect display_bounds;
+static NSArray<NSDictionary*>* window_snapshot;
+CGRect TestDisplayBounds(CGDirectDisplayID display) {
+  assert(display == 37);
+  return display_bounds;
+}
+CFArrayRef TestWindowList(CGWindowListOption option, CGWindowID window) {
+  assert(option == kCGWindowListOptionOnScreenAboveWindow && window == 12);
+  return window_snapshot ? (CFArrayRef)CFBridgingRetain(window_snapshot) : nullptr;
+}
+NSDictionary* WindowInfo(CGRect bounds, int level) {
+  return @{
+    (__bridge NSString*)kCGWindowLayer: @(level),
+    (__bridge NSString*)kCGWindowBounds:
+        CFBridgingRelease(CGRectCreateDictionaryRepresentation(bounds))
+  };
+}
+#define CGDisplayBounds TestDisplayBounds
+#define CGWindowListCopyWindowInfo TestWindowList
 #define NSEvent TestEvent
-#define NSApplication TestApplication
 namespace helium {
 ''' + constants + '\n' + geometry + '\n' + methods + r'''
 }
-#undef NSApplication
 #undef NSEvent
 using namespace helium;
 ''' + eligibility + old_trigger_width + '\n' + side_trigger + r'''
@@ -242,14 +259,17 @@ bool SidebarTopRetained(bool right, int x, int y, int offset) {
   return within_side_retention;
 }
 int main() { @autoreleasepool {
-  application=[TestApplication new]; application.mainMenu=[TestMenu new];
   TestScreen* screen=[TestScreen new]; TestContent* content=[TestContent new];
+  screen.deviceDescription = @{@"NSScreenNumber": @37};
   TestWindow* window=[TestWindow new]; window.screen=screen; window.contentView=content;
+  window.windowNumber = 12;
   Widget widget{window}; BrowserView view{&widget};
-  assert(NativeFullscreenTopControlsOffset(nullptr,1)==0);
+  assert(NativeFullscreenTopControlsOffset(nullptr)==0);
   assert(!IsPointerAboveNativeFullscreenContent(nullptr,0));
+  const int menu_level = CGWindowLevelForKey(kCGMainMenuWindowLevelKey);
   for (NSPoint origin : {NSMakePoint(0,0),NSMakePoint(-1920,200),NSMakePoint(0,-1080)}) {
     screen.frame=NSMakeRect(origin.x,origin.y,1920,1080); window.origin=origin;
+    display_bounds = CGRectMake(origin.x, -origin.y, 1920, 1080);
     const CGFloat screen_top=NSMaxY(screen.frame);
     for (CGFloat scale : {1.,2.}) {
       window.backingScaleFactor=scale;
@@ -257,12 +277,22 @@ int main() { @autoreleasepool {
         view.fullscreen=true; view.content_fullscreen=page;
         for (CGFloat native_gap : {0.,24.,30.,38.,74.}) {
           content.bounds=NSMakeRect(0,0,1920,1080-native_gap);
-          for (CGFloat height : {24.,30.,38.}) {
-            application.mainMenu.menuBarHeight=height;
-            // Initial fullscreen, menu animation in/out, and a changed setting.
-            for (double fraction : {0.,.25,.5,1.,.5,.25,0.,1.}) {
-              int offset=NativeFullscreenTopControlsOffset(&view,fraction);
-              CGFloat menu_bottom=screen_top-height*fraction;
+          for (CGFloat height : {22.,24.,30.,38.,52.}) {
+            // Both the animation and a visibility change use the actual bar edge.
+            for (CGFloat exposed : {-8.,0.,height/4,height/2,height,height,
+                                    height/2,height/4,0.,height}) {
+              window_snapshot = @[
+                WindowInfo(CGRectOffset(display_bounds, 0, -1080), menu_level),
+                WindowInfo(CGRectMake(origin.x, -origin.y, 1920, 100), menu_level),
+                WindowInfo(CGRectMake(origin.x, -origin.y, 1920, 5), menu_level),
+                WindowInfo(CGRectMake(origin.x+80, -origin.y, 60, 38), menu_level),
+                WindowInfo(CGRectMake(origin.x, -origin.y, 1920, 42), menu_level+1),
+                WindowInfo(CGRectMake(origin.x, -origin.y+120, 1920, 38), menu_level),
+                WindowInfo(CGRectMake(origin.x, -origin.y+exposed-height, 1920, height),
+                           menu_level)
+              ];
+              int offset=NativeFullscreenTopControlsOffset(&view).value();
+              CGFloat menu_bottom=screen_top-exposed;
               CGFloat native_top=screen_top-native_gap;
               CGFloat available_top=native_top-offset;
               if (native_top<=menu_bottom) assert(offset==0);
@@ -393,17 +423,24 @@ int main() { @autoreleasepool {
         view.fullscreen = false;
       }
       view.top_hover = true;
-      assert(NativeFullscreenTopControlsOffset(&view,1)==0);
+      assert(NativeFullscreenTopControlsOffset(&view)==0);
       assert(!IsPointerAboveNativeFullscreenContent(&view,0));
     }
   }
   // Moving the native window below an always-visible menu must not add the
   // same inset a second time: both initial and settled states align equally.
-  view.fullscreen=true; application.mainMenu.menuBarHeight=30;
+  view.fullscreen=true;
+  window_snapshot = @[WindowInfo(CGRectMake(CGRectGetMinX(display_bounds),
+      CGRectGetMinY(display_bounds), 1920, 30), menu_level)];
   content.bounds=NSMakeRect(0,0,1920,1080);
-  assert(NativeFullscreenTopControlsOffset(&view,1)==30);
+  assert(NativeFullscreenTopControlsOffset(&view)==30);
   content.bounds=NSMakeRect(0,0,1920,1050);
-  assert(NativeFullscreenTopControlsOffset(&view,1)==0);
+  assert(NativeFullscreenTopControlsOffset(&view)==0);
+  content.bounds=NSMakeRect(0,0,1920,1080);
+  window_snapshot = @[];
+  assert(NativeFullscreenTopControlsOffset(&view)==0);
+  window_snapshot = nil;
+  assert(!NativeFullscreenTopControlsOffset(&view).has_value());
   assert(Retained(true,true,true,108,44));
   assert(!Retained(true,true,true,109,44));
   assert(SideRetained(false,344,0,216));

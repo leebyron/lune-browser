@@ -9,7 +9,8 @@ The November 18, 2026 baseline was adopted in signed input `inputs/native-chrome
 - In both app and webpage fullscreen, any menu-bar or camera-safe strip above the available content is eligible for top reveal, together with one physical pixel inside that content. With no such strip, top entry uses the ordinary 4-point interior distance. The same 64-pixel retention below the header applies. Other screens remain excluded, and webpage fullscreen never gains side reveal.
 - The active native window polls the pointer every 100 ms because window mouse events do not cover exterior proximity. This proximity poller stops on deactivation; independent editing/menu retention keeps its existing behavior.
 - Webpage and extension fullscreen suppress the sidebar at its shared eligibility and native presentation boundaries. Side rails, traffic-light hover, direct reveal, saved pinning, menu/focus holds and stale animation state cannot expose a sidebar or its input hosts. Preferences remain unchanged, and ordinary windowed or app-fullscreen behavior returns on exit.
-- App and webpage fullscreen derive header placement from the live content window and the visible menu-bar fraction. Only menu-bar space that overlaps the content contributes an offset. An always-visible menu or camera area already outside the window is not counted twice, including on initial fullscreen entry. Menu animation and changing the visibility setting use the same calculation. Native fullscreen exit controls remain available.
+- In app and webpage fullscreen, Lune's floating toolbar and window controls follow the live bottom edge of the system menu bar. Only the part of the bar that covers the content window contributes an offset. The same calculation handles a bar that is always visible and a window that AppKit has already moved below the menu or camera area. Native fullscreen exit controls remain available.
+- Pinned and floating sidebar surfaces extend to the top of the browser window. Their contents, controls, and input areas move down by the fullscreen clearance, and the sidebar surface fills the area above them.
 
 ## Source and validation
 
@@ -27,3 +28,27 @@ The November 24 update synchronizes the sidebar toggle with the toolbar, gives
 the visible sidebar header the native top reveal rail, and narrows the shared
 interior rail to 4 points. The right toggle moves into its own trailing glass
 unit on the toolbar. [Combined adoption evidence](../builds/2026-11-24-sidebar-toolbar-hover.json).
+
+The fullscreen available-space follow-up measures the menu bar using its
+Window Server level and bounds on the browser's current display. On macOS
+27.2.1, AppKit's fullscreen window frame, content layout rectangle, and screen
+visible frame stayed fixed during the slide. The old hide notification arrived
+while the bar still covered the full top strip. Window Server geometry provides
+the current overlap throughout the motion. Sampling runs faster near the menu
+and while the overlap is changing.
+[Core Graphics window metadata](https://developer.apple.com/documentation/coregraphics/cgwindowlistcopywindowinfo(_:_:)).
+
+In the Apple silicon preview, 10-point pointer steps reproduced the jump
+in 26.1128.1. The control moved up at the 40-point step, about 3.4 seconds
+before the menu bar started to retreat. The preview held the controls through
+the delay and followed the retreat. With macOS set to keep the menu bar
+visible, AppKit placed the fullscreen window below the 30-point menu bar and
+the controls stayed at their usual 8-point inset. Native checks also exercised
+hidden toolbar and sidebar entry from the screen edge and the reserved strip,
+the toolbar's 64-point retention, and the 128-point sidebar retention.
+The arm64 browsing, UI, Settings, artwork, and persistence smoke checks pass.
+The focused geometry fixture passes natively on arm64 and under Rosetta for
+x86_64.
+
+The paired adoption builds, smoke checks, and source identities are in the
+[validation record](../builds/2026-11-28-fullscreen-available-space.json).
