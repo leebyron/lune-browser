@@ -15,6 +15,19 @@
 - Right-click, Control-click and a 500 ms hold on Back, Forward and Reload open AppKit context menus at the cursor using Chromium's existing items and commands. Keep the toolbar visible while the menu tracks. Consume a recognized hold before mouse-up can also click. When the menu is unavailable, allow the ordinary click. Reload offers its menu in Reload mode with DevTools open or closed. Its existing shortcuts appear in AppKit's trailing shortcut column. [Native menu validation](../builds/2026-11-27-native-toolbar-menu-adoption.json)
 - A second click on Site Information must leave the bubble closed after release. Observe the bubble widget hiding or destruction during a press over its icon, then suppress that release's reopen action. Clear any unused latch after dispatch. A mouse-down monitor alone lost the race with Chromium focus-loss dismissal.
 
+## uBlock Origin toolbar icon
+
+The bundled uBlock Origin toolbar action shows `shield` while filtering and
+`shield.slash` when filtering is paused for the current site. Align their
+shield outlines when toggling. Use the neighboring toolbar buttons’ foreground
+for both the SF Symbol and the count. Draw counts 1–99 inside the shield in
+7 pt bold system type, fitted within 9 pt and offset 0.25 pt left and 0.5 pt
+up. At 100 and above, including abbreviated counts, use
+`exclamationmark.shield` alone. Zero and hidden counts show the plain shield
+while filtering. Preserve uBlock’s startup warning and popup behavior.
+
+[Paired build and toolbar verification](../builds/2026-11-28-ublock-toolbar-symbol.json)
+
 ## Site Information popover
 
 The address capsule opens Site Information in a transient AppKit popover.
