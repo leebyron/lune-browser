@@ -13,7 +13,7 @@ hide the header under an open menu. The final release resumes normal retention;
 overlapping menus keep independent holds. Sidebar menus retain their existing
 behavior, and pinning preferences do not change.
 
-The native download control uses a 15 pt medium SF Symbol in a 36 pt target.
+The native download control uses a 17 pt medium SF Symbol in a 36 pt target.
 Idle uses `arrow.down.circle`. A new completion adds the checkmark badge,
 pause uses the pause badge, and error uses the xmark badge. Shift the top-right
 badged symbols 1 pt right and up to align the main arrow with the unbadged glyph.
@@ -48,9 +48,9 @@ lifetime, including when it opens automatically after a download or the
 pointer moves into the list. Release the hold on dismissal so the configured
 toolbar visibility resumes.
 
-The main page starts with the download rows and ends with **Show All
-Downloads**, which opens the downloads page. Align its label with the
-file icons above it. Use compact spacing for file icons and Finder artwork
+The main page has a centered Downloads title. An inset divider separates the
+list from **Show All Downloads**, a 40 pt footer with an `arrow.down.circle`
+icon. It opens the downloads page. Align its label with the filenames above. Use compact spacing for file icons and Finder artwork
 for completed files, with a file-type fallback.
 Use the same subtle hover color as Site Information for rows that open a
 file or a security subpage, and for the footer. Apply the inset rounded

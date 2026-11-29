@@ -32,12 +32,29 @@ cancelling the drag restores the current tab’s shield and blocked count.
 
 [Paired build and toolbar verification](../builds/2026-11-28-ublock-toolbar-symbol.json)
 
+## Native toolbar popovers
+
+Extensions, Downloads and Site Information share a centered regular AppKit system
+title, with 12 pt above the text and 8 pt below. The subpage Back control
+shares the title baseline area while the title stays centered in the panel.
+Use the native popover components for titles, footer dividers, footer actions
+and adjacent action hit targets. Popover rules use the AppKit separator color.
+
+Extensions groups actions under the existing site-access headings. Each 40 pt
+row reveals Pin and More options on hover or keyboard focus. Right-clicking an
+extension in the toolbar or popover opens the same AppKit menu as More options.
+The bundled uBlock action uses its toolbar artwork in the popover. Manage
+Extensions uses `gearshape`. Its icon slot, label spacing and hover geometry
+are shared with Show All Downloads.
+
+[Paired build and popover checks](../builds/2026-11-28-native-toolbar-popovers.json)
+
 ## Site Information popover
 
 The address capsule opens Site Information in a transient AppKit popover.
 AppKit provides the glass, pointer, and edge placement. Center the pointer
 under the Site Information button and offset the positioning rectangle
-down 1 pt. The popover hosts the existing pages and actions.
+down 2 pt. The popover hosts the existing pages and actions.
 
 Keep the floating toolbar visible while the Site Information popover is open,
 including when the pointer moves into the popover below the hover area. The
@@ -49,8 +66,8 @@ for the security warning triangle. Omit trailing external-link glyphs.
 Center the title on the main page and subpages at the standard 13 pt
 label size and regular weight. Subpages show only their own titles.
 Omit Close. In subpages, center Back and the title vertically in the
-compact header. Give Back the same top and leading inset and show its
-circular hover highlight immediately. Omit the divider below the subpage
+compact header. Leave 16 pt between the visible back chevron and the title text. Match the
+forward chevron size and show the circular hover highlight immediately. Omit the divider below the subpage
 header.
 Use a 344 pt minimum content width for website information so the English
 connection warning fits on one line. Use the same typography and icon
@@ -59,7 +76,10 @@ highlight as Downloads. Let the AppKit material show through the
 permission list, including the Automatic downloads row. Use regular-weight
 labels and headings. Distinguish headings, row titles, and details with size
 and color.
-Clicking the Automatic downloads row or its switch changes the site setting.
+Switch rows on the main page and subpages highlight and respond to a full-row
+click. Omit the dividers around Automatic downloads. Fingerprinting protection
+and Cookies measure their descriptions at the available width so wrapped text
+gets the same gap before “Site not working?”.
 Keep its `arrow.down.circle` icon in both states. When the site has an
 override, show a small AppKit **Reset** button immediately before the switch
 that restores the default for Automatic downloads.
