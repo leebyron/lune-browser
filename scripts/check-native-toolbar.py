@@ -19,17 +19,15 @@ enum = header[start:header.index('};', start) + 2]
 start = source.index('\n    switch (role) {')
 end = source.index('    NSColor* color =', start)
 selector = 'NSColor* SelectColor(NativeGlassColorRole role) {\nNSColor* semantic=NSColor.labelColor;\n' + source[start:end] + 'return semantic;\n}\n'
-start = source.index('gfx::ImageSkia NativeToolbarSymbol(')
-end = source.index('\nSkColor NativeTabCaptureColor(', start)
-constants_start = source.index('constexpr int kNativeDownloadToolbarSymbolPointSize')
-constants_end = source.index('gfx::ImageSkia RenderToolbarSymbol(', constants_start)
+start = source.rindex('namespace {', 0, source.index('constexpr int kDownloadToolbarArtworkSize'))
+end = source.index('\ngfx::ImageSkia NativeUBlockToolbarIcon(', start)
+artwork_size = header.index('inline constexpr int kNativeToolbarArtworkSize')
 render_start = source.rindex('gfx::ImageSkia RenderToolbarSymbol(')
 render_start = source.rindex('namespace {', 0, render_start)
 render_end = source.index('\n}  // namespace helium', render_start)
-symbol = (source[constants_start:constants_end] +
-          'gfx::ImageSkia NativeToolbarSymbolForIcon(const char*, int, SkColor);\n'
+symbol = (header[artwork_size:header.index('\n', artwork_size)] + '\n' +
           'gfx::ImageSkia NativeToolbarSymbolForName(const char*, int, SkColor, int = 16);\n' +
-          source[render_start:render_end] + '\n' + source[start:end])
+          source[start:end] + '\n' + source[render_start:render_end])
 symbol_constants = (args.source / 'chrome/browser/ui/helium/helium_command_symbols.h').read_text()
 symbol_constants += '\nnamespace command_symbols = helium::command_symbols;\n'
 action_source = (root / 'native_frame_materials.cc').read_text()
@@ -67,20 +65,48 @@ prefix = r'''
 #import <AppKit/AppKit.h>
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <string_view>
 #include <initializer_list>
 #include <optional>
 #include <string>
 using SkColor = unsigned;
+unsigned SkColorGetA(SkColor color) { return color >> 24; }
 constexpr int kNativeDownloadProgressKey = 0;
 namespace views { struct View { bool floating; double GetProperty(int) const { return 0; } }; }
-NSImage* NativeDownloadProgressSymbol(int, SkColor, double) { return nil; }
 bool IsFloatingToolbarControl(const views::View* view) { return view->floating; }
 namespace gfx {
-using ImageSkia = NSImage*;
-NSImage* ImageSkiaFromNSImage(NSImage* image) { return image; }
+struct Bitmap {
+ NSBitmapImageRep* pixels;
+ int width() const { return static_cast<int>(pixels.pixelsWide); }
+ int height() const { return static_cast<int>(pixels.pixelsHigh); }
+ SkColor getColor(int x, int y) const {
+  return static_cast<SkColor>(std::lround([pixels colorAtX:x y:y].alphaComponent * 255)) << 24;
+ }
+ Bitmap GetBitmap() const { return *this; }
+};
+struct ImageSkia {
+ NSImage* image = nil;
+ operator NSImage*() const { return image; }
+ bool isNull() const { return image == nil; }
+ Bitmap GetRepresentation(int scale) const {
+  const NSInteger width = std::ceil(image.size.width * scale);
+  const NSInteger height = std::ceil(image.size.height * scale);
+  NSBitmapImageRep* pixels = [[NSBitmapImageRep alloc]
+      initWithBitmapDataPlanes:nil pixelsWide:width pixelsHigh:height
+      bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+      colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:pixels];
+  [image drawInRect:NSMakeRect(0, 0, width, height) fromRect:NSZeroRect
+      operation:NSCompositingOperationCopy fraction:1];
+  [NSGraphicsContext restoreGraphicsState];
+  return {pixels};
+ }
+};
+ImageSkia ImageSkiaFromNSImage(NSImage* image) { return {image}; }
 struct ImageSkiaOperations {
- static NSImage* CreateColorMask(NSImage* image, SkColor) { return image; }
+ static ImageSkia CreateColorMask(ImageSkia image, SkColor) { return image; }
 };
 }
 '''
@@ -327,7 +353,7 @@ int main() {
                     "kIncognitoRefreshMenuOldIcon", "kHomeIcon", "kAddIcon", "kGlobeIcon",
                     "kArrowBackIcon", "kArrowForwardIcon", "kRefreshIcon",
                     "kSidebarLeftIcon", "kSidebarRightIcon"}) {
-   NSImage* image=NativeToolbarSymbol(&view,name,20,0);
+   NSImage* image=NativeToolbarSymbol(&view,name,20,0,nullptr);
    assert(image && NSEqualSizes(image.size,NSMakeSize(20,20)));
    for (int scale : {1, 2}) {
     const int pixels = 20 * scale;
@@ -357,12 +383,12 @@ int main() {
     assert(count > 4 * scale * scale);
    }
   }
-  assert(!NativeToolbarSymbol(&view,nullptr,20,0));
+  assert(!NativeToolbarSymbol(&view,nullptr,20,0,nullptr));
   assert(!NativeToolbarSymbolForIcon(nullptr,20,0));
-  assert(!NativeToolbarSymbol(&view,"unrecognized-extension-artwork",20,0));
-  assert(!NativeToolbarSymbol(&view,"kChromeExtensionOffIcon",20,0));
+  assert(!NativeToolbarSymbol(&view,"unrecognized-extension-artwork",20,0,nullptr));
+  assert(!NativeToolbarSymbol(&view,"kChromeExtensionOffIcon",20,0,nullptr));
   view.floating=false;
-  assert(!NativeToolbarSymbol(&view,"kMoreVertIcon",20,0));
+  assert(!NativeToolbarSymbol(&view,"kMoreVertIcon",20,0,nullptr));
   for (NSAppearanceName name in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]) {
    [[NSAppearance appearanceNamed:name] performAsCurrentDrawingAppearance:^{
     NSColor* normal=[SelectColor(NativeGlassColorRole::kToolbarLabel)
