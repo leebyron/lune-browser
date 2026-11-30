@@ -1,0 +1,222 @@
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -300,9 +300,6 @@ NSMenuItem* BuildViewMenu(NSApplication*
+       Item(IDS_VIEW_MENU_MAC)
+           .tag(IDC_VIEW_MENU)
+           .submenu({
+-              Item(IDS_BOOKMARK_BAR_ALWAYS_SHOW_MAC)
+-                  .command_id(IDC_SHOW_BOOKMARK_BAR)
+-                  .remove_if(is_pwa),
+               Item(IDS_CONTEXT_MENU_SHOW_FULL_URLS)
+                   .command_id(IDC_SHOW_FULL_URLS),
+               Item(IDS_CUSTOMIZE_TOUCH_BAR)
+--- a/chrome/browser/ui/views/toolbar/app_menu_mac.mm
++++ b/chrome/browser/ui/views/toolbar/app_menu_mac.mm
+@@ -10,12 +10,14 @@
+ #include "base/i18n/number_formatting.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_commands.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
++#include "chrome/browser/ui/views/bookmarks/saved_tab_groups/saved_tab_group_tabs_menu_model.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/toolbar/app_menu.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -34,6 +36,7 @@
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/views/controls/menu/menu_item_view.h"
+ #include "ui/views/controls/menu/submenu_view.h"
++#include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -84,6 +87,8 @@ NSString* CommandSymbol(int command) {
+       return @"globe";
+     case IDC_SAVED_TAB_GROUPS_MENU:
+       return @"square.on.square";
++    case IDC_CREATE_NEW_TAB_GROUP:
++      return @"plus.square.on.square";
+     case IDC_CLEAR_BROWSING_DATA:
+       return @"trash";
+     case IDC_SAVE_AND_SHARE_MENU:
+@@ -108,9 +113,6 @@ NSString* CommandSymbol(int command) {
+       return @"pencil";
+     case IDC_SHOW_TRANSLATE:
+       return @"character.book.closed";
+-    case IDC_SHOW_BOOKMARK_BAR:
+-    case IDC_BOOKMARK_BAR_SUBMENU:
+-      return @"menubar.rectangle";
+     case IDC_BOOKMARK_ALL_TABS:
+       return @"bookmark.fill";
+     case IDC_IMPORT_SETTINGS:
+@@ -160,6 +162,37 @@ NSString* CommandSymbol(int command) {
+   }
+ }
+ 
++NSString* SavedTabGroupActionSymbol(const views::MenuItemView& view,
++                                    const ui::ImageModel& artwork) {
++  using tab_groups::STGTabsMenuModel;
++  const auto identifier = view.GetProperty(views::kElementIdentifierKey);
++  if (identifier == STGTabsMenuModel::kCloseGroup) {
++    return @"xmark.rectangle";
++  }
++  if (identifier == STGTabsMenuModel::kOpenGroup) {
++    return @"macwindow";
++  }
++  if (identifier == STGTabsMenuModel::kMoveGroupToNewWindowMenuItem) {
++    return @"macwindow.badge.plus";
++  }
++  if (identifier == STGTabsMenuModel::kToggleGroupFocusStateMenuItem) {
++    return @"scope";
++  }
++  if (identifier == STGTabsMenuModel::kToggleGroupPinStateMenuItem &&
++      artwork.IsVectorIcon()) {
++    const auto* icon = artwork.GetVectorIcon().vector_icon();
++    return icon == &kKeepOffIcon || icon == &kKeepOffOldIcon ? @"pin.slash"
++                                                           : @"pin";
++  }
++  if (identifier == STGTabsMenuModel::kDeleteGroupMenuItem) {
++    return @"trash";
++  }
++  if (identifier == STGTabsMenuModel::kLeaveGroupMenuItem) {
++    return @"rectangle.portrait.and.arrow.right";
++  }
++  return nil;
++}
++
+ void SetShortcut(NSMenuItem* item, const ui::Accelerator& accelerator) {
+   auto* shortcut =
+       ui::GetKeyEquivalentAndModifierMaskFromAccelerator(accelerator);
+@@ -670,6 +703,9 @@ void SetShortcut(NSMenuItem* item, const
+       continue;
+     }
+     int command = view->GetCommand();
++    if (command == IDC_SHOW_BOOKMARK_BAR || command == IDC_BOOKMARK_BAR_SUBMENU) {
++      continue;
++    }
+     if (command == IDC_ZOOM_MENU) {
+       [self addZoomTo:menu title:title];
+       continue;
+@@ -681,11 +717,15 @@ void SetShortcut(NSMenuItem* item, const
+       continue;
+     }
+     auto* item = [self itemWithTitle:title command:command];
+-    auto artwork = view->GetIcon();
++    const auto artwork = view->GetIcon();
+     if (command == IDC_INSTALL_PWA && artwork.IsVectorIcon()) {
+       // The generic install command has a vector icon. A site's own app
+       // artwork is a bitmap and goes through the regular image path below.
+-      item.image = ui::CreateMenuSymbol(@"arrow.down.app");
++      item.image = ui::CreateMenuSymbol(@"desktopcomputer.and.arrow.down") ?:
++                   ui::CreateMenuSymbol(@"arrow.down.app");
++    }
++    if (!item.image) {
++      item.image = ui::CreateMenuSymbol(SavedTabGroupActionSymbol(*view, artwork));
+     }
+     if (!item.image && !artwork.IsEmpty()) {
+       gfx::ImageSkia pixels;
+@@ -703,7 +743,11 @@ void SetShortcut(NSMenuItem* item, const
+         item.image = ui::CreateMenuFaviconPlaceholder();
+       } else if (!pixels.isNull()) {
+         item.image = gfx::Image(pixels).ToNSImage();
+-        if (artwork.IsVectorIcon()) {
++        // Submenus in the saved group list carry their assigned group color.
++        const bool is_group_marker =
++            parent->GetCommand() == IDC_SAVED_TAB_GROUPS_MENU &&
++            view->HasSubmenu();
++        if (artwork.IsVectorIcon() && !is_group_marker) {
+           [item.image setTemplate:YES];
+         }
+       }
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -208,6 +208,7 @@ export function getHtml(this: SettingsAp
+         </settings-radio-group>
+       </div>
+     ` : ''}
++<if expr="not is_macosx">
+     ${!this.ntpSimplificationBookmarksBarEnabled_ ? html`
+       <settings-toggle-button id="showBookmarksBar"
+           ?hidden="${!this.pageVisibility_.bookmarksBar}"
+@@ -228,6 +229,7 @@ export function getHtml(this: SettingsAp
+         </settings-dropdown-menu>
+       </div>
+     ` : ''}
++</if>
+ 
+ <if expr="is_macosx">
+     ${this.showGlassEffectEnabled_ ? html`
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -20,7 +20,12 @@ import {browserProxyFactory, ColorScheme
+ import type {BrowserProxy as CustomizeColorSchemeModeBrowserProxy} from 'chrome://resources/cr_components/customize_color_scheme_mode/customize_color_scheme_mode.mojom-webui.js';
+ import {HelpBubbleMixinLit} from 'chrome://resources/cr_components/help_bubble/help_bubble_mixin_lit.js';
+ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
++// <if expr="is_macosx">
++import {assert} from 'chrome://resources/js/assert.js';
++// </if>
++// <if expr="not is_macosx">
+ import {assert, assertNotReached} from 'chrome://resources/js/assert.js';
++// </if>
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
+@@ -179,8 +184,10 @@ export class SettingsAppearancePageEleme
+       showGlassEffectEnabled_: {type: Boolean},
+       // </if>
+       tabStripOptions_: {type: Array},
++      // <if expr="not is_macosx">
+       ntpSimplificationBookmarksBarEnabled_: {type: Boolean},
+       bookmarksBarOptions_: {type: Array},
++      // </if>
+       uiDensityPref_: {type: Object},
+       // <if expr="is_macosx">
+       uiFontPref_: {type: Object},
+@@ -319,6 +326,7 @@ export class SettingsAppearancePageEleme
+     {value: 'false', name: loadTimeData.getString('uiFeatureAlignTop')},
+   ];
+ 
++  // <if expr="not is_macosx">
+   // The values in this array must match the BookmarkBarVisibilityState enum
+   // defined in components/bookmarks/common/bookmark_bar_visibility_state.h.
+   protected accessor bookmarksBarOptions_: DropdownMenuOptionList = [
+@@ -326,6 +334,7 @@ export class SettingsAppearancePageEleme
+     {value: 1, name: loadTimeData.getString('bookmarksBarOnlyShowOnNtp')},
+     {value: 2, name: loadTimeData.getString('bookmarksBarAlwaysHide')},
+   ];
++  // </if>
+ 
+   protected accessor uiDensityPref_: PrefObject<number>|undefined = undefined;
+ 
+@@ -400,8 +409,10 @@ export class SettingsAppearancePageEleme
+   protected accessor showGlassEffectEnabled_: boolean =
+       loadTimeData.getBoolean('showGlassEffectEnabled');
+   // </if>
++  // <if expr="not is_macosx">
+   protected accessor ntpSimplificationBookmarksBarEnabled_: boolean =
+       loadTimeData.getBoolean('ntpSimplificationBookmarksBarEnabled');
++  // </if>
+   protected accessor showOrganizerPanelEnabled_: boolean =
+       loadTimeData.getBoolean('showOrganizerPanelEnabled');
+   private accessor showEverythingMenuEnabled_: boolean =
+@@ -796,6 +807,7 @@ export class SettingsAppearancePageEleme
+                        'TabStripComboButton.EverythingMenu.Unpinned');
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onBookmarksBarVisibilitySettingsControlChange_(event: Event) {
+     const dropdown = event.target as SettingsDropdownMenuElement;
+     const value = Number.parseInt(dropdown.getSelectedValue(), 10);
+@@ -821,6 +833,7 @@ export class SettingsAppearancePageEleme
+         assertNotReached();
+     }
+   }
++  // </if>
+ 
+   protected onGlassFrameSettingsControlChange_(event: Event) {
+     const dropdown = event.target as SettingsDropdownMenuElement;
