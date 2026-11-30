@@ -1,0 +1,78 @@
+--- a/chrome/browser/ui/views/extensions/BUILD.gn
++++ b/chrome/browser/ui/views/extensions/BUILD.gn
+@@ -903,6 +903,9 @@
+     "//ui/gfx/geometry",
+     "//ui/views",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/helium:native_frame_materials" ]
++  }
+   if (use_aura) {
+     deps += [
+       "//ui/aura",
+--- a/chrome/browser/ui/views/extensions/extension_popup.cc
++++ b/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/extensions/extension_popup.h"
+ 
++#include <algorithm>
++
+ #include "base/check.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+@@ -41,6 +43,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/message_loop/message_pump_apple.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #endif
+ 
+ constexpr gfx::Size ExtensionPopup::kMinSize;
+@@ -128,6 +131,26 @@
+   return extension_view_;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++gfx::Rect ExtensionPopup::GetAnchorRect() const {
++  gfx::Rect bounds = BubbleDialogDelegateView::GetAnchorRect();
++  if (const views::View* anchor = GetAnchorView();
++      helium::IsFloatingToolbarControl(anchor)) {
++    // The control widget and the glass pill share the same bounds. Preserve
++    // the button's horizontal alignment and clear the base of the glass.
++    // Align the painted rim with the native ellipsis menu. AppKit
++    // positions its first row below the glass and adds its own top inset.
++    constexpr int kGlassToolbarPopupGap = 4;
++    const int glass_bottom =
++        anchor->GetWidget()->GetWindowBoundsInScreen().bottom();
++    bounds.set_height(
++        std::max(bounds.bottom(), glass_bottom + kGlassToolbarPopupGap) -
++        bounds.y());
++  }
++  return bounds;
++}
++#endif
++
+ void ExtensionPopup::OnWidgetDestroying(views::Widget* widget) {
+   BubbleDialogDelegateView::OnWidgetDestroying(widget);
+   toolbar_reveal_hold_.RunAndReset();
+--- a/chrome/browser/ui/views/extensions/extension_popup.h
++++ b/chrome/browser/ui/views/extensions/extension_popup.h
+@@ -9,6 +9,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/extensions/extension_popup_types.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+@@ -79,6 +80,9 @@
+       const views::SizeBounds& available_size) const override;
+   void AddedToWidget() override;
+   views::View* GetInitiallyFocusedView() override;
++#if BUILDFLAG(IS_MAC)
++  gfx::Rect GetAnchorRect() const override;
++#endif
+ 
+   // views::WidgetObserver:
+   void OnWidgetDestroying(views::Widget* widget) override;
