@@ -10,6 +10,25 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 
+def check_url_translations(names, platform, tree):
+    source = ET.fromstring('<grit><message>Visit helium://policy</message>'
+                           '<message>Helium component</message></grit>')
+    url_id, product_id = [names.util.compute_fp(msg) for msg in source]
+    (tree / 'urls.grd').write_text(ET.tostring(source, encoding='unicode'))
+    # Neither translation repeats the literal token from the source.
+    catalog = ET.Element('translationbundle', lang='cs')
+    ET.SubElement(catalog, 'translation', id=url_id).text = 'Otevřít zásady'
+    ET.SubElement(catalog, 'translation', id=product_id).text = 'Komponenta Heliumu'
+    translations = tree / 'urls_cs.xtb'
+    translations.write_text(ET.tostring(catalog, encoding='unicode'))
+    subprocess.run([sys.executable, platform.resolve() / 'lune_urls.py', tree],
+                   check=True, capture_output=True, text=True)
+    source[0].text = 'Visit lune://policy'
+    if [msg.get('id') for msg in ET.parse(translations).getroot()] != [
+            names.util.compute_fp(source[0]), product_id]:
+        raise SystemExit('ID recovery must apply only to the translated internal URL message')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('platform', type=Path)
@@ -89,6 +108,7 @@ def main():
                        check=True, capture_output=True, text=True)
         if source_file.read_text() != changed_source or xtb_file.read_text() != changed_xtb:
             raise SystemExit('Multiprocessing name-substitution output differs from the tested helpers')
+        check_url_translations(names, args.platform, tree)
     if args.prepared:
         protected = {}
         seen_names = set()

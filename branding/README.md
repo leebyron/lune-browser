@@ -200,6 +200,12 @@ python3 scripts/branding/check-names.py PLATFORM_CHECKOUT CHROMIUM_SOURCE --prep
 This also runs a synthetic regression through the multiprocessing entry point
 and verifies ordinary localized branding still changes to Lune.
 
+Localized instructions and link labels use `lune://` for internal pages. Link
+targets use the canonical `chrome://` scheme. The final naming pass applies
+these rules after Helium imports its translations. For the nine affected
+messages, the [adoption checks](../agent-docs/project/builds/2026-11-29-localized-internal-urls.json)
+compare every packaged translation with the pre-fix baseline.
+
 After compilation, compare packaged French and German partner strings with the
 prepared translation catalogs:
 
