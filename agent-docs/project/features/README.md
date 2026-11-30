@@ -80,6 +80,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Download menus and native progress](downloads.md)
 - [Dock-pinning message bar](dock-infobar.md)
 - [Floating footer prompts](floating-infobars.md)
+- [Glass browser notices](glass-notices.md)
 - [Startup default](startup-default.md)
 - [Session-restore notice](session-restore-notice.md)
 - [Wider Lune artwork and day/night appearance](day-night-branding.md)

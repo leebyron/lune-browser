@@ -1,5 +1,7 @@
 # Floating footer prompts
 
+See [Glass browser notices](glass-notices.md) for the current macOS appearance and motion.
+
 The owner accepted the footer prompt layout, stacking behavior, and light drop
 shadows on November 9, 2026. This extends the Dock-message audit and removal from
 the same conversation. The sidebar tint and default-width instructions were
