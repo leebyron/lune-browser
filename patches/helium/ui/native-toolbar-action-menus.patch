@@ -1,0 +1,196 @@
+--- a/chrome/browser/ui/views/toolbar/home_button.cc
++++ b/chrome/browser/ui/views/toolbar/home_button.cc
+@@ -13,6 +13,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+@@ -144,11 +145,12 @@ HomeButton::HomeButton(BrowserWindowInte
+                        PressedCallback callback)
+     : ToolbarButton(std::move(callback),
+                     std::make_unique<PinnedActionToolbarButtonMenuModel>(
+-                        browser_window_interface,
+-                        kActionHome),
++                        browser_window_interface, kActionHome,
++                        /*use_native_style=*/BUILDFLAG(IS_MAC)),
+                     nullptr),
+       prefs_(browser_window_interface->GetProfile()->GetPrefs()),
+       coordinator_(prefs_) {
++  UseNativeContextMenu();
+   SetProperty(views::kElementIdentifierKey, kToolbarHomeButtonElementId);
+   SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON |
+                            ui::EF_MIDDLE_MOUSE_BUTTON);
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.cc
+@@ -14,6 +14,7 @@
+ #include "base/metrics/user_metrics.h"
+ #include "base/notreached.h"
+ #include "base/strings/strcat.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_properties.h"
+ #include "chrome/browser/ui/browser_actions.h"
+@@ -78,13 +79,14 @@ PinnedActionToolbarButton::PinnedActionT
+     base::WeakPtr<PinnedToolbarActionsContainer> container)
+     : ToolbarButton(
+           views::Button::PressedCallback(),
+-          std::make_unique<PinnedActionToolbarButtonMenuModel>(browser,
+-                                                               action_id),
++          std::make_unique<PinnedActionToolbarButtonMenuModel>(
++              browser, action_id, /*use_native_style=*/BUILDFLAG(IS_MAC)),
+           nullptr,
+           false),
+       browser_(browser),
+       action_id_(action_id),
+       container_(container) {
++  UseNativeContextMenu();
+   if (auto element_id =
+           pinned_toolbar_actions::GetElementIdentifierForAction(action_id)) {
+     SetProperty(views::kElementIdentifierKey, element_id);
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
+@@ -68,14 +68,20 @@ DEFINE_UI_CLASS_PROPERTY_KEY(actions::Ac
+ 
+ PinnedActionToolbarButtonMenuModel::PinnedActionToolbarButtonMenuModel(
+     BrowserWindowInterface* browser_interface,
+-    actions::ActionId action_id)
+-    : browser_(browser_interface), action_id_(action_id) {
++    actions::ActionId action_id,
++    bool use_native_style)
++    : browser_(browser_interface),
++      action_id_(action_id),
++      use_native_style_(use_native_style) {
+   AddActionSpecificItems();
+   // Add the pin/unpin and customize toolbar items.
+   items_.emplace_back(kActionPinActionToToolbar, TYPE_COMMAND,
+                       kPinnedActionToolbarPinElementId);
+   items_.emplace_back(kActionUnpinActionFromToolbar, TYPE_COMMAND,
+                       kPinnedActionToolbarUnpinElementId);
++  if (use_native_style_) {
++    items_.emplace_back(TYPE_SEPARATOR);
++  }
+   items_.emplace_back(kActionSidePanelShowCustomizeChromeToolbar, TYPE_COMMAND,
+                       kPinnedActionToolbarCustomizeElementId);
+ }
+@@ -144,7 +150,7 @@ int PinnedActionToolbarButtonMenuModel::
+ 
+ ui::ImageModel PinnedActionToolbarButtonMenuModel::GetIconAt(
+     size_t index) const {
+-  if (GetTypeAt(index) == TYPE_SEPARATOR) {
++  if (use_native_style_ || GetTypeAt(index) == TYPE_SEPARATOR) {
+     return ui::ImageModel();
+   }
+   if (auto* view = BrowserView::GetBrowserViewForBrowser(browser_);
+@@ -200,6 +206,10 @@ bool PinnedActionToolbarButtonMenuModel:
+ 
+ bool PinnedActionToolbarButtonMenuModel::IsVisibleAt(size_t index) const {
+   if (GetTypeAt(index) == TYPE_SEPARATOR) {
++    if (use_native_style_ && index + 2 == items_.size() &&
++        !IsVisibleAt(index + 1)) {
++      return false;
++    }
+     for (size_t i = index; i > 0; --i) {
+       if (GetTypeAt(i - 1) == TYPE_SEPARATOR) {
+         return false;
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.h
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.h
+@@ -31,7 +31,8 @@ DECLARE_ELEMENT_IDENTIFIER_VALUE(kPinned
+ class PinnedActionToolbarButtonMenuModel final : public ui::MenuModel {
+  public:
+   PinnedActionToolbarButtonMenuModel(BrowserWindowInterface* browser_interface,
+-                                     actions::ActionId action_id);
++                                     actions::ActionId action_id,
++                                     bool use_native_style = false);
+ 
+   PinnedActionToolbarButtonMenuModel(
+       const PinnedActionToolbarButtonMenuModel&) = delete;
+@@ -96,6 +97,7 @@ class PinnedActionToolbarButtonMenuModel
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+   actions::ActionId action_id_;
++  const bool use_native_style_;
+   std::vector<Item> items_;
+ 
+   base::WeakPtrFactory<PinnedActionToolbarButtonMenuModel> weak_ptr_factory_{
+--- a/chrome/browser/ui/views/toolbar/split_tabs_button.cc
++++ b/chrome/browser/ui/views/toolbar/split_tabs_button.cc
+@@ -11,6 +11,7 @@
+ #include "base/check_op.h"
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/i18n/rtl.h"
++#include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+@@ -56,11 +57,12 @@
+ SplitTabsToolbarButton::SplitTabsToolbarButton(BrowserWindowInterface* browser)
+     : ToolbarButton(
+           views::Button::PressedCallback(),
+-          std::make_unique<PinnedActionToolbarButtonMenuModel>(browser,
+-                                                               kActionSplitTab),
++          std::make_unique<PinnedActionToolbarButtonMenuModel>(
++              browser, kActionSplitTab, /*use_native_style=*/BUILDFLAG(IS_MAC)),
+           nullptr,
+           false),
+       browser_(browser) {
++  UseNativeContextMenu();
+   SetProperty(views::kElementIdentifierKey,
+               kToolbarSplitTabsToolbarButtonElementId);
+   set_menu_identifier(kToolbarSplitTabsMenuElementId);
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -65,6 +65,8 @@
+ 
+ namespace {
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kUseNativeContextMenu, false)
++
+ constexpr int kBorderThicknessDpWithLabel = 1;
+ constexpr int kBorderThicknessDpWithoutLabel = 2;
+ 
+@@ -692,6 +694,10 @@ void ToolbarButton::ShowDropDownMenu(ui:
+   ShowMenuForModel(source_type, model_.get());
+ }
+ 
++void ToolbarButton::UseNativeContextMenu() {
++  SetProperty(kUseNativeContextMenu, true);
++}
++
+ void ToolbarButton::HoldChromeRevealForMenu() {
+   chrome_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(GetWidget());
+ }
+@@ -702,13 +708,17 @@ void ToolbarButton::ReleaseChromeRevealF
+ 
+ void ToolbarButton::ShowMenuForModel(ui::mojom::MenuSourceType source_type,
+                                      ui::MenuModel* menu_model) {
+-  // The screen anchor is supplied by the native Back, Forward and Reload
+-  // buttons. Give those buttons an AppKit context menu for the same model.
++  const bool has_native_anchor = next_menu_anchor_bounds_.has_value();
+   const bool use_native_context_menu =
+-      BUILDFLAG(IS_MAC) && next_menu_anchor_bounds_.has_value();
++      BUILDFLAG(IS_MAC) &&
++      (has_native_anchor ||
++       (menu_model == model_.get() && GetProperty(kUseNativeContextMenu)));
+   gfx::Rect menu_anchor_bounds =
+       next_menu_anchor_bounds_.value_or(GetAnchorBoundsInScreen());
+   next_menu_anchor_bounds_.reset();
++  if (use_native_context_menu && !has_native_anchor) {
++    menu_anchor_bounds = gfx::Rect(menu_anchor_bounds.bottom_left(), gfx::Size());
++  }
+ 
+   if (!menu_model ||
+       (tab_strip_model_ && !tab_strip_model_->GetActiveWebContents())) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.h
+@@ -189,6 +189,8 @@ class ToolbarButton : public views::Labe
+   void SetInternalPadding(gfx::Insets insets);
+ 
+  protected:
++  // Show this button's context menu below its anchor using AppKit on macOS.
++  void UseNativeContextMenu();
+   void HoldChromeRevealForMenu();
+   void ReleaseChromeRevealForMenu();
+ 
