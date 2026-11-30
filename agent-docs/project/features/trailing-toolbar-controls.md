@@ -60,6 +60,10 @@ AppKit provides the glass, pointer, and edge placement. Center the pointer
 under the Site Information button and offset the positioning rectangle
 down 2 pt. The popover hosts the existing pages and actions.
 
+Measure title-only Site Information after applying native typography so the
+bubble has equal vertical padding and grows to fit wrapped messages.
+[Title sizing validation](../builds/2026-11-30-site-info-title-sizing.json)
+
 Keep the floating toolbar visible while the Site Information popover is open,
 including when the pointer moves into the popover below the hover area. The
 popover holds the owning window's toolbar reveal until dismissal, then the
