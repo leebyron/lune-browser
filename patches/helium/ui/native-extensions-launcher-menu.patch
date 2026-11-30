@@ -1,0 +1,101 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_button.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_button.cc
+@@ -7,6 +7,8 @@
+ #include "base/feature_list.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
++#include "build/build_config.h"
++#include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -17,6 +19,7 @@
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
++#include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "extensions/common/extension_features.h"
+@@ -30,10 +33,16 @@ ExtensionsToolbarButton::ExtensionsToolb
+     BrowserWindowInterface* browser,
+     ExtensionsToolbarDesktop* extensions_container,
+     ExtensionsMenuCoordinator* extensions_menu_coordinator)
+-    : ToolbarChipButton(PressedCallback()),
++    : ToolbarChipButton(
++          PressedCallback(),
++          BUILDFLAG(IS_MAC)
++              ? std::make_unique<PinnedActionToolbarButtonMenuModel>(
++                    browser, kActionExtensions, /*use_native_style=*/true)
++              : nullptr),
+       browser_(browser),
+       extensions_toolbar_(extensions_container),
+       extensions_menu_coordinator_(extensions_menu_coordinator) {
++  UseNativeContextMenu();
+   std::unique_ptr<views::MenuButtonController> menu_button_controller =
+       std::make_unique<views::MenuButtonController>(
+           this,
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
+@@ -47,18 +47,19 @@ namespace {
+ // the PinnedToolbarActionsModel.
+ bool IsPinStateManagedByPrefs(actions::ActionId action_id) {
+   return action_id == kActionSplitTab || action_id == kActionForward ||
+-         action_id == kActionHome;
++         action_id == kActionHome || action_id == kActionExtensions;
+ }
+ 
+ // Helper function to get the pref name for a given action id.
+ // Only valid for actions that have their pin state managed by prefs.
+ std::string_view GetPrefForActionId(actions::ActionId action_id) {
+-  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 3>
++  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 4>
+       action_id_to_pref =
+           base::MakeFixedFlatMap<actions::ActionId, std::string_view>(
+               {{kActionSplitTab, prefs::kPinSplitTabButton},
+                {kActionForward, prefs::kShowForwardButton},
+-               {kActionHome, prefs::kShowHomeButton}});
++               {kActionHome, prefs::kShowHomeButton},
++               {kActionExtensions, prefs::kShowExtensionsButton}});
+ 
+   return action_id_to_pref.at(action_id);
+ }
+--- a/chrome/browser/ui/views/toolbar/toolbar_chip_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_chip_button.cc
+@@ -10,6 +10,7 @@
+ #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
+ #include "ui/base/metadata/base_type_conversion.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/menu_model.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/views/background.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+@@ -20,6 +21,14 @@ ToolbarChipButton::ToolbarChipButton(Pre
+                                      std::optional<Edge> flat_edge)
+     : ToolbarButton(std::move(callback)), flat_edge_(flat_edge) {}
+ 
++ToolbarChipButton::ToolbarChipButton(
++    PressedCallback callback,
++    std::unique_ptr<ui::MenuModel> context_menu)
++    : ToolbarButton(std::move(callback),
++                    std::move(context_menu),
++                    nullptr,
++                    /*trigger_menu_on_long_press=*/false) {}
++
+ ToolbarChipButton::~ToolbarChipButton() = default;
+ 
+ std::optional<ToolbarButton::Edge> ToolbarChipButton::GetFlatEdge() const {
+--- a/chrome/browser/ui/views/toolbar/toolbar_chip_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_chip_button.h
+@@ -27,6 +27,11 @@ class ToolbarChipButton : public Toolbar
+   // `flat_edge_`.
+   float GetCornerRadiusFor(Edge edge) const override;
+ 
++ protected:
++  // Attach a context menu without changing the chip's primary press action.
++  ToolbarChipButton(PressedCallback callback,
++                    std::unique_ptr<ui::MenuModel> context_menu);
++
+  private:
+   // ToolbarButton:
+   void UpdateColorsAndInsets() override;
