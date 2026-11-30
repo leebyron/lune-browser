@@ -1,0 +1,981 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_commands.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_commands.cc
+@@ -407,6 +407,11 @@ bool IsCommandQuery(const std::u16string
+   return trimmed.starts_with(u"/") && !trimmed.starts_with(u"//");
+ }
+ 
++const char* SymbolForCommand(int command) {
++  const auto entry = std::ranges::find(kCommands, command, &Entry::command);
++  return entry == std::end(kCommands) ? nullptr : entry->symbol;
++}
++
+ std::optional<HeliumCommandBarItem> CommandForId(
+     BrowserWindowInterface* browser,
+     int command) {
+--- a/chrome/browser/ui/helium/helium_command_bar_commands.h
++++ b/chrome/browser/ui/helium/helium_command_bar_commands.h
+@@ -27,6 +27,7 @@ inline constexpr int kRemoveTabFromGroup
+ // A single leading / is reserved only outside an applied engine/tab scope.
+ // A leading // remains ordinary input because it may be a URL prefix.
+ bool IsCommandQuery(const std::u16string& query);
++const char* SymbolForCommand(int command);
+ std::optional<HeliumCommandBarItem> CommandForId(
+     BrowserWindowInterface* browser,
+     int command);
+--- a/chrome/browser/ui/views/frame/app_menu_button.cc
++++ b/chrome/browser/ui/views/frame/app_menu_button.cc
+@@ -77,7 +77,7 @@ bool AppMenuButton::IsDrawn() const {
+ }
+ 
+ bool AppMenuButton::IsMenuShowing() const {
+-  if (base::FeatureList::IsEnabled(features::kAppMenuGlowUp)) {
++  if (action_menu_) {
+     return action_menu_ && action_menu_->IsShowing();
+   }
+   return menu_ && menu_->IsShowing();
+@@ -88,22 +88,23 @@ views::DialogDelegate* AppMenuButton::Ge
+ }
+ 
+ void AppMenuButton::CloseMenu() {
+-  if (base::FeatureList::IsEnabled(features::kAppMenuGlowUp)) {
+-    if (action_menu_) {
+-      action_menu_->CloseMenu();
+-      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+-          FROM_HERE, base::BindOnce(
+-                         [](base::WeakPtr<AppMenuButton> self) {
+-                           if (self && self->action_menu_ &&
+-                               !self->action_menu_->IsShowing()) {
+-                             self->action_menu_.reset();
+-                           }
+-                         },
+-                         weak_ptr_factory_.GetWeakPtr()));
+-    }
++  if (action_menu_) {
++    action_menu_->CloseMenu();
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<AppMenuButton> self) {
++                         if (self && self->action_menu_ &&
++                             !self->action_menu_->IsShowing()) {
++                           self->action_menu_.reset();
++                         }
++                       },
++                       weak_ptr_factory_.GetWeakPtr()));
+   } else {
+     if (menu_) {
+       menu_->CloseMenu();
++#if BUILDFLAG(IS_MAC)
++      if (menu_->IsShowing()) return;
++#endif
+     }
+     menu_.reset();
+   }
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -222,6 +222,7 @@ source_set("impl") {
+ 
+   if (is_mac) {
+     sources += [
++      "app_menu_mac.mm",
+       "webui_toolbar_web_view_util_mac.h",
+       "webui_toolbar_web_view_util_mac.mm",
+     ]
+@@ -409,7 +410,10 @@ source_set("impl") {
+   }
+   deps += [ "//chrome/browser/ui/views/extensions:extensions_toolbar_desktop" ]
+   if (is_mac) {
+-    deps += [ "//chrome/browser/mac:sparkle_headers" ]
++    deps += [
++      "//chrome/browser/mac:sparkle_headers",
++      "//chrome/browser/ui/helium:helium_command_bar",
++    ]
+   }
+   if (is_mac) {
+     deps += [ "//chrome/browser/ui/views/helium:native_ublock_action_icon" ]
+--- a/chrome/browser/ui/views/toolbar/app_menu.cc
++++ b/chrome/browser/ui/views/toolbar/app_menu.cc
+@@ -61,6 +61,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
+ #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/grit/theme_resources.h"
+@@ -1049,6 +1050,9 @@ AppMenu::AppMenu(BrowserWindowInterface*
+ }
+ 
+ AppMenu::~AppMenu() {
++#if BUILDFLAG(IS_MAC)
++  CancelNativeMenu();
++#endif
+   if (bookmark_menu_delegate_.get()) {
+     BookmarkMergedSurfaceService* service =
+         BookmarkMergedSurfaceServiceFactory::GetForProfile(
+@@ -1065,6 +1069,17 @@ void AppMenu::RunMenu(views::MenuButtonC
+   UMA_HISTOGRAM_ENUMERATION("WrenchMenu.MenuAction", MENU_ACTION_MENU_OPENED,
+                             LIMIT_MENU_ACTION);
+ 
++#if BUILDFLAG(IS_MAC)
++  if (!for_drop() && host->button()->GetClassName() == "BrowserAppMenuButton") {
++    gfx::Rect anchor = host->button()->GetBoundsInScreen();
++    if (helium::IsFloatingToolbarControl(host->button())) {
++      const gfx::Rect bar = host->button()->GetWidget()->GetWindowBoundsInScreen();
++      anchor.set_height(std::max(anchor.bottom(), bar.bottom()) - anchor.y());
++    }
++    RunNativeMenu(anchor);
++    return;
++  }
++#endif
+   const views::MenuAnchorPosition anchor_pos =
+       BrowserView::GetSidebarMenuAnchorPosition(host->button());
+ 
+@@ -1095,12 +1110,18 @@ void AppMenu::RunMenu(views::Widget* par
+ }
+ 
+ void AppMenu::CloseMenu() {
++#if BUILDFLAG(IS_MAC)
++  CancelNativeMenu();
++#endif
+   if (menu_runner_.get()) {
+     menu_runner_->Cancel();
+   }
+ }
+ 
+ bool AppMenu::IsShowing() const {
++#if BUILDFLAG(IS_MAC)
++  if (IsNativeMenuShowing()) return true;
++#endif
+   return menu_runner_.get() && menu_runner_->IsRunning();
+ }
+ 
+@@ -1473,6 +1494,9 @@ bool AppMenu::ShouldTryPositioningBeside
+ void AppMenu::BookmarkMergedSurfaceServiceChanged() {
+   CHECK(bookmark_menu_delegate_.get(), base::NotFatalUntil::M162);
+   if (!bookmark_menu_delegate_->is_mutating_model()) {
++#if BUILDFLAG(IS_MAC)
++    CancelNativeMenu();
++#endif
+     root_->Cancel();
+   }
+ }
+@@ -1523,6 +1547,9 @@ void AppMenu::OnGlobalErrorsChanged() {
+   // A change in the global errors list can add or remove items from the
+   // menu. Close the menu to avoid have a stale menu on-screen.
+   if (root_) {
++#if BUILDFLAG(IS_MAC)
++    CancelNativeMenu();
++#endif
+     root_->Cancel();
+   }
+ }
+--- a/chrome/browser/ui/views/toolbar/app_menu.h
++++ b/chrome/browser/ui/views/toolbar/app_menu.h
+@@ -143,6 +143,12 @@ class AppMenu final : public views::Menu
+   static views::View* GetZoomAppMenuViewForTest(views::MenuItemView* root);
+ 
+  private:
++#if BUILDFLAG(IS_MAC)
++  void RunNativeMenu(const gfx::Rect& anchor);
++  bool IsNativeMenuShowing() const;
++  void CancelNativeMenu();
++#endif
++
+   class CutCopyPasteView;
+   class RecentTabsMenuModelDelegate;
+   class ZoomView;
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/app_menu_mac.mm
+@@ -0,0 +1,775 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <cmath>
++
++#include "base/i18n/number_formatting.h"
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/helium/helium_command_bar_commands.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/toolbar/app_menu_model.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/toolbar/app_menu.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/zoom/page_zoom.h"
++#include "components/zoom/zoom_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
++#include "ui/base/accelerators/platform_accelerator_cocoa.h"
++#include "ui/base/class_property.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/events/cocoa/cocoa_event_utils.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "ui/views/controls/menu/menu_item_view.h"
++#include "ui/views/controls/menu/submenu_view.h"
++#include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(void*)
++
++namespace {
++DEFINE_UI_CLASS_PROPERTY_KEY(void*, kTrackingAppMenu, nullptr)
++
++NSString* MenuText(const std::u16string& text) {
++  return base::SysUTF16ToNSString(gfx::RemoveAccelerator(text));
++}
++
++NSString* CommandSymbol(int command) {
++  namespace commands = helium_command_bar_model;
++  // Submenu headings and alternate IDs share artwork with their browser
++  // command.
++  switch (command) {
++    case IDC_FIND_AND_EDIT_MENU:
++      return @(commands::SymbolForCommand(IDC_FIND));
++    case IDC_RECENT_TABS_MENU:
++      return @(commands::SymbolForCommand(IDC_SHOW_HISTORY));
++    case IDC_BOOKMARKS_MENU:
++      return @(commands::SymbolForCommand(IDC_SHOW_BOOKMARK_MANAGER));
++    case IDC_ZOOM_MENU:
++      return @(commands::SymbolForCommand(IDC_ZOOM_PLUS));
++    case IDC_CUSTOMIZE_CHROME:
++      return
++          @(commands::SymbolForCommand(IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL));
++    case IDC_DEV_TOOLS:
++      return @(commands::SymbolForCommand(IDC_DEV_TOOLS_TOGGLE));
++    case IDC_MORE_TOOLS_MENU:
++      return @(commands::SymbolForCommand(IDC_DEV_TOOLS_TOGGLE));
++    case IDC_TASK_MANAGER_APP_MENU:
++      return @(commands::SymbolForCommand(IDC_TASK_MANAGER));
++    case IDC_EXTENSIONS_SUBMENU:
++      return @(commands::SymbolForCommand(IDC_MANAGE_EXTENSIONS));
++    case IDC_EXTENSIONS_SUBMENU_MANAGE_EXTENSIONS:
++      return @(commands::SymbolForCommand(IDC_MANAGE_EXTENSIONS));
++    default:
++      break;
++  }
++  if (const char* name = commands::SymbolForCommand(command))
++    return @(name);
++  switch (command) {
++    case IDC_NEW_ISOLATED_WINDOW:
++      return @"macwindow";
++    case IDC_SET_BROWSER_AS_DEFAULT:
++      return @"globe";
++    case IDC_SAVED_TAB_GROUPS_MENU:
++      return @"square.on.square";
++    case IDC_CLEAR_BROWSING_DATA:
++      return @"trash";
++    case IDC_SAVE_AND_SHARE_MENU:
++    case IDC_SHARING_HUB_MENU:
++      return @"square.and.arrow.up";
++    case IDC_ABOUT:
++      return @"info.circle";
++    case IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL:
++      return @"paintpalette";
++    case IDC_CUT:
++      return @"scissors";
++    case IDC_COPY:
++      return @"doc.on.doc";
++    case IDC_PASTE:
++      return @"document.on.clipboard";
++    case IDC_ROUTE_MEDIA:
++      return @"airplay.video";
++    case IDC_PROFILE_MENU_IN_APP_MENU:
++    case IDC_MANAGE_CHROME_PROFILES:
++      return @"person.crop.circle";
++    case IDC_EDIT_MENU:
++      return @"pencil";
++    case IDC_SHOW_TRANSLATE:
++      return @"character.book.closed";
++    case IDC_SHOW_BOOKMARK_BAR:
++      return @"menubar.rectangle";
++    case IDC_BOOKMARK_ALL_TABS:
++      return @"bookmark.fill";
++    case IDC_IMPORT_SETTINGS:
++      return @"square.and.arrow.down";
++    case IDC_TAB_SEARCH:
++      return @"rectangle.and.text.magnifyingglass";
++    case IDC_CREATE_SHORTCUT:
++      return @"arrowshape.turn.up.right";
++    case IDC_NAME_WINDOW:
++      return @"pencil";
++    case IDC_READING_LIST_MENU:
++    case IDC_READING_LIST_MENU_SHOW_UI:
++      return @"eyeglasses";
++    case IDC_READING_LIST_MENU_ADD_TAB:
++      return @"text.badge.plus";
++    case IDC_QRCODE_GENERATOR:
++      return @"qrcode";
++    case IDC_SEND_TAB_TO_SELF:
++      return @"iphone.and.arrow.forward";
++    case IDC_HELP_MENU:
++    case IDC_HELP_PAGE_VIA_MENU:
++      return @"questionmark.circle";
++    case IDC_EXIT:
++      return @"rectangle.portrait.and.arrow.right";
++    case IDC_TAKE_SCREENSHOT:
++    case IDC_SHARING_HUB_SCREENSHOT:
++      return @"camera";
++    case IDC_OPEN_SAFETY_HUB:
++      return @"checkmark.shield";
++    case IDC_SHOW_PASSWORD_MANAGER:
++    case IDC_PASSWORDS_AND_AUTOFILL_MENU:
++      return @"key";
++    case IDC_ADD_NEW_PROFILE:
++      return @"person.badge.plus";
++    case IDC_OPEN_GUEST_PROFILE:
++      return @"person";
++    case IDC_SHOW_PAYMENT_METHODS:
++      return @"creditcard";
++    case IDC_PERFORMANCE:
++      return @"speedometer";
++    case IDC_UPGRADE_DIALOG:
++      return @"arrow.clockwise";
++    case IDC_SHOW_READING_MODE:
++      return @"text.book.closed";
++    default:
++      return nil;
++  }
++}
++
++NSImage* MenuSymbol(NSString* name) {
++  if (!name)
++    return nil;
++  return [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
++}
++
++void SetShortcut(NSMenuItem* item, const ui::Accelerator& accelerator) {
++  auto* shortcut =
++      ui::GetKeyEquivalentAndModifierMaskFromAccelerator(accelerator);
++  if (shortcut.keyEquivalent.length) {
++    item.keyEquivalent = shortcut.keyEquivalent;
++    item.keyEquivalentModifierMask = shortcut.modifierMask;
++  }
++}
++}  // namespace
++
++@interface HeliumAppSubMenu : NSMenu
++@property NSInteger parentCommand;
++@end
++@implementation HeliumAppSubMenu
++@synthesize parentCommand = _parentCommand;
++@end
++
++// Keep the picker inside the tracking menu. The row expands with the menu,
++// including when another command or a localized shortcut determines its width.
++@interface HeliumZoomMenuButton : NSButton
++@end
++@implementation HeliumZoomMenuButton
++- (void)keyDown:(NSEvent*)event {
++  NSString* key = event.charactersIgnoringModifiers;
++  NSEventModifierFlags modifiers =
++      NSEventModifierFlagCommand | NSEventModifierFlagControl |
++      NSEventModifierFlagOption | NSEventModifierFlagShift;
++  if (self.enabled && !(event.modifierFlags & modifiers) && key.length == 1 &&
++      ([key characterAtIndex:0] == ' ' ||
++       [key characterAtIndex:0] == NSRightArrowFunctionKey)) {
++    if (!event.isARepeat)
++      [self sendAction:self.action to:self.target];
++    return;
++  }
++  [super keyDown:event];
++}
++
++- (NSView*)hitTest:(NSPoint)point {
++  return [super hitTest:point] ? self : nil;
++}
++@end
++
++// NSMenu does not track a second standalone popup while the parent menu is
++// tracking. Attach the choices to the existing menu window and return control
++// to its tracking loop after selection or Escape.
++@interface HeliumInlineZoomPicker : NSObject
++- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
++                    current:(NSMenuItem*)current
++                  fromValue:(NSView*)value;
++- (void)dismiss;
++@end
++
++@implementation HeliumInlineZoomPicker {
++  NSPanel* _panel;
++  NSArray<NSMenuItem*>* _choices;
++  NSMutableArray<NSButton*>* _buttons;
++  NSStackView* _stack;
++  NSInteger _highlight;
++  NSMenuItem* _result;
++  BOOL _finished;
++}
++
++- (void)dismiss {
++  _finished = YES;
++}
++
++- (void)choose:(NSButton*)button {
++  _result = _choices[button.tag];
++  [self dismiss];
++}
++
++- (void)highlight:(NSInteger)index {
++  if (_highlight == index)
++    return;
++  if (_highlight >= 0) {
++    NSButton* old = _buttons[_highlight];
++    old.layer.backgroundColor = NSColor.clearColor.CGColor;
++    for (NSTextField* label in old.subviews)
++      label.textColor = NSColor.labelColor;
++  }
++  _highlight = index;
++  if (_highlight >= 0) {
++    NSButton* button = _buttons[_highlight];
++    [button.effectiveAppearance performAsCurrentDrawingAppearance:^{
++      button.layer.backgroundColor =
++          NSColor.selectedContentBackgroundColor.CGColor;
++    }];
++    for (NSTextField* label in button.subviews)
++      label.textColor = NSColor.selectedMenuItemTextColor;
++  }
++}
++
++- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
++                    current:(NSMenuItem*)current
++                  fromValue:(NSView*)value {
++  NSWindow* parent = value.window;
++  if (!parent || !choices.count)
++    return nil;
++  _choices = choices;
++  _highlight = -1;
++  _buttons = [[NSMutableArray alloc] init];
++  const CGFloat rowHeight = 24;
++  const CGFloat pad = 5;
++  const CGFloat textInset = 24;
++  NSRect anchor = [parent convertRectToScreen:[value convertRect:value.bounds
++                                                          toView:nil]];
++  NSRect available = NSInsetRect(parent.screen.visibleFrame, 4, 4);
++  CGFloat widest = 0;
++  NSFont* font = [NSFont menuFontOfSize:0];
++  for (NSMenuItem* choice in choices)
++    widest = MAX(
++        widest,
++        [choice.title sizeWithAttributes:@{NSFontAttributeName : font}].width);
++  CGFloat width = ceil(widest) + textInset + 18;
++  CGFloat contentHeight = rowHeight * choices.count;
++  CGFloat height = MIN(contentHeight + 2 * pad, NSHeight(available));
++  NSInteger currentIndex = [choices indexOfObjectIdenticalTo:current];
++  if (currentIndex == NSNotFound)
++    currentIndex = 0;
++  CGFloat x = std::clamp(NSMinX(anchor) - textInset, NSMinX(available),
++                         NSMaxX(available) - width);
++  CGFloat y = std::clamp(
++      NSMidY(anchor) + pad + (currentIndex + 0.5) * rowHeight - height,
++      NSMinY(available), NSMaxY(available) - height);
++  _panel =
++      [[NSPanel alloc] initWithContentRect:NSMakeRect(x, y, width, height)
++                                 styleMask:NSWindowStyleMaskBorderless |
++                                           NSWindowStyleMaskNonactivatingPanel
++                                   backing:NSBackingStoreBuffered
++                                     defer:NO];
++  _panel.opaque = NO;
++  _panel.backgroundColor = NSColor.clearColor;
++  _panel.hasShadow = YES;
++  _panel.hidesOnDeactivate = NO;
++  _panel.level = parent.level + 1;
++  _panel.appearance = parent.effectiveAppearance;
++  NSRect bounds = NSMakeRect(0, 0, width, height);
++  NSView* content = [[NSView alloc] initWithFrame:bounds];
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* glass = [[NSGlassEffectView alloc] initWithFrame:bounds];
++    glass.style = NSGlassEffectViewStyleRegular;
++    glass.cornerRadius = 12;
++    glass.contentView = content;
++    _panel.contentView = glass;
++  } else {
++    NSVisualEffectView* material =
++        [[NSVisualEffectView alloc] initWithFrame:bounds];
++    material.material = NSVisualEffectMaterialMenu;
++    material.state = NSVisualEffectStateActive;
++    material.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++    material.wantsLayer = YES;
++    material.layer.cornerRadius = 6;
++    material.layer.cornerCurve = kCACornerCurveContinuous;
++    material.layer.masksToBounds = YES;
++    [material addSubview:content];
++    _panel.contentView = material;
++  }
++  NSScrollView* scroll = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(pad, pad, width - 2 * pad, height - 2 * pad)];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = contentHeight > NSHeight(scroll.bounds);
++  scroll.scrollerStyle = NSScrollerStyleOverlay;
++  [content addSubview:scroll];
++  _stack = [[NSStackView alloc]
++      initWithFrame:NSMakeRect(0, 0, NSWidth(scroll.bounds), contentHeight)];
++  _stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++  _stack.spacing = 0;
++  _stack.alignment = NSLayoutAttributeLeading;
++  _stack.accessibilityRole = NSAccessibilityMenuRole;
++  _stack.accessibilityLabel = value.superview.accessibilityLabel;
++  scroll.documentView = _stack;
++  for (NSUInteger i = 0; i < choices.count; ++i) {
++    NSMenuItem* choice = choices[i];
++    NSButton* button = [NSButton buttonWithTitle:choice.title
++                                          target:self
++                                          action:@selector(choose:)];
++    button.bordered = NO;
++    button.alignment = NSTextAlignmentLeft;
++    button.font = font;
++    button.tag = i;
++    button.wantsLayer = YES;
++    button.layer.cornerRadius = 4;
++    button.title = @"";
++    for (NSString* text in @[ choice.title, choice == current ? @"✓" : @"" ]) {
++      NSTextField* label = [NSTextField labelWithString:text];
++      label.font = font;
++      label.textColor = NSColor.labelColor;
++      label.accessibilityElement = NO;
++      label.translatesAutoresizingMaskIntoConstraints = NO;
++      [button addSubview:label];
++      CGFloat left = button.subviews.count == 1 ? textInset - pad : 3;
++      [label.leadingAnchor constraintEqualToAnchor:button.leadingAnchor
++                                          constant:left]
++          .active = YES;
++      [label.centerYAnchor constraintEqualToAnchor:button.centerYAnchor]
++          .active = YES;
++    }
++    button.accessibilityRole = NSAccessibilityMenuItemRole;
++    button.accessibilityLabel = choice.title;
++    button.accessibilityValue = @(choice == current);
++    [_stack addArrangedSubview:button];
++    [button.widthAnchor constraintEqualToConstant:NSWidth(scroll.bounds)]
++        .active = YES;
++    [button.heightAnchor constraintEqualToConstant:rowHeight].active = YES;
++    [_buttons addObject:button];
++  }
++  [_stack layoutSubtreeIfNeeded];
++  [self highlight:currentIndex];
++  [_buttons[currentIndex] scrollRectToVisible:_buttons[currentIndex].bounds];
++  [parent addChildWindow:_panel ordered:NSWindowAbove];
++  [_panel orderFront:nil];
++  NSAccessibilityPostNotification(_stack,
++                                  NSAccessibilityLayoutChangedNotification);
++  while (!_finished && parent.visible && NSApp.active) {
++    NSEvent* event =
++        [NSApp nextEventMatchingMask:NSEventMaskAny
++                           untilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]
++                              inMode:NSEventTrackingRunLoopMode
++                             dequeue:YES];
++    if (!event)
++      continue;
++    NSPoint cursor = NSEvent.mouseLocation;
++    BOOL inside = NSPointInRect(cursor, _panel.frame);
++    if (event.type == NSEventTypeKeyDown) {
++      switch (event.keyCode) {
++        case 53:
++          [self dismiss];
++          break;  // Escape
++        case 123:
++          [self dismiss];
++          break;  // Left
++        case 125:
++          [self highlight:MIN(_highlight + 1, (NSInteger)_buttons.count - 1)];
++          break;
++        case 126:
++          [self highlight:MAX(_highlight - 1, 0)];
++          break;
++        case 36:
++        case 76:
++        case 49:
++          if (_highlight >= 0)
++            [self choose:_buttons[_highlight]];
++          break;
++        default:
++          break;
++      }
++      if (_highlight >= 0)
++        [_buttons[_highlight] scrollRectToVisible:_buttons[_highlight].bounds];
++      continue;
++    }
++    if (event.type == NSEventTypeLeftMouseDown ||
++        event.type == NSEventTypeRightMouseDown) {
++      if (!inside) {
++        [self dismiss];
++        [NSApp postEvent:event atStart:YES];
++      }
++      continue;
++    }
++    if (event.type == NSEventTypeMouseMoved ||
++        event.type == NSEventTypeLeftMouseDragged ||
++        event.type == NSEventTypeLeftMouseUp) {
++      NSPoint position =
++          [_stack convertPoint:[_panel convertPointFromScreen:cursor]
++                      fromView:nil];
++      NSInteger index = -1;
++      if (inside) {
++        for (NSButton* button in _buttons) {
++          if (NSPointInRect(position, button.frame)) {
++            index = button.tag;
++            break;
++          }
++        }
++      }
++      [self highlight:index];
++      if (event.type == NSEventTypeLeftMouseUp && index >= 0)
++        [self choose:_buttons[index]];
++      continue;
++    }
++    [NSApp sendEvent:event];
++  }
++  NSAccessibilityPostNotification(_stack,
++                                  NSAccessibilityLayoutChangedNotification);
++  [parent removeChildWindow:_panel];
++  [_panel orderOut:nil];
++  return _result;
++}
++@end
++
++@interface HeliumEllipsisController : NSObject <NSMenuDelegate>
++- (instancetype)initWithMenu:(AppMenu*)menu model:(AppMenuModel*)model;
++- (void)trackAt:(NSRect)bounds;
++- (void)cancel;
++@end
++
++@implementation HeliumEllipsisController {
++  base::WeakPtr<AppMenu> _owner;
++  raw_ptr<AppMenuModel> _model;
++  HeliumAppSubMenu* _root;
++  BOOL _cancelled;
++  NSInteger _command;
++  int _eventFlags;
++  NSMenu* _zoomMenu;
++  NSMenuItem* _currentZoom;
++  NSTextField* _zoomValue;
++  HeliumInlineZoomPicker* _picker;
++  base::WeakPtr<content::WebContents> _zoomTab;
++}
++
++- (instancetype)initWithMenu:(AppMenu*)menu model:(AppMenuModel*)model {
++  if ((self = [super init])) {
++    _owner = menu->AsWeakPtr();
++    _model = model;
++    _root = [[HeliumAppSubMenu alloc] initWithTitle:@""];
++    _root.autoenablesItems = NO;
++    _root.delegate = self;
++  }
++  return self;
++}
++
++- (void)cancel {
++  _cancelled = YES;
++  [_picker dismiss];
++  [_root cancelTracking];
++}
++
++- (void)selectCommand:(NSMenuItem*)sender {
++  _command = sender.tag;
++  _eventFlags = ui::EventFlagsFromModifiers(NSApp.currentEvent.modifierFlags);
++}
++
++- (void)openZoom:(NSButton*)sender {
++  if (!_owner || _cancelled || !sender.window)
++    return;
++  if (_picker)
++    return;
++  _picker = [[HeliumInlineZoomPicker alloc] init];
++  NSMenuItem* selected = [_picker trackChoices:_zoomMenu.itemArray
++                                       current:_currentZoom
++                                     fromValue:_zoomValue];
++  _picker = nil;
++  if (selected)
++    [self selectZoom:selected];
++}
++
++- (void)selectZoom:(NSMenuItem*)sender {
++  if (!_owner || _cancelled || !_zoomTab ||
++      _zoomTab.get() !=
++          _model->browser()->GetTabStripModel()->GetActiveWebContents())
++    return;
++  auto* controller = zoom::ZoomController::FromWebContents(_zoomTab.get());
++  if (!controller || !controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(
++                         [sender.representedObject doubleValue])))
++    return;
++  _currentZoom.state = NSControlStateValueOff;
++  _currentZoom = sender;
++  sender.state = NSControlStateValueOn;
++  _zoomValue.stringValue = sender.title;
++  _zoomValue.superview.accessibilityValue = sender.title;
++}
++
++- (NSMenuItem*)itemWithTitle:(NSString*)title command:(int)command {
++  NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:title
++                                                action:@selector(selectCommand:)
++                                         keyEquivalent:@""];
++  item.tag = command;
++  item.target = self;
++  item.image = MenuSymbol(CommandSymbol(command));
++  if (command == IDC_FULLSCREEN &&
++      _model->browser()->GetWindow()->IsFullscreen()) {
++    auto action =
++        helium_command_bar_model::CommandForId(_model->browser(), command);
++    if (action)
++      item.image = MenuSymbol(@(action->symbol_name.c_str()));
++  }
++  if (@available(macOS 27, *)) {
++    item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
++  }
++  return item;
++}
++
++- (void)addButtonCommand:(int)command title:(int)title to:(NSMenu*)menu {
++  auto* item = [self itemWithTitle:MenuText(l10n_util::GetStringUTF16(title))
++                           command:command];
++  item.enabled = _model->IsCommandIdEnabled(command);
++  ui::Accelerator shortcut;
++  if (_model->GetAcceleratorForCommandId(command, &shortcut))
++    SetShortcut(item, shortcut);
++  [menu addItem:item];
++}
++
++- (void)addZoomTo:(NSMenu*)menu title:(NSString*)title {
++  auto* contents =
++      _model->browser()->GetTabStripModel()->GetActiveWebContents();
++  auto* zoom =
++      contents ? zoom::ZoomController::FromWebContents(contents) : nullptr;
++  auto* item = [self itemWithTitle:title command:IDC_ZOOM_MENU];
++  _zoomMenu = [[NSMenu alloc] initWithTitle:title];
++  _zoomMenu.autoenablesItems = NO;
++  item.enabled =
++      zoom && zoom->zoom_mode() != zoom::ZoomController::ZOOM_MODE_DISABLED &&
++      (_model->IsCommandIdEnabled(IDC_ZOOM_MINUS) ||
++       _model->IsCommandIdEnabled(IDC_ZOOM_PLUS));
++  if (zoom) {
++    _zoomTab = contents->GetWeakPtr();
++    const int current = zoom->GetZoomPercent();
++    auto levels = zoom::PageZoom::PresetZoomFactors(
++        blink::ZoomLevelToZoomFactor(zoom->GetDefaultZoomLevel()));
++    const double factor = blink::ZoomLevelToZoomFactor(zoom->GetZoomLevel());
++    if (std::ranges::none_of(levels, [current](double f) {
++          return std::lround(f * 100) == current;
++        })) {
++      levels.push_back(factor);
++      std::ranges::sort(levels);
++    }
++    for (double level : levels) {
++      const int percent = std::lround(level * 100);
++      if (percent < contents->GetMinimumZoomPercent() ||
++          percent > contents->GetMaximumZoomPercent())
++        continue;
++      auto* choice =
++          [_zoomMenu addItemWithTitle:base::SysUTF16ToNSString(
++                                          base::FormatPercent(percent))
++                               action:@selector(selectZoom:)
++                        keyEquivalent:@""];
++      choice.target = self;
++      choice.representedObject = @(level);
++      if (percent == current) {
++        choice.state = NSControlStateValueOn;
++        _currentZoom = choice;
++      }
++    }
++  }
++  HeliumZoomMenuButton* row =
++      [[HeliumZoomMenuButton alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
++  row.autoresizingMask = NSViewWidthSizable;
++  row.bordered = NO;
++  row.title = @"";
++  row.enabled = item.enabled;
++  row.target = self;
++  row.action = @selector(openZoom:);
++  row.accessibilityRole = NSAccessibilityPopUpButtonRole;
++  row.accessibilityLabel = title;
++  row.accessibilityValue = _currentZoom.title;
++  NSImageView* icon = [NSImageView imageViewWithImage:item.image];
++  icon.contentTintColor =
++      item.enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
++  NSTextField* label = [NSTextField labelWithString:title];
++  _zoomValue = [NSTextField labelWithString:_currentZoom.title ?: @"—"];
++  NSImageView* arrows =
++      [NSImageView imageViewWithImage:MenuSymbol(@"chevron.up.chevron.down")];
++  label.font = _zoomValue.font = [NSFont menuFontOfSize:0];
++  for (NSView* view in @[ icon, label, _zoomValue, arrows ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:view];
++    [view.centerYAnchor constraintEqualToAnchor:row.centerYAnchor].active = YES;
++    view.accessibilityElement = NO;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
++    [icon.widthAnchor constraintEqualToConstant:16],
++    [icon.heightAnchor constraintEqualToConstant:16],
++    [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
++                                        constant:8],
++    [arrows.trailingAnchor constraintEqualToAnchor:row.trailingAnchor
++                                          constant:-19],
++    [arrows.widthAnchor constraintEqualToConstant:10],
++    [arrows.heightAnchor constraintEqualToConstant:13],
++    [_zoomValue.trailingAnchor constraintEqualToAnchor:arrows.leadingAnchor
++                                              constant:-4],
++    [_zoomValue.leadingAnchor
++        constraintGreaterThanOrEqualToAnchor:label.trailingAnchor
++                                    constant:12]
++  ]];
++  item.view = row;
++  [menu addItem:item];
++  [self addButtonCommand:IDC_FULLSCREEN
++                   title:_model->browser()->GetWindow()->IsFullscreen()
++                             ? IDS_EXIT_FULLSCREEN_MAC
++                             : IDS_ENTER_FULLSCREEN_MAC
++                      to:menu];
++}
++
++- (void)menuNeedsUpdate:(NSMenu*)menu {
++  if (!_owner || _cancelled || menu.numberOfItems > 0)
++    return;
++  auto* parent = _owner->root_menu_item();
++  if (menu != _root) {
++    parent = parent->GetMenuItemByID(((HeliumAppSubMenu*)menu).parentCommand);
++    if (!parent)
++      return;
++    _owner->WillShowMenu(parent);
++  }
++  [menu removeAllItems];
++  for (views::View* child : parent->GetSubmenu()->children()) {
++    if (!child->GetVisible())
++      continue;
++    auto* view = views::AsViewClass<views::MenuItemView>(child);
++    if (!view) {
++      [menu addItem:NSMenuItem.separatorItem];
++      continue;
++    }
++    if (parent->GetCommand() == IDC_SAVE_AND_SHARE_MENU &&
++        view->GetType() == views::MenuItemView::Type::kTitle)
++      continue;
++    int command = view->GetCommand();
++    NSString* title = MenuText(view->title());
++    if (command == IDC_ZOOM_MENU) {
++      [self addZoomTo:menu title:title];
++      continue;
++    }
++    if (command == IDC_EDIT_MENU) {
++      [self addButtonCommand:IDC_CUT title:IDS_CUT to:menu];
++      [self addButtonCommand:IDC_COPY title:IDS_COPY to:menu];
++      [self addButtonCommand:IDC_PASTE title:IDS_PASTE to:menu];
++      continue;
++    }
++    auto* item = [self itemWithTitle:title command:command];
++    auto artwork = view->GetIcon();
++    if (artwork.IsVectorIcon() &&
++        !helium_command_bar_model::SymbolForCommand(command) &&
++        !view->HasSubmenu()) {
++      auto glyph = helium::NativeToolbarSymbolForIcon(
++          artwork.GetVectorIcon().vector_icon()->name, 16, SK_ColorBLACK);
++      if (!glyph.isNull()) {
++        item.image = gfx::Image(glyph).ToNSImage();
++        [item.image setTemplate:YES];
++      }
++    }
++    if (!item.image && !artwork.IsEmpty()) {
++      auto pixels = artwork.Rasterize(
++          views::Widget::GetWidgetForNativeWindow(
++              _model->browser()->GetWindow()->GetNativeWindow())
++              ->GetColorProvider());
++      if (!pixels.isNull())
++        item.image = gfx::Image(pixels).ToNSImage();
++    }
++    item.enabled =
++        view->GetEnabled() && command > 0 && _owner->IsCommandEnabled(command);
++    if (view->HasSubmenu()) {
++      HeliumAppSubMenu* sub = [[HeliumAppSubMenu alloc] initWithTitle:title];
++      sub.parentCommand = command;
++      sub.delegate = self;
++      sub.autoenablesItems = NO;
++      item.submenu = sub;
++    } else if (command > 0) {
++      ui::Accelerator shortcut;
++      if (_owner->GetAccelerator(command, &shortcut))
++        SetShortcut(item, shortcut);
++      auto type = view->GetType();
++      if ((type == views::MenuItemView::Type::kCheckbox ||
++           type == views::MenuItemView::Type::kRadio) &&
++          _owner->IsItemChecked(command))
++        item.state = NSControlStateValueOn;
++    }
++    [menu addItem:item];
++  }
++}
++
++- (void)trackAt:(NSRect)bounds {
++  if (!_owner)
++    return;
++  if (!_cancelled) {
++    [self menuNeedsUpdate:_root];
++    const CGFloat x = NSApp.userInterfaceLayoutDirection ==
++                              NSUserInterfaceLayoutDirectionRightToLeft
++                          ? NSMinX(bounds)
++                          : NSMaxX(bounds) - _root.size.width;
++    const CGFloat menuTop = NSMinY(bounds) - 10;
++    [_root popUpMenuPositioningItem:nil
++                         atLocation:NSMakePoint(x, menuTop)
++                             inView:nil];
++  }
++  if (!_owner)
++    return;
++  _owner->root_menu_item()->ClearProperty(kTrackingAppMenu);
++  if (!_cancelled && _command > 0) {
++    if (_command == IDC_FULLSCREEN || _command == IDC_CUT ||
++        _command == IDC_COPY || _command == IDC_PASTE) {
++      if (_model->IsCommandIdEnabled(_command))
++        _model->ExecuteCommand(_command, _eventFlags);
++    } else if (_owner->root_menu_item()->GetMenuItemByID(_command) &&
++               _owner->IsCommandEnabled(_command)) {
++      _owner->ExecuteCommand(_command, _eventFlags);
++    }
++  }
++  if (_owner)
++    _owner->OnMenuClosed(_owner->root_menu_item());
++}
++@end
++
++void AppMenu::RunNativeMenu(const gfx::Rect& anchor) {
++  auto* controller = [[HeliumEllipsisController alloc]
++      initWithMenu:this
++             model:static_cast<AppMenuModel*>(model_.get())];
++  root_->SetProperty(kTrackingAppMenu, (__bridge void*)controller);
++  const NSRect bounds = gfx::ScreenRectToNSRect(anchor);
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [controller trackAt:bounds];
++  });
++}
++
++bool AppMenu::IsNativeMenuShowing() const {
++  return root_ && root_->GetProperty(kTrackingAppMenu);
++}
++
++void AppMenu::CancelNativeMenu() {
++  if (IsNativeMenuShowing())
++    [(__bridge HeliumEllipsisController*)root_->GetProperty(kTrackingAppMenu)
++        cancel];
++}
+--- a/chrome/browser/ui/views/toolbar/browser_app_menu_button.cc
++++ b/chrome/browser/ui/views/toolbar/browser_app_menu_button.cc
+@@ -112,11 +112,14 @@ void BrowserAppMenuButton::ShowMenuWithF
+ 
+   BrowserWindowInterface* browser = toolbar_view_->browser();
+ 
++#if !BUILDFLAG(IS_MAC)
+   if (base::FeatureList::IsEnabled(features::kAppMenuGlowUp)) {
+     RunActionMenu(browser, run_types);
+     return;
+   }
+ 
++#endif
++
+   // Allow highlighting menu items when the menu was opened while
+   // certain tutorials are running.
+   AlertMenuItem alert_item =
