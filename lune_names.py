@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent / 'helium-chromium' / 'utils'))
@@ -10,7 +11,7 @@ import name_substitution as names
 import name_substitution_utils as util
 
 # Preserve the upstream exclusions (Web Store, Root Program, Remote Desktop).
-# Keep the intermediate Helium fingerprints for the upstream translation import.
+# Preserve Helium URL fingerprints until both product-name passes are complete.
 HELIUM_PASS = '--helium' in sys.argv
 
 util.REPLACEMENT_REGEXES = [
@@ -18,13 +19,7 @@ util.REPLACEMENT_REGEXES = [
     for regex, replacement in util.REPLACEMENT_REGEXES
 ]
 if not HELIUM_PASS:
-    # GRIT stores escaped anchor markup and its visible label as message text.
-    # Upstream has already normalized chrome:// to helium:// at this point.
-    internal_url = re.compile(r"""(\bhref\s*=\s*["'])?\bhelium://""")
-    util.REPLACEMENT_REGEXES.extend([
-        (internal_url, lambda match: match[1] + 'chrome://' if match[1] else 'lune://'),
-        (re.compile(r'\bHelium\b'), 'Lune'),
-    ])
+    util.REPLACEMENT_REGEXES.append((re.compile(r'\bHelium\b'), 'Lune'))
 
 # These attribution messages deliberately name the upstream project.
 UPSTREAM_CREDITS = {
@@ -90,17 +85,6 @@ def replace_grit_tree(text):
             if fingerprint_map.get(fingerprint, fingerprint) != fingerprint:
                 raise ValueError('Upstream attribution conflicts with a renamed message')
             fingerprint_map[fingerprint] = fingerprint
-        elif not HELIUM_PASS and 'helium://' in ''.join(message.itertext()):
-            # An href-only edit changes the emitted markup but keeps the
-            # fingerprint (GRIT hashes placeholder names, not their bodies).
-            # The upstream file writer requires a nonempty map to save edits.
-            fingerprint = util.compute_fp(message)
-            if fingerprint in fingerprint_map:
-                # Only URL edits need the extra remap for translations that
-                # describe the destination without spelling out the URL.
-                fingerprint_map['url:' + fingerprint] = fingerprint_map[fingerprint]
-            else:
-                fingerprint_map[fingerprint] = fingerprint
     return result, fingerprint_map
 
 
@@ -108,12 +92,7 @@ def replace_xtb_translation(message, fingerprint_map):
     fingerprint = message.get('id')
     if fingerprint_map.get(fingerprint) == fingerprint:
         return False
-    changed = _replace_xtb_translation(message, fingerprint_map)
-    if not changed and 'url:' + fingerprint in fingerprint_map:
-        # A translator can omit the literal URL or refer to the page by name.
-        message.set('id', fingerprint_map[fingerprint])
-        return True
-    return changed
+    return _replace_xtb_translation(message, fingerprint_map)
 
 
 util.replace_grit_tree = replace_grit_tree
@@ -124,3 +103,6 @@ if __name__ == '__main__':
     if len(arguments) != 1:
         raise SystemExit('Usage: lune_names.py [--helium] CHROMIUM_SOURCE')
     names.do_substitution(Path(arguments[0]), None, min(os.cpu_count() or 1, 8), False)
+    if not HELIUM_PASS:
+        subprocess.run([sys.executable, Path(__file__).with_name('lune_urls.py'),
+                        arguments[0]], check=True)
