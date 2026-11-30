@@ -1,0 +1,103 @@
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -397,11 +397,16 @@ sessions::LiveTab* BrowserLiveTabContext
+   }
+   std::optional<base::Uuid> saved_group_id = tab.saved_group_id;
+   content::WebContents* web_contents = nullptr;
++  const bool restoring_window =
++      original_session_type == sessions::tab_restore::Type::WINDOW &&
++      is_restoring_group_or_window;
+   const chrome::RestoredTabLoadPolicy load_policy =
+-      (original_session_type == sessions::tab_restore::Type::WINDOW &&
+-       is_restoring_group_or_window && !select)
++      restoring_window && !select
+           ? chrome::RestoredTabLoadPolicy::kDeferUntilActivation
+           : chrome::RestoredTabLoadPolicy::kLoadIfVisible;
++  const chrome::OlderTabsRestorePolicy older_tabs_policy =
++      restoring_window ? chrome::OlderTabsRestorePolicy::kPreserve
++                       : chrome::OlderTabsRestorePolicy::kResetOnReopen;
+ 
+   BrowserWindowInterface* const browser = &*browser_;
+   const bool is_normal_tab = !group_id.has_value();
+@@ -418,7 +423,7 @@ sessions::LiveTab* BrowserLiveTabContext
+         base::Time(), storage_namespace, tab.user_agent_override,
+         tab.extra_data,
+         /*from_session_restore=*/false, /*is_active_browser=*/std::nullopt,
+-        load_policy);
++        load_policy, older_tabs_policy);
+ 
+     if (tab.group.has_value() && group_id.has_value() &&
+         !tab_group_service->GetGroup(group_id.value()).has_value()) {
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -68,7 +68,7 @@ std::unique_ptr<WebContents> CreateResto
+     const sessions::SerializedUserAgentOverride& user_agent_override,
+     const std::map<std::string, std::string>& extra_data,
+     bool initially_hidden,
+-    bool from_session_restore) {
++    bool preserve_older_tabs_state) {
+   // TODO(ajwong): Remove the temporary session_storage_namespace_map when
+   // we teach session restore to understand that one tab can have multiple
+   // SessionStorageNamespaceHandle objects. Also remove the
+@@ -92,7 +92,7 @@ std::unique_ptr<WebContents> CreateResto
+   if (auto it = extra_data.find(tabs::kOlderTabsSessionKey);
+       it != extra_data.end()) {
+     tabs::OlderTabsController::Restore(web_contents.get(), it->second,
+-                                       from_session_restore);
++                                       preserve_older_tabs_state);
+   }
+   glic::RestoreGlicStateFromExtraData(web_contents.get(), extra_data);
+   contextual_tasks::ContextualTasksTabRestoreData::RestoreFromExtraData(
+@@ -307,12 +307,17 @@ WebContents* AddRestoredTab(
+     const std::map<std::string, std::string>& extra_data,
+     bool from_session_restore,
+     std::optional<bool> is_active_browser,
+-    RestoredTabLoadPolicy load_policy) {
++    RestoredTabLoadPolicy load_policy,
++    OlderTabsRestorePolicy older_tabs_policy) {
+   const bool initially_hidden = !select || browser->GetWindow()->IsMinimized();
++  const bool preserve_older_tabs_state =
++      from_session_restore ||
++      older_tabs_policy == OlderTabsRestorePolicy::kPreserve;
+   std::unique_ptr<WebContents> web_contents = CreateRestoredTab(
+       browser, navigations, selected_navigation, extension_app_id,
+       last_active_time_ticks, last_active_time, session_storage_namespace,
+-      user_agent_override, extra_data, initially_hidden, from_session_restore);
++      user_agent_override, extra_data, initially_hidden,
++      preserve_older_tabs_state);
+ 
+   return AddRestoredTabImpl(
+       std::move(web_contents), browser, tab_index, group, select, pin,
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -35,6 +35,11 @@ enum class RestoredTabLoadPolicy {
+   kDeferUntilActivation,
+ };
+ 
++enum class OlderTabsRestorePolicy {
++  kResetOnReopen,
++  kPreserve,
++};
++
+ // Add a tab with its session history restored from the SessionRestore and
+ // TabRestoreService systems. If `select` is true, the tab is selected.
+ // |tab_index| gives the index to insert the tab at. |selected_navigation| is
+@@ -51,6 +56,7 @@ enum class RestoredTabLoadPolicy {
+ // creation time will be used. If `is_active_browser` is set, it indicates
+ // whether `browser` is (or will be) the active browser. `load_policy` controls
+ // whether a visible restored tab loads immediately or waits for activation.
++// `older_tabs_policy` can preserve Older Tabs state for a reopened window.
+ // Returns the WebContents of the restored tab.
+ content::WebContents* AddRestoredTab(
+     BrowserWindowInterface* browser,
+@@ -69,7 +75,9 @@ content::WebContents* AddRestoredTab(
+     bool from_session_restore,
+     std::optional<bool> is_active_browser,
+     RestoredTabLoadPolicy load_policy =
+-        RestoredTabLoadPolicy::kLoadIfVisible);
++        RestoredTabLoadPolicy::kLoadIfVisible,
++    OlderTabsRestorePolicy older_tabs_policy =
++        OlderTabsRestorePolicy::kResetOnReopen);
+ 
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
