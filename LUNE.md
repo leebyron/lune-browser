@@ -16,5 +16,5 @@ Initial distribution changes:
 
 The first candidate remains a development baseline. Some upstream visual assets,
 onboarding, attribution, and help links still require a complete branding and
-endpoint audit before public distribution. Chromium's `helium://` compatibility
-scheme, preference names, and internal C++ identifiers are intentionally retained.
+endpoint audit before public distribution. User-visible internal URLs use `lune://`. Localized link targets use the canonical
+`chrome://` WebUI scheme. Preference names and internal C++ identifiers are retained.
