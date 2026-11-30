@@ -10,7 +10,7 @@ import name_substitution as names
 import name_substitution_utils as util
 
 # Preserve the upstream exclusions (Web Store, Root Program, Remote Desktop).
-# Preserve helium:// URLs and code/pref identifiers for compatibility.
+# Keep the intermediate Helium fingerprints for the upstream translation import.
 HELIUM_PASS = '--helium' in sys.argv
 
 util.REPLACEMENT_REGEXES = [
@@ -18,7 +18,13 @@ util.REPLACEMENT_REGEXES = [
     for regex, replacement in util.REPLACEMENT_REGEXES
 ]
 if not HELIUM_PASS:
-    util.REPLACEMENT_REGEXES.append((re.compile(r'\bHelium\b'), 'Lune'))
+    # GRIT stores escaped anchor markup and its visible label as message text.
+    # Upstream has already normalized chrome:// to helium:// at this point.
+    internal_url = re.compile(r"""(\bhref\s*=\s*["'])?\bhelium://""")
+    util.REPLACEMENT_REGEXES.extend([
+        (internal_url, lambda match: match[1] + 'chrome://' if match[1] else 'lune://'),
+        (re.compile(r'\bHelium\b'), 'Lune'),
+    ])
 
 # These attribution messages deliberately name the upstream project.
 UPSTREAM_CREDITS = {
@@ -84,6 +90,13 @@ def replace_grit_tree(text):
             if fingerprint_map.get(fingerprint, fingerprint) != fingerprint:
                 raise ValueError('Upstream attribution conflicts with a renamed message')
             fingerprint_map[fingerprint] = fingerprint
+        elif not HELIUM_PASS and any(
+                internal_url.search(ph.text or '') for ph in message.iter('ph')):
+            # An href-only edit changes the emitted markup but keeps the
+            # fingerprint (GRIT hashes placeholder names, not their bodies).
+            # The upstream file writer requires a nonempty map to save edits.
+            fingerprint = util.compute_fp(message)
+            fingerprint_map.setdefault(fingerprint, fingerprint)
     return result, fingerprint_map
 
 
@@ -91,7 +104,12 @@ def replace_xtb_translation(message, fingerprint_map):
     fingerprint = message.get('id')
     if fingerprint_map.get(fingerprint) == fingerprint:
         return False
-    return _replace_xtb_translation(message, fingerprint_map)
+    changed = _replace_xtb_translation(message, fingerprint_map)
+    if not HELIUM_PASS and not changed and fingerprint in fingerprint_map:
+        # A translator can omit the literal URL or refer to the page by name.
+        message.set('id', fingerprint_map[fingerprint])
+        return True
+    return changed
 
 
 util.replace_grit_tree = replace_grit_tree
