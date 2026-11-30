@@ -1,0 +1,857 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -623,6 +623,7 @@
+ #define IDC_WRITING_DIRECTION_MENU 57328
+ 
+ // macOS Top-Level Menu Bar containers
++#define IDC_REOPEN_WINDOW_MENU 57306
+ #define IDC_VIEW_MENU 57327
+ #define IDC_FILE_MENU 57326
+ #define IDC_CHROME_MENU 57325
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19401,7 +19401,23 @@ Please help our engineers fix this probl
+       <message name="IDS_NTP_CUSTOMIZE_NEW_TAB_HEADER" desc="Heading above wallpaper and shortcuts settings for the browser's built-in New Tab page.">
+         Customize New Tab
+       </message>
++      <message name="IDS_LUNE_REOPEN_WINDOW_MAC" desc="Mac Dock and File menu title for reopening recently closed windows.">
++        Reopen Window
++      </message>
++      <message name="IDS_LUNE_REOPEN_WINDOW_ITEM_MAC" desc="A recently closed window's title and tab count in the Mac menu.">
++        <ph name="WINDOW_TITLE">$1<ex>Research</ex></ph> · <ph name="TAB_COUNT">$2<ex>12 Tabs</ex></ph>
++      </message>
++      <message name="IDS_LUNE_CONFIRM_CLOSE_WINDOW_MAC" desc="Title of a Mac confirmation sheet before closing a browser window. [ICU_Syntax]">
++        {COUNT, plural,
++          =1 {Close this window with 1 tab?}
++          other {Close this window with # tabs?}}
++      </message>
++      <message name="IDS_LUNE_CONFIRM_CLOSE_NAMED_WINDOW_MAC" desc="Title of a Mac confirmation sheet before closing a named browser window. [ICU_Syntax]">
++        {COUNT, plural,
++          =1 {Close “<ph name="WINDOW_NAME">{WINDOW_NAME}<ex>Research</ex></ph>” with 1 tab?}
++          other {Close “<ph name="WINDOW_NAME">{WINDOW_NAME}<ex>Research</ex></ph>” with # tabs?}}
++      </message>
+     </if>
+   </messages>
+ </release>
+-</grit>
+\ No newline at end of file
++</grit>
+--- a/chrome/browser/app_controller_mac.h
++++ b/chrome/browser/app_controller_mac.h
+@@ -9,6 +9,7 @@
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "components/sessions/core/session_id.h"
++#include "base/functional/callback.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ #include "components/sessions/core/tab_restore_service_observer.h"
+ 
+@@ -130,6 +131,7 @@ typedef NS_ENUM(NSInteger, ConfirmQuitRe
+ 
+ // Delegate method to return the dock menu.
+ - (NSMenu*)applicationDockMenu:(NSApplication*)sender;
++- (IBAction)closeBrowserWindow:(id)sender;
+ 
+ 
+ - (BookmarkMenuBridge*)bookmarkMenuBridge;
+@@ -234,6 +236,10 @@ class TabRestorer : public sessions::Tab
+   // |TabRestoreEntryService::Entry::original_id|.
+   static void RestoreByID(Profile* profile, SessionID session_id);
+ 
++  // When the app has no browser windows, reopen the newest closed window or
++  // open a new window if there isn't one to recover.
++  static void ReopenWindowOrCreate(Profile* profile);
++
+   ~TabRestorer() override;
+ 
+   // sessions::TabRestoreServiceObserver:
+@@ -242,7 +248,11 @@ class TabRestorer : public sessions::Tab
+   void TabRestoreServiceLoaded(sessions::TabRestoreService* service) override;
+ 
+  private:
+-  TabRestorer(Profile* profile, SessionID session_id);
++  TabRestorer(sessions::TabRestoreService* service,
++              base::OnceClosure restore);
++
++  static void RunWhenLoaded(sessions::TabRestoreService* service,
++                            base::OnceClosure restore);
+ 
+   // Performs the tab restore. Called either in TabRestoreServiceLoaded(), or
+   // directly from RestoreMostRecent()/RestoreByID() if the service was already
+@@ -252,8 +262,7 @@ class TabRestorer : public sessions::Tab
+   base::ScopedObservation<sessions::TabRestoreService,
+                           sessions::TabRestoreServiceObserver>
+       observation_{this};
+-  raw_ptr<Profile> profile_;
+-  SessionID session_id_;
++  base::OnceClosure restore_;
+ };
+ 
+ // If the current chrome instance is running as a hidden application (with
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -65,6 +65,8 @@
+ #include "chrome/browser/policy/chrome_browser_policy_connector.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+@@ -358,14 +360,74 @@ NSSet<NSWindow*>* GetBrowserWindows() {
+             BrowserWindowInterface::TYPE_APP) {
+           return true;
+         }
+-        [result addObject:browser_window_interface->GetWindow()
+-                              ->GetNativeWindow()
+-                              .GetNativeNSWindow()];
++        auto* window = browser_window_interface->GetWindow();
++        if (NSWindow* native =
++                window ? window->GetNativeWindow().GetNativeNSWindow() : nil) {
++          [result addObject:native];
++        }
+         return true;
+       });
+   return result;
+ }
+ 
++const sessions::tab_restore::Window* GetReopenableWindow(
++    Profile* profile,
++    const sessions::tab_restore::Entry& entry) {
++  if (entry.type != sessions::tab_restore::Type::WINDOW) {
++    return nullptr;
++  }
++
++  const auto& window = static_cast<const sessions::tab_restore::Window&>(entry);
++  // The last-session loader can also supply snapshots of windows that were
++  // open when the app quit. Only explicit window closes have a close time.
++  if (window.timestamp.is_null() || window.tabs.empty() ||
++      window.window_type != sessions::SessionWindow::TYPE_NORMAL ||
++      !window.app_name.empty() ||
++      (window.tabs.size() == 1 && window.user_title.empty())) {
++    return nullptr;
++  }
++
++  const auto browser_id = window.tabs.front()->browser_id;
++  if (browser_id && ProfileBrowserCollection::GetForProfile(profile)
++                        ->FindBrowserWithID(SessionID::FromSerializedValue(
++                            browser_id))) {
++    return nullptr;
++  }
++  return &window;
++}
++
++std::u16string ReopenWindowMenuTitle(const sessions::tab_restore::Window& window) {
++  auto count = l10n_util::GetPluralStringFUTF16(IDS_RECENTLY_CLOSED_WINDOW,
++                                               window.tabs.size());
++  std::u16string title = base::UTF8ToUTF16(window.user_title);
++  if (title.empty()) {
++    const auto& tab = *window.tabs[window.selected_tab_index];
++    const auto& navigation = tab.navigations[tab.normalized_navigation_index()];
++    title = navigation.title();
++    if (title.empty()) {
++      title = base::UTF8ToUTF16(navigation.virtual_url().host());
++    }
++  }
++  if (title.empty()) {
++    return count;
++  }
++  return l10n_util::GetStringFUTF16(IDS_LUNE_REOPEN_WINDOW_ITEM_MAC, title, count);
++}
++
++bool IsCommandNMenuEvent(id sender) {
++  NSMenuItem* item = base::apple::ObjCCast<NSMenuItem>(sender);
++  NSEvent* event = NSApp.currentEvent;
++  constexpr NSEventModifierFlags shortcut_modifiers =
++      NSEventModifierFlagCommand | NSEventModifierFlagShift |
++      NSEventModifierFlagOption | NSEventModifierFlagControl;
++  return item.tag == IDC_NEW_WINDOW && [item.keyEquivalent isEqualToString:@"n"] &&
++         item.keyEquivalentModifierMask == NSEventModifierFlagCommand &&
++         event.type == NSEventTypeKeyDown &&
++         (event.modifierFlags & shortcut_modifiers) ==
++             NSEventModifierFlagCommand &&
++         [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"n"];
++}
++
+ void FocusWindowSetOnCurrentSpace(NSSet<NSWindow*>* windows) {
+   // This callback runs before AppKit picks its own window to
+   // deminiaturize, so we get to pick one from the right set. Limit to
+@@ -761,6 +823,10 @@ class AppControllerProfileObserver : pub
+   // build the user-data specific main menu items.
+   raw_ptr<Profile, DanglingUntriaged> _lastProfile;
+ 
++  // The window recovery menus can be used with no windows open. Keep the last
++  // regular profile and its TabRestoreService available to build those menus.
++  std::unique_ptr<ScopedProfileKeepAlive> _windowRecoveryProfileKeepAlive;
++
+   // The ProfileObserver observes the ProfileAttributesStorage and gets notified
+   // when a profile has been deleted.
+   std::unique_ptr<AppControllerProfileObserver>
+@@ -1191,6 +1257,11 @@ class AppControllerProfileObserver : pub
+ - (void)menuNeedsUpdate:(NSMenu*)menu {
+   CHECK(menu == [self fileMenu], base::NotFatalUntil::M163);
+   [self updateMenuItemKeyEquivalents];
++  NSMenuItem* reopen = [menu itemWithTag:IDC_REOPEN_WINDOW_MENU];
++  if (reopen) {
++    reopen.submenu = [self reopenWindowMenuForProfile:[self lastProfileIfLoaded]];
++    reopen.enabled = reopen.submenu != nil;
++  }
+ }
+ 
+ - (void)windowDidResignKey:(NSNotification*)notify {
+@@ -1743,6 +1814,8 @@ class AppControllerProfileObserver : pub
+     }
+   } else if (action == @selector(terminate:)) {
+     enable = YES;
++  } else if (action == @selector(closeBrowserWindow:)) {
++    enable = [self windowForPerformClose] && ![self keyWindowIsModal];
+   } else if (action == @selector(showPreferences:)) {
+     enable = canOpenNewBrowser;
+   } else if (action == @selector(checkForUpdates:)) {
+@@ -1813,10 +1886,17 @@ class AppControllerProfileObserver : pub
+     return;
+   }
+ 
++  const bool resume_from_keyboard =
++      IsCommandNMenuEvent(sender) && !GetBrowserWindows().count;
++
+   // Asynchronously load profile first if needed.
+   app_controller_mac::RunInLastProfileSafely(
+       base::BindOnce(^(Profile* profile) {
+-        [self executeCommand:sender withProfile:profile];
++        if (profile && resume_from_keyboard) {
++          app_controller_mac::TabRestorer::ReopenWindowOrCreate(profile);
++        } else {
++          [self executeCommand:sender withProfile:profile];
++        }
+       }),
+       app_controller_mac::kShowProfilePickerOnFailure);
+ }
+@@ -1950,21 +2030,18 @@ class AppControllerProfileObserver : pub
+   // recently minimized window if no windows in the set are visible.
+   // If there are any, return here. Otherwise, the windows are panels or
+   // notifications so we still need to open a new window.
+-  if (hasVisibleWindows) {
+-    NSSet<NSWindow*>* browserWindows = GetBrowserWindows();
+-    if (browserWindows.count) {
+-      FocusWindowSetOnCurrentSpace(browserWindows);
+-      // We've performed the unminimize, so AppKit shouldn't do anything.
+-      return NO;
+-    }
++  NSSet<NSWindow*>* browserWindows = GetBrowserWindows();
++  if (browserWindows.count) {
++    FocusWindowSetOnCurrentSpace(browserWindows);
++    return NO;
++  }
+ 
+-    if (ProfilePicker::IsOpen()) {
+-      ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
+-          // The entry point should be irrelevant here because the picker is
+-          // already open.
+-          ProfilePicker::EntryPoint::kNewSessionOnExistingProcess));
+-      return NO;
+-    }
++  if (hasVisibleWindows && ProfilePicker::IsOpen()) {
++    ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
++        // The entry point should be irrelevant here because the picker is
++        // already open.
++        ProfilePicker::EntryPoint::kNewSessionOnExistingProcess));
++    return NO;
+   }
+ 
+   base::FilePath lastProfilePath = GetStartupProfilePathMac();
+@@ -2002,15 +2079,8 @@ class AppControllerProfileObserver : pub
+     ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
+         ProfilePicker::EntryPoint::kNewSessionOnExistingProcess));
+   } else {
+-    // Asynchronously load profile first if needed.
+-    // TODO(crbug.com/40261514): Replace CreateBrowser by LaunchBrowserStartup
+     app_controller_mac::RunInLastProfileSafely(
+-        base::BindOnce([](Profile* profile) {
+-          if (!profile) {
+-            return;
+-          }
+-          CreateBrowser(profile);
+-        }),
++        base::BindOnce(&app_controller_mac::TabRestorer::ReopenWindowOrCreate),
+         app_controller_mac::kShowProfilePickerOnFailure);
+   }
+ 
+@@ -2249,6 +2319,55 @@ class AppControllerProfileObserver : pub
+   [self commandDispatch:sender];
+ }
+ 
++- (NSMenu*)reopenWindowMenuForProfile:(Profile*)profile {
++  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
++  menu.autoenablesItems = NO;
++  if (profile && profile->IsRegularProfile()) {
++    auto* service = TabRestoreServiceFactory::GetForProfile(profile);
++    if (service) {
++      service->LoadTabsFromLastSession();
++      NSString* profilePath = base::SysUTF8ToNSString(profile->GetPath().value());
++      for (const auto& entry : service->entries()) {
++        if (const auto* window = GetReopenableWindow(profile, *entry)) {
++          NSMenuItem* item = [[NSMenuItem alloc]
++              initWithTitle:base::SysUTF16ToNSString(ReopenWindowMenuTitle(*window))
++                     action:@selector(reopenClosedWindow:)
++              keyEquivalent:@""];
++          item.target = self;
++          item.representedObject = @[ profilePath, @(window->id.id()) ];
++          [menu addItem:item];
++        }
++      }
++    }
++  }
++  return menu.numberOfItems ? menu : nil;
++}
++
++- (void)reopenClosedWindow:(NSMenuItem*)sender {
++  if (browser_shutdown::IsTryingToQuit()) {
++    return;
++  }
++  Profile* profile = [self lastProfileIfLoaded];
++  NSArray* selection = sender.representedObject;
++  if (!profile || !profile->IsRegularProfile() || selection.count != 2 ||
++      ![selection[0] isEqualToString:base::SysUTF8ToNSString(
++                                        profile->GetPath().value())]) {
++    return;
++  }
++  auto* service = TabRestoreServiceFactory::GetForProfile(profile);
++  if (!service || service->IsRestoring()) {
++    return;
++  }
++  const auto id = SessionID::FromSerializedValue([selection[1] intValue]);
++  for (const auto& entry : service->entries()) {
++    if (entry->id == id && GetReopenableWindow(profile, *entry)) {
++      [NSApp activateIgnoringOtherApps:YES];
++      app_controller_mac::TabRestorer::RestoreByID(profile, id);
++      return;
++    }
++  }
++}
++
+ - (NSMenu*)applicationDockMenu:(NSApplication*)sender {
+   NSMenu* dockMenu = [[NSMenu alloc] initWithTitle:@""];
+ 
+@@ -2271,14 +2390,7 @@ class AppControllerProfileObserver : pub
+ 
+   Profile* profile = [self lastProfileIfLoaded];
+ 
+-  // Buttons below require the profile to be loaded. In particular, if the
+-  // profile picker is shown at startup, these buttons won't be added until the
+-  // user picks a profile.
+-  if (!profile) {
+-    return dockMenu;
+-  }
+-
+-  if (IncognitoModePrefs::GetIncognitoModeType(profile) ==
++  if (profile && IncognitoModePrefs::GetIncognitoModeType(profile) ==
+       IncognitoModePrefs::IncognitoModeType::kStandard) {
+     titleStr = l10n_util::GetNSStringWithFixup(IDS_NEW_INCOGNITO_WINDOW_MAC);
+     item = [[NSMenuItem alloc] initWithTitle:titleStr
+@@ -2290,7 +2402,7 @@ class AppControllerProfileObserver : pub
+     [dockMenu addItem:item];
+   }
+ 
+-  if (IncognitoModePrefs::GetIncognitoModeType(profile) ==
++  if (profile && IncognitoModePrefs::GetIncognitoModeType(profile) ==
+       IncognitoModePrefs::IncognitoModeType::kEnterprise) {
+     titleStr = l10n_util::GetNSStringWithFixup(IDS_NEW_ISOLATED_WINDOW_MAC);
+     item = [[NSMenuItem alloc] initWithTitle:titleStr
+@@ -2302,6 +2414,13 @@ class AppControllerProfileObserver : pub
+     [dockMenu addItem:item];
+   }
+ 
++  NSMenuItem* reopen = [[NSMenuItem alloc]
++      initWithTitle:l10n_util::GetNSStringWithFixup(IDS_LUNE_REOPEN_WINDOW_MAC)
++             action:nil
++      keyEquivalent:@""];
++  reopen.submenu = [self reopenWindowMenuForProfile:profile];
++  reopen.enabled = reopen.submenu != nil;
++  [dockMenu addItem:reopen];
+   return dockMenu;
+ }
+ 
+@@ -2402,6 +2521,18 @@ class AppControllerProfileObserver : pub
+   }
+ 
+   _lastProfile = profile;
++  _windowRecoveryProfileKeepAlive.reset();
++  ProfileManager* profile_manager = g_browser_process->profile_manager();
++  if (profile && profile->IsRegularProfile() && profile_manager) {
++    const auto* attributes =
++        profile_manager->GetProfileAttributesStorage()
++            .GetProfileAttributesWithPath(profile->GetPath());
++    if (attributes && !attributes->IsEphemeral() &&
++        !attributes->IsSigninRequired()) {
++      _windowRecoveryProfileKeepAlive = ScopedProfileKeepAlive::TryAcquire(
++          profile, ProfileKeepAliveOrigin::kAppControllerMac);
++    }
++  }
+ 
+   if (_luneIconAppearanceObserver) {
+     _luneIconAppearanceObserver->SetProfile(profile);
+@@ -2507,10 +2638,23 @@ class AppControllerProfileObserver : pub
+          !browser->GetTabStripModel()->empty();
+ }
+ 
++- (IBAction)closeBrowserWindow:(id)sender {
++  NSWindow* window = [self windowForPerformClose];
++  auto* browser = window ? GlobalBrowserCollection::GetInstance()
++                               ->FindBrowserWithWindow(gfx::NativeWindow(window))
++                         : nullptr;
++  if (browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++    chrome::CloseWindow(browser);
++  } else {
++    [[self targetForPerformClose] performClose:sender];
++  }
++}
++
+ - (void)configureMenuItemForCloseTab:(NSMenuItem*)menuItem {
+   menuItem.title = l10n_util::GetNSStringWithFixup(IDS_CLOSE_TAB_MAC);
+   menuItem.hidden = NO;
+   menuItem.tag = IDC_CLOSE_TAB;
++  menuItem.target = nil;
+   menuItem.action = @selector(commandDispatch:);
+ }
+ 
+@@ -2518,7 +2662,8 @@ class AppControllerProfileObserver : pub
+   menuItem.title = l10n_util::GetNSStringWithFixup(IDS_CLOSE_WINDOW_MAC);
+   menuItem.hidden = NO;
+   menuItem.tag = IDC_CLOSE_WINDOW;
+-  menuItem.action = @selector(performClose:);
++  menuItem.target = self;
++  menuItem.action = @selector(closeBrowserWindow:);
+ }
+ 
+ - (void)hideMenuItem:(NSMenuItem*)menuItem {
+@@ -2917,14 +3062,57 @@ void TabRestorer::RestoreByID(Profile* p
+   auto* service = TabRestoreServiceFactory::GetForProfile(profile);
+   if (!service)
+     return;
+-  if (service->IsLoaded()) {
+-    DoRestoreTab(profile, session_id);
+-  } else {
+-    // TabRestoreService isn't loaded. Tell it to load entries, and call
+-    // OpenWindowWithRestoredTabs() when it's done.
+-    std::ignore = new TabRestorer(profile, session_id);
+-    service->LoadTabsFromLastSession();
++  RunWhenLoaded(service, base::BindOnce(&TabRestorer::DoRestoreTab, profile,
++                                        session_id));
++}
++
++// static
++void TabRestorer::ReopenWindowOrCreate(Profile* profile) {
++  if (!profile) {
++    return;
++  }
++  auto resume = base::BindOnce(
++      [](Profile* profile) {
++        if (browser_shutdown::IsTryingToQuit()) {
++          return;
++        }
++        NSSet<NSWindow*>* windows = GetBrowserWindows();
++        if (windows.count) {
++          FocusWindowSetOnCurrentSpace(windows);
++          return;
++        }
++        if (profile->IsRegularProfile()) {
++          auto* service = TabRestoreServiceFactory::GetForProfile(profile);
++          if (service && service->IsRestoring()) {
++            return;
++          }
++          if (service) {
++            for (const auto& entry : service->entries()) {
++              if (GetReopenableWindow(profile, *entry)) {
++                DoRestoreTab(profile, entry->id);
++                return;
++              }
++            }
++          }
++        }
++        CreateBrowser(profile->GetOriginalProfile());
++      },
++      profile);
++  auto* service = profile->IsRegularProfile()
++                      ? TabRestoreServiceFactory::GetForProfile(profile)
++                      : nullptr;
++  RunWhenLoaded(service, std::move(resume));
++}
++
++// static
++void TabRestorer::RunWhenLoaded(sessions::TabRestoreService* service,
++                                base::OnceClosure restore) {
++  if (!service || service->IsLoaded()) {
++    std::move(restore).Run();
++    return;
+   }
++  std::ignore = new TabRestorer(service, std::move(restore));
++  service->LoadTabsFromLastSession();
+ }
+ 
+ // static
+@@ -2945,10 +3133,9 @@ void TabRestorer::DoRestoreTab(Profile*
+   }
+ }
+ 
+-TabRestorer::TabRestorer(Profile* profile, SessionID session_id)
+-    : profile_(profile), session_id_(session_id) {
+-  auto* service = TabRestoreServiceFactory::GetForProfile(profile);
+-  CHECK(service, base::NotFatalUntil::M163);
++TabRestorer::TabRestorer(sessions::TabRestoreService* service,
++                         base::OnceClosure restore)
++    : restore_(std::move(restore)) {
+   observation_.Observe(service);
+ }
+ 
+@@ -2962,7 +3149,7 @@ void TabRestorer::TabRestoreServiceDestr
+ void TabRestorer::TabRestoreServiceLoaded(
+     sessions::TabRestoreService* service) {
+   observation_.Reset();
+-  DoRestoreTab(profile_, session_id_);
++  std::move(restore_).Run();
+   delete this;
+ }
+ 
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -637,6 +637,12 @@ if (!is_android) {
+       "//content/public/browser",
+       "//extensions/buildflags",
+     ]
++    if (is_mac) {
++      deps += [
++        ":simple_message_box_headers",
++        "//chrome/browser/ui/window_metadata",
++      ]
++    }
+     if (enable_extensions_core) {
+       deps += [
+         "//extensions/browser",
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -139,6 +139,9 @@ NSMenuItem* BuildFileMenu(NSApplication*
+               Item(IDS_REOPEN_CLOSED_TABS_MAC)
+                   .command_id(IDC_RESTORE_TAB)
+                   .remove_if(is_pwa),
++              Item(IDS_LUNE_REOPEN_WINDOW_MAC)
++                  .tag(IDC_REOPEN_WINDOW_MENU)
++                  .remove_if(is_pwa),
+               Item(IDS_OPEN_FILE_MAC)
+                   .command_id(IDC_OPEN_FILE)
+                   .remove_if(is_pwa),
+@@ -148,7 +151,9 @@ NSMenuItem* BuildFileMenu(NSApplication*
+               Item().is_separator(),
+               Item(IDS_CLOSE_WINDOW_MAC)
+                   .tag(IDC_CLOSE_WINDOW)
+-                  .action(@selector(performClose:)),
++                  .action(is_pwa ? @selector(performClose:)
++                                 : @selector(closeBrowserWindow:))
++                  .target(is_pwa ? nil : app_delegate),
+               Item(IDS_CLOSE_ALL_WINDOWS_MAC)
+                   .action(@selector(closeAll:))
+                   .is_alternate()
+@@ -174,6 +179,7 @@ NSMenuItem* BuildFileMenu(NSApplication*
+           .Build();
+   // clang-format on
+ 
++  [[item.submenu itemWithTag:IDC_REOPEN_WINDOW_MENU] setEnabled:NO];
+   return item;
+ }
+ 
+--- a/chrome/browser/ui/cocoa/simple_message_box_cocoa.mm
++++ b/chrome/browser/ui/cocoa/simple_message_box_cocoa.mm
+@@ -9,16 +9,59 @@
+ #include <string_view>
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/i18n/message_formatter.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "chrome/browser/ui/simple_message_box_internal.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/startup_metric_utils/browser/startup_metric_utils.h"
+ #include "components/strings/grit/components_strings.h"
++#include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
+ 
+ namespace chrome {
+ 
++void ShowBrowserWindowCloseConfirmation(
++    gfx::NativeWindow parent,
++    int tab_count,
++    const std::string& window_name,
++    base::OnceCallback<void(MessageBoxResult)> callback) {
++  NSWindow* window = parent.GetNativeNSWindow();
++  if (!window || internal::g_should_skip_message_box_for_test) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(std::move(callback), MESSAGE_BOX_RESULT_YES));
++    return;
++  }
++
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.alertStyle = NSAlertStyleWarning;
++  if (window_name.empty()) {
++    alert.messageText = base::SysUTF16ToNSString(
++        l10n_util::GetPluralStringFUTF16(IDS_LUNE_CONFIRM_CLOSE_WINDOW_MAC,
++                                       tab_count));
++  } else {
++    alert.messageText = base::SysUTF16ToNSString(
++        base::i18n::MessageFormatter::FormatWithNamedArgs(
++            l10n_util::GetStringUTF16(IDS_LUNE_CONFIRM_CLOSE_NAMED_WINDOW_MAC),
++            "COUNT", tab_count, "WINDOW_NAME", window_name));
++  }
++  NSButton* cancel = [alert addButtonWithTitle:l10n_util::GetNSString(IDS_CANCEL)];
++  cancel.keyEquivalent = @"\x1b";
++  NSButton* close = [alert addButtonWithTitle:l10n_util::GetNSStringWithFixup(
++                                                   IDS_CLOSE_WINDOW_MAC)];
++  close.keyEquivalent = @"";
++  __block base::OnceCallback<void(MessageBoxResult)> response =
++      std::move(callback);
++  [alert beginSheetModalForWindow:window
++                completionHandler:^(NSModalResponse result) {
++                  std::move(response).Run(result == NSAlertSecondButtonReturn
++                                              ? MESSAGE_BOX_RESULT_YES
++                                              : MESSAGE_BOX_RESULT_NO);
++                }];
++}
++
+ MessageBoxResult ShowMessageBoxCocoa(std::u16string_view message,
+                                      MessageBoxType type,
+                                      std::u16string_view checkbox_text) {
+--- a/chrome/browser/ui/simple_message_box.h
++++ b/chrome/browser/ui/simple_message_box.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/callback_forward.h"
+ #include "base/functional/callback_helpers.h"
++#include "build/build_config.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+ namespace chrome {
+@@ -76,6 +77,15 @@ void ShowQuestionMessageBoxAsync(
+     const std::u16string& message,
+     base::OnceCallback<void(MessageBoxResult)> callback);
+ 
++#if BUILDFLAG(IS_MAC)
++// Asks the user before closing a browser window using an AppKit sheet.
++void ShowBrowserWindowCloseConfirmation(
++    gfx::NativeWindow parent,
++    int tab_count,
++    const std::string& window_name,
++    base::OnceCallback<void(MessageBoxResult)> callback);
++#endif
++
+ // Shows a dialog box with the given |title| and |message|, and with two buttons
+ // labeled with |yes_text| and |no_text|. If |parent| is non-NULL, the box will
+ // be made modal to the |parent|.  (Aura only.)
+--- a/chrome/browser/ui/unload_controller.cc
++++ b/chrome/browser/ui/unload_controller.cc
+@@ -10,6 +10,7 @@
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "build/build_config.h"
+ #include "chrome/browser/actor/actor_tab_close_skip_beforeunload_user_data.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+@@ -55,6 +56,11 @@
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/buildflags/buildflags.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/simple_message_box.h"
++#include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
++#endif
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "chrome/browser/profiles/profile.h"
+ #include "extensions/browser/extension_registry.h"
+@@ -634,6 +640,8 @@ void UnloadController::CancelWindowClose
+   // different ways, so is_attempting_to_close_browser() may be false. In that
+   // case some of this code might not have an effect, but it's still useful to,
+   // for example, call the notification(s).
++  close_multitab_confirmation_state_ =
++      CancelDownloadConfirmationState::kNotPrompted;
+   tabs_needing_before_unload_fired_.clear();
+   for (const auto& it : tabs_needing_unload_fired_) {
+     DevToolsWindow::OnPageCloseCanceled(it);
+@@ -1076,6 +1084,10 @@ UnloadController::MaybeWarnBeforeClosing
+     return WarnBeforeClosingResult::kOkToClose;
+   }
+ 
++  if (warn_before_closing_callback_) {
++    return WarnBeforeClosingResult::kDoNotClose;
++  }
++
+   if (CanCloseWithMultipleTabs()) {
+     // `CanCloseWithInProgressDownloads()` may trigger a modal dialog.
+     bool can_close_with_downloads = CanCloseWithInProgressDownloads();
+@@ -1084,8 +1096,6 @@ UnloadController::MaybeWarnBeforeClosing
+     }
+   }
+ 
+-  DCHECK(!warn_before_closing_callback_)
+-      << "Tried to close window during close warning; dialog should be modal.";
+   warn_before_closing_callback_ = std::move(warn_callback);
+ 
+   return WarnBeforeClosingResult::kDoNotClose;
+@@ -1180,6 +1190,34 @@ bool UnloadController::CanCloseWithInPro
+ }
+ 
+ bool UnloadController::CanCloseWithMultipleTabs() {
++#if BUILDFLAG(IS_MAC)
++  const int tab_count = browser_->tab_strip_model()->count();
++  if (tab_count == 0 || browser_shutdown::IsTryingToQuit() ||
++      browser_->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("headless") ||
++      !g_browser_process->profile_manager()) {
++    return true;
++  }
++
++  const std::string& window_name =
++      WindowMetadataController::From(browser_)->user_title();
++  if (tab_count == 1 && window_name.empty()) {
++    return true;
++  }
++
++  if (close_multitab_confirmation_state_ !=
++      CancelDownloadConfirmationState::kNotPrompted) {
++    return close_multitab_confirmation_state_ ==
++           CancelDownloadConfirmationState::kResponseReceived;
++  }
++
++  close_multitab_confirmation_state_ =
++      CancelDownloadConfirmationState::kWaitingForResponse;
++  chrome::ShowBrowserWindowCloseConfirmation(
++      browser_->GetWindow()->GetNativeWindow(), tab_count, window_name,
++      base::BindOnce(&UnloadController::MultitabResponse, GetWeakPtr()));
++  return false;
++#else
+   if (!base::CommandLine::ForCurrentProcess()->HasSwitch("close-confirmation"))
+     return true;
+ 
+@@ -1231,6 +1269,7 @@ bool UnloadController::CanCloseWithMulti
+   // Return false so the browser does not close.  We'll close if the user
+   // confirms in the dialog.
+   return false;
++#endif
+ }
+ 
+ base::WeakPtr<UnloadController> UnloadController::GetWeakPtr() {
+--- a/chrome/browser/profiles/keep_alive/profile_keep_alive_types.cc
++++ b/chrome/browser/profiles/keep_alive/profile_keep_alive_types.cc
+@@ -19,6 +19,8 @@ std::ostream& operator<<(std::ostream& o
+       return out << "kOffTheRecordProfile";
+     case ProfileKeepAliveOrigin::kDownloadInProgress:
+       return out << "kDownloadInProgress";
++    case ProfileKeepAliveOrigin::kAppControllerMac:
++      return out << "kAppControllerMac";
+     case ProfileKeepAliveOrigin::kClearingBrowsingData:
+       return out << "kClearingBrowsingData";
+     case ProfileKeepAliveOrigin::kAppWindow:
+--- a/chrome/browser/profiles/keep_alive/profile_keep_alive_types.h
++++ b/chrome/browser/profiles/keep_alive/profile_keep_alive_types.h
+@@ -38,12 +38,8 @@ enum class ProfileKeepAliveOrigin {
+   kDownloadInProgress = 4,
+ 
+   // On macOS, Chrome doesn't exit when all windows are closed. Keep one Profile
+-  // alive so we can open windows for the last-used Profile when the user
+-  // "launches" Chrome again.
+-  //
+-  // DEPRECATED: Not currently in use, but left here for consistency with
+-  // enums.xml.
+-  // kAppControllerMac = 5,
++  // alive for window recovery from the File menu and Dock.
++  kAppControllerMac = 5,
+ 
+   // In the middle of clearing browsing data, e.g. when the user deletes it via
+   // the Profile menu, or during ephemeral profile teardown.
+--- a/components/sessions/core/tab_restore_service_helper.cc
++++ b/components/sessions/core/tab_restore_service_helper.cc
+@@ -51,6 +51,15 @@
+ namespace sessions {
+ namespace {
+ 
++void SetWindowBrowserID(tab_restore::Window& window, SessionID new_id) {
++  for (auto& tab : window.tabs) {
++    tab->browser_id = new_id.id();
++  }
++  for (auto& [group_id, group] : window.tab_groups) {
++    group->browser_id = new_id.id();
++  }
++}
++
+ void MaybeAddSplitToGroup(tab_restore::Group& group,
+                           const tab_restore::Tab& tab) {
+   if (tab.split_id.has_value() &&
+@@ -911,7 +920,6 @@ LiveTabContext* TabRestoreServiceHelper:
+           window.selected_tab_index =
+               std::max(0, static_cast<int>(window.tabs.size() - 1));
+         }
+-        UpdateTabBrowserIDs(restored_tab_browser_id, context->GetSessionID());
+       }
+ 
+       found_tab_to_delete = true;
+@@ -967,7 +975,6 @@ LiveTabContext* TabRestoreServiceHelper:
+           window.selected_tab_index =
+               std::max(0, static_cast<int>(window.tabs.size() - 1));
+         }
+-        UpdateTabBrowserIDs(restored_tab_browser_id, context->GetSessionID());
+       }
+ 
+       found_tab_to_delete = true;
+@@ -980,7 +987,14 @@ LiveTabContext* TabRestoreServiceHelper:
+     // any one is restored, it goes into the same window as the tab
+     // being restored now.
+     CHECK(ValidateWindow(window));
+-    UpdateTabBrowserIDs(restored_tab_browser_id, context->GetSessionID());
++    const SessionID new_id = context->GetSessionID();
++    if (restored_tab_browser_id) {
++      UpdateTabBrowserIDs(restored_tab_browser_id, new_id);
++    } else {
++      // A window read from disk can lack a tab browser ID. Associate only
++      // this window's remaining tabs with the new context in that case.
++      SetWindowBrowserID(window, new_id);
++    }
+   }
+ 
+   return context;
+@@ -1894,7 +1908,7 @@ bool TabRestoreServiceHelper::IsWindowIn
+     return false;
+   }
+ 
+-  if (window.tabs.size() > 1) {
++  if (window.tabs.size() > 1 || !window.user_title.empty()) {
+     return true;
+   }
+ 
+@@ -1941,13 +1955,8 @@ void TabRestoreServiceHelper::UpdateTabB
+       }
+     } else if (entry->type == tab_restore::WINDOW) {
+       auto& window = static_cast<Window&>(*entry);
+-      for (auto& tab : window.tabs) {
+-        tab->browser_id = new_id.id();
+-      }
+-
+-      for (auto& group_pair : window.tab_groups) {
+-        Group& group = *group_pair.second.get();
+-        group.browser_id = new_id.id();
++      if (!window.tabs.empty() && window.tabs.front()->browser_id == old_id) {
++        SetWindowBrowserID(window, new_id);
+       }
+     }
+   }
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -138,6 +138,7 @@ source_set("cocoa") {
+   ]
+ 
+   deps = [
++    "//base:i18n",
+     "//chrome/app:command_ids",
+     "//chrome/app/theme:chrome_unscaled_resources_grit",
+     "//chrome/browser:app_controller_mac",
