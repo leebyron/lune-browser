@@ -1,0 +1,1867 @@
+--- a/chrome/browser/ui/toasts/toast_controller.cc
++++ b/chrome/browser/ui/toasts/toast_controller.cc
+@@ -265,6 +265,9 @@ void ToastController::UpdateToastWidgetV
+       // Avoid calling ShowInactive() if the toast is already visible, as doing
+       // so could deactivate an already-active toast widget.
+       if (!toast_widget_->IsVisible()) {
++#if BUILDFLAG(IS_MAC)
++        toast_view_->AnimateIn();
++#endif
+         toast_widget_->ShowInactive();
+       }
+     } else {
+@@ -433,8 +436,13 @@ void ToastController::CreateToast(ToastP
+   UpdateToastWidgetFocusTraversableParent(anchor_view);
+ 
+   if (!is_omnibox_popup_showing_) {
++#if BUILDFLAG(IS_MAC)
++    toast_view_->AnimateIn();
++    toast_widget_->ShowInactive();
++#else
+     toast_widget_->ShowInactive();
+     toast_view_->AnimateIn();
++#endif
+   } else {
+     toast_widget_->Hide();
+   }
+--- a/chrome/browser/ui/toasts/toast_view.cc
++++ b/chrome/browser/ui/toasts/toast_view.cc
+@@ -14,9 +14,13 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#endif
+ #include "chrome/grit/generated_resources.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "components/vector_icons/vector_icons.h"
++#include "ui/base/class_property.h"
+ #include "ui/base/interaction/element_identifier.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -24,9 +28,12 @@
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
++#include "ui/compositor/layer_animator.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/animation_builder.h"
++#include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+@@ -45,20 +52,41 @@
+ #include "ui/views/window/dialog_client_view.h"
+ #include "ui/views/window/dialog_delegate.h"
+ 
++#if BUILDFLAG(IS_MAC)
++DEFINE_UI_CLASS_PROPERTY_TYPE(helium::NativeNoticeGlass*)
++#endif
++
+ namespace {
++#if BUILDFLAG(IS_MAC)
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(helium::NativeNoticeGlass, kToastGlassKey)
++
++constexpr auto kGlassEntryDuration = base::Milliseconds(180);
++constexpr auto kGlassExitDuration = base::Milliseconds(130);
++constexpr int kGlassSlideDistance = 6;
++constexpr int kGlassToolbarGap = 8;
++constexpr int kGlassTopOutset = kGlassSlideDistance;
++constexpr int kBubbleCornerRadius = 22;
++
++gfx::Transform ToastOffset(bool raised) {
++  gfx::Transform transform;
++  transform.Translate(0, raised ? -kGlassSlideDistance : 0);
++  return transform;
++}
++#else
+ constexpr int kAnimationEntryDuration = 300;
+ constexpr int kAnimationExitDuration = 150;
+ constexpr float kAnimationHeightScale = 0.5;
+ constexpr int kBubbleCornerRadius = 8;
+ constexpr int kBubbleStrokeWidth = 1;
+-constexpr ui::ColorId kToastForegroundColorId = ui::kColorSysOnSurface;
+-
+ gfx::Transform GetScaleTransformation(gfx::Rect bounds) {
+   gfx::Transform transform;
+   transform.Translate(bounds.CenterPoint().x(), 0);
+   transform.Scale(kAnimationHeightScale, kAnimationHeightScale);
+   return transform;
+ }
++#endif
++
++constexpr ui::ColorId kToastForegroundColorId = ui::kColorSysOnSurface;
+ 
+ bool IsCompatibleImageSize(const ui::ImageModel& image) {
+   const auto intended_size = toasts::ToastView::GetIconSize();
+@@ -195,8 +223,10 @@ int ToastView::GetIconSize() {
+ views::ClientView* ToastView::CreateClientView(views::Widget* widget) {
+   views::ClientView* client_view =
+       BubbleDialogDelegateView::CreateClientView(widget);
++#if !BUILDFLAG(IS_MAC)
+   client_view->SetBorder(views::CreateRoundedRectBorder(
+-    kBubbleStrokeWidth, kBubbleCornerRadius, kColorToolbarSeparator));
++      kBubbleStrokeWidth, kBubbleCornerRadius, kColorToolbarSeparator));
++#endif
+   return client_view;
+ }
+ 
+@@ -244,6 +274,9 @@ void ToastView::Init() {
+   label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+   label_->SetAllowCharacterBreak(false);
+   label_->SetAutoColorReadabilityEnabled(false);
++#if BUILDFLAG(IS_MAC)
++  label_->SetSubpixelRenderingEnabled(false);
++#endif
+   label_->SetLineHeight(
+       lp->GetDistanceMetric(DISTANCE_TOAST_BUBBLE_HEIGHT_CONTENT));
+   label_->SetProperty(views::kMarginsKey,
+@@ -371,9 +404,15 @@ void ToastView::Init() {
+     }
+     return lp->GetDistanceMetric(DISTANCE_TOAST_BUBBLE_MARGIN_RIGHT_LABEL);
+   }();
+-  set_margins(gfx::Insets::TLBR(
++  gfx::Insets margins = gfx::Insets::TLBR(
+       top_margin, lp->GetDistanceMetric(DISTANCE_TOAST_BUBBLE_MARGIN_LEFT),
+-      total_vertical_margins - top_margin, right_margin));
++      total_vertical_margins - top_margin, right_margin);
++#if BUILDFLAG(IS_MAC)
++  // The transparent outset lets the full capsule drop into place without
++  // clipping at the widget's top edge.
++  margins.set_top(margins.top() + kGlassTopOutset);
++#endif
++  set_margins(margins);
+ 
+   if (has_action_button_ || has_close_button_ || menu_model_) {
+     SetFocusTraversesOut(true);
+@@ -383,14 +422,50 @@ void ToastView::Init() {
+   }
+ }
+ 
+-void ToastView::OnBeforeBubbleWidgetInit(
+-    views::Widget::InitParams* params,
+-    views::Widget* widget) const {
++void ToastView::OnBeforeBubbleWidgetInit(views::Widget::InitParams* params,
++                                         views::Widget* widget) const {
+   BubbleDialogDelegateView::OnBeforeBubbleWidgetInit(params, widget);
+   params->shadow_type = views::Widget::InitParams::ShadowType::kNone;
++#if BUILDFLAG(IS_MAC)
++  params->name = helium::kNativeToastWidgetName;
++  params->accept_events =
++      has_action_button_ || has_close_button_ || menu_model_;
++#endif
+ }
+ 
+ void ToastView::AnimateIn() {
++#if BUILDFLAG(IS_MAC)
++  if (!GetProperty(kToastGlassKey)) {
++    auto glass = std::make_unique<helium::NativeNoticeGlass>(
++        *GetWidget(), gfx::Insets::TLBR(kGlassTopOutset, 0, 0, 0));
++    if (const auto* anchor = GetAnchorView()) {
++      glass->TrackToolbar(
++          *anchor, base::BindRepeating(&ToastView::SizeToContents,
++                                       base::Unretained(this)));
++    }
++    SetProperty(kToastGlassKey, std::move(glass));
++    SetBackgroundColor(SK_ColorTRANSPARENT);
++  }
++  auto* glass = GetProperty(kToastGlassKey);
++  if (const auto* anchor = GetAnchorView()) {
++    glass->UpdateAppearance(*anchor);
++  }
++  if (!gfx::Animation::ShouldRenderRichAnimation()) {
++    return;
++  }
++
++  views::View* frame = GetBubbleFrameView();
++  frame->SetPaintToLayer();
++  frame->layer()->SetFillsBoundsOpaquely(false);
++  frame->layer()->SetOpacity(0);
++  frame->SetTransform(ToastOffset(/*raised=*/true));
++  glass->Animate(/*appearing=*/true, kGlassSlideDistance, kGlassEntryDuration);
++  views::AnimationBuilder()
++      .Once()
++      .SetDuration(kGlassEntryDuration)
++      .SetOpacity(frame, 1, gfx::Tween::EASE_OUT)
++      .SetTransform(frame, gfx::Transform(), gfx::Tween::EASE_OUT);
++#else
+   if (!gfx::Animation::ShouldRenderRichAnimation()) {
+     return;
+   }
+@@ -415,6 +490,7 @@ void ToastView::AnimateIn() {
+       .Then()
+       .SetDuration(base::Milliseconds(150))
+       .SetOpacity(GetDialogClientView(), 1);
++#endif
+ }
+ 
+ void ToastView::Close(ToastCloseReason reason) {
+@@ -475,14 +551,23 @@ gfx::Rect ToastView::GetBubbleBounds() {
+                std::max(anchor_widget_bounds.width() - 2 * window_margin, 0));
+   const int minimum_x = anchor_widget_bounds.x() + window_margin;
+   const int maximum_x =
+-      std::max(minimum_x,
+-               anchor_widget_bounds.right() - window_margin - width);
+-  const int x =
+-      std::clamp(anchor_bounds.right() - width - window_margin,
+-                 minimum_x, maximum_x);
++      std::max(minimum_x, anchor_widget_bounds.right() - window_margin - width);
++#if BUILDFLAG(IS_MAC)
++  const int x = std::clamp(anchor_bounds.CenterPoint().x() - width / 2,
++                           minimum_x, maximum_x);
++  const int anchor_bottom = render_toast_over_web_contents_
++                                ? anchor_bounds.y()
++                                : anchor_bounds.bottom();
++  const int toolbar_bottom =
++      helium::NativeNoticeToolbarBottom(*anchor_view).value_or(anchor_bottom);
++  const int y = toolbar_bottom + kGlassToolbarGap - kGlassTopOutset;
++#else
++  const int x = std::clamp(anchor_bounds.right() - width - window_margin,
++                           minimum_x, maximum_x);
+   const int y = (render_toast_over_web_contents_ ? anchor_bounds.y()
+                                                  : anchor_bounds.bottom()) +
+                 window_margin;
++#endif
+   return gfx::Rect(x, y, width, preferred_size.height());
+ }
+ 
+@@ -493,6 +578,26 @@ void ToastView::AnimateOut(base::OnceClo
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  auto* glass = GetProperty(kToastGlassKey);
++  views::View* frame = GetBubbleFrameView();
++  if (!glass || !frame->layer()) {
++    std::move(callback).Run();
++    return;
++  }
++  glass->Animate(/*appearing=*/false,
++                 show_height_animation ? kGlassSlideDistance : 0,
++                 kGlassExitDuration);
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .OnEnded(std::move(callback))
++      .Once()
++      .SetDuration(kGlassExitDuration)
++      .SetOpacity(frame, 0, gfx::Tween::EASE_OUT)
++      .SetTransform(frame, ToastOffset(show_height_animation),
++                    gfx::Tween::EASE_OUT);
++#else
+   views::View* const bubble_frame_view = GetBubbleFrameView();
+   if (!bubble_frame_view->layer()) {
+     bubble_frame_view->SetPaintToLayer();
+@@ -516,6 +621,7 @@ void ToastView::AnimateOut(base::OnceClo
+       .Then()
+       .SetDuration(base::Milliseconds(50))
+       .SetOpacity(bubble_frame_view, 0);
++#endif
+ }
+ 
+ void ToastView::OnMenuButtonClicked() {
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -5,22 +5,31 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_FRAME_MATERIALS_H_
+ #define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_FRAME_MATERIALS_H_
+ 
++#include <memory>
+ #include <optional>
+ #include <string_view>
+ 
++#include "base/functional/callback_forward.h"
+ #include "build/build_config.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ 
++namespace base {
++class TimeDelta;
++}
++
+ class BrowserView;
+ class BrowserWindowInterface;
+ 
+ namespace gfx {
+ class Canvas;
+ class ImageSkia;
++class Insets;
+ }  // namespace gfx
+ 
+ namespace views {
++class MdTextButton;
+ class View;
++class Widget;
+ }  // namespace views
+ 
+ namespace helium {
+@@ -51,6 +60,44 @@ gfx::ImageSkia NativeSidebarSymbolForNam
+     std::optional<double> variable_value = std::nullopt);
+ 
+ #if BUILDFLAG(IS_MAC)
++// AppKit capsule material below a child widget's Chromium controls.
++class NativeNoticeGlass {
++ public:
++  NativeNoticeGlass(views::Widget& widget, const gfx::Insets& glass_insets);
++  ~NativeNoticeGlass();
++
++  bool UpdateAppearance(const views::View& anchor);
++  void SetOpacity(float opacity);
++  void TrackToolbar(const views::View& anchor, base::RepeatingClosure resize);
++  void Animate(bool appearing, int offset, base::TimeDelta duration);
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++// Retains Views actions and accessibility while AppKit draws floating buttons.
++std::unique_ptr<views::MdTextButton> CreateNativeFooterActionButton(
++    base::RepeatingClosure action,
++    std::u16string_view title,
++    int button_context,
++    bool use_text_color_for_icon);
++
++// Returns whether native glass is available for this floating Views footer.
++bool UpdateNativeFooterGlass(views::View& footer, bool floating, float opacity);
++// Keep the current layout height until the native footer's fade finishes.
++bool BeginNativeFooterDismissal(views::View& footer);
++std::optional<int> NativeFooterDismissalHeight(const views::View& footer);
++
++
++inline constexpr char kNativeToastWidgetName[] = "Browser toast";
++
++// The toast follows the presentation of the owning window's native toolbar.
++void SetNativeToastToolbarPresented(BrowserView& browser,
++                                    bool presented,
++                                    int top_offset);
++std::optional<int> NativeNoticeToolbarBottom(const views::View& anchor);
++
+ SkColor NativeTabCaptureColor(const views::View* view);
+ inline constexpr int kNativePopoverRowCornerRadius = 11;
+ inline constexpr int kNativeToolbarArtworkSize = 16;
+@@ -91,6 +138,8 @@ inline constexpr int kNativeSideChromeRe
+ inline constexpr int kNativeSideChromeRetentionDistance = 128;
+ inline constexpr int kNativeToolbarControlHeight = 36;
+ inline constexpr int kNativeToolbarVerticalPadding = 8;
++inline constexpr int kNativeFloatingToolbarHeight =
++    kNativeToolbarControlHeight + 2 * kNativeToolbarVerticalPadding;
+ 
+ inline constexpr bool IsWithinNativeTopChromeRetention(int y,
+                                                       int chrome_bottom) {
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -5,20 +5,29 @@
+ #import "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ 
+ #import <CoreGraphics/CoreGraphics.h>
++#import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <vector>
+ 
+ #include "base/apple/foundation_util.h"
++#include "base/auto_reset.h"
++#include "base/callback_list.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/time/time.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
+ #include "chrome/browser/ui/helium/helium_command_symbols.h"
++#include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/helium/native_download_progress.h"
+@@ -27,21 +36,33 @@
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
+ #include "chrome/common/pref_names.h"
++#include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_service.h"
+ #include "skia/ext/skia_utils_mac.h"
++#include "ui/base/class_property.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_manager.h"
++#include "ui/compositor/compositor.h"
++#include "ui/compositor/compositor_observer.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_textured.h"
++#include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ #include "ui/gfx/image/image_skia_rep.h"
+ #include "ui/gfx/image/image_skia_util_mac.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/view_observer.h"
+ #include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
+ 
+ // Draw above fallback content without adding an input region or layout inset.
+ @interface HeliumFallbackSurfaceEdge : NSView
+@@ -79,6 +100,779 @@
+ 
+ namespace helium {
+ 
++class NativeToastToolbarState : public gfx::AnimationDelegate {
++ public:
++  NativeToastToolbarState() {
++    reveal_.SetSlideDuration(base::Milliseconds(120));
++    reveal_.SetTweenType(gfx::Tween::EASE_OUT);
++  }
++
++  void SetPresented(bool presented, int top_offset) {
++    const bool inset_changed = top_offset != top_offset_;
++    top_offset_ = top_offset;
++    if (presented_ == presented) {
++      if (inset_changed && (presented_ || reveal_.is_animating())) {
++        changed_.Notify();
++      }
++      return;
++    }
++
++    presented_ = presented;
++    if (changed_.empty() || !gfx::Animation::ShouldRenderRichAnimation()) {
++      reveal_.Reset(presented_ ? 1.0 : 0.0);
++      changed_.Notify();
++      return;
++    }
++
++    if (presented_) {
++      reveal_.Show();
++    } else {
++      reveal_.Hide();
++    }
++  }
++
++  int inset() const {
++    const int toolbar_inset = kNativeFloatingToolbarHeight + top_offset_;
++    return reveal_.CurrentValueBetween(0, toolbar_inset);
++  }
++
++  base::CallbackListSubscription Track(base::RepeatingClosure resize) {
++    return changed_.Add(std::move(resize));
++  }
++
++ private:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    changed_.Notify();
++  }
++
++  base::RepeatingClosureList changed_;
++  gfx::SlideAnimation reveal_{this};
++  int top_offset_ = 0;
++  bool presented_ = false;
++};
++
++}  // namespace helium
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(helium::NativeToastToolbarState*)
++
++namespace helium {
++namespace {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(NativeToastToolbarState,
++                                  kNativeToastToolbarStateKey)
++
++NativeToastToolbarState& GetOrCreateNativeToastToolbarState(
++    BrowserView& browser) {
++  auto* state = browser.GetProperty(kNativeToastToolbarStateKey);
++  if (!state) {
++    state = browser.SetProperty(kNativeToastToolbarStateKey,
++                                std::make_unique<NativeToastToolbarState>());
++  }
++  return *state;
++}
++
++BrowserView* GetNativeNoticeBrowser(const views::View& anchor) {
++  if (auto* widget = anchor.GetWidget()) {
++    return BrowserView::GetBrowserViewForNativeWindow(widget->GetNativeWindow());
++  }
++  return nullptr;
++}
++
++void SetNoticeFrame(NSView* glass, const gfx::Rect& screen_bounds) {
++  NSView* host = glass.superview;
++  NSRect window_bounds = [host.window
++      convertRectFromScreen:gfx::ScreenRectToNSRect(screen_bounds)];
++  NSRect frame = [host convertRect:window_bounds fromView:nil];
++  if (!NSEqualRects(glass.frame, frame)) {
++    glass.frame = frame;
++  }
++}
++
++}  // namespace
++
++struct NativeNoticeGlass::Impl : public views::WidgetObserver {
++  Impl(views::Widget& widget, const gfx::Insets& insets)
++      : glass_insets(insets) {
++    observation.Observe(&widget);
++  }
++
++  ~Impl() override { [glass removeFromSuperview]; }
++
++  void PositionGlass(views::Widget& widget, bool visible) {
++    if (!glass) {
++      return;
++    }
++    gfx::Rect bounds = widget.GetWindowBoundsInScreen();
++    bounds.Inset(glass_insets);
++    SetNoticeFrame(glass, bounds);
++    glass.hidden = !visible;
++  }
++
++  void OnWidgetBoundsChanged(views::Widget* widget,
++                             const gfx::Rect&) override {
++    PositionGlass(*widget, widget->IsVisible());
++  }
++
++  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override {
++    PositionGlass(*widget, visible);
++  }
++
++  void OnWidgetDestroying(views::Widget* widget) override {
++    observation.Reset();
++    [glass removeFromSuperview];
++    glass = nil;
++  }
++
++  NSView* __strong glass = nil;
++  base::CallbackListSubscription toolbar_subscription;
++  base::ScopedObservation<views::Widget, views::WidgetObserver> observation{
++      this};
++  const gfx::Insets glass_insets;
++};
++
++NativeNoticeGlass::NativeNoticeGlass(views::Widget& widget,
++                                     const gfx::Insets& glass_insets)
++    : impl_(std::make_unique<Impl>(widget, glass_insets)) {}
++
++NativeNoticeGlass::~NativeNoticeGlass() = default;
++
++bool NativeNoticeGlass::UpdateAppearance(const views::View& anchor) {
++  auto* browser = GetNativeNoticeBrowser(anchor);
++  auto* widget = impl_->observation.GetSource();
++  if (!browser || !widget) {
++    return false;
++  }
++  NSView* host = browser->GetWidget()->GetNativeView().GetNativeNSView();
++  if (!host) {
++    return false;
++  }
++  if (!impl_->glass) {
++    impl_->glass = CreateNativeNoticeGlass(NSZeroRect);
++    impl_->glass.wantsLayer = YES;
++  }
++  if (impl_->glass.superview != host) {
++    [host addSubview:impl_->glass positioned:NSWindowAbove relativeTo:nil];
++  }
++  StyleNativeNoticeGlass(impl_->glass, browser);
++  impl_->PositionGlass(*widget, widget->IsVisible());
++  return true;
++}
++
++void NativeNoticeGlass::SetOpacity(float opacity) {
++  impl_->glass.alphaValue = opacity;
++}
++
++void NativeNoticeGlass::Animate(bool appearing,
++                                int offset,
++                                base::TimeDelta duration) {
++  CALayer* layer = impl_->glass.layer;
++  const CGFloat end_alpha = appearing ? 1 : 0;
++  const CGFloat end_offset = appearing ? 0 : offset;
++  auto* alpha = [CABasicAnimation animationWithKeyPath:@"opacity"];
++  alpha.fromValue = @(!appearing);
++  auto* slide =
++      [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
++  slide.fromValue = @(appearing ? offset : 0);
++  if (CALayer* presentation = layer.presentationLayer) {
++    if ([layer animationForKey:@"notice"]) {
++      alpha.fromValue = @(presentation.opacity);
++      slide.fromValue = @(presentation.transform.m42);
++    }
++  }
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  layer.opacity = end_alpha;
++  layer.transform = CATransform3DMakeTranslation(0, end_offset, 0);
++  CAAnimationGroup* animation = [CAAnimationGroup animation];
++  alpha.toValue = @(end_alpha);
++  slide.toValue = @(end_offset);
++  animation.duration = duration.InSecondsF();
++  alpha.duration = animation.duration;
++  slide.duration = animation.duration;
++  animation.animations = @[ alpha, slide ];
++  animation.timingFunction =
++      [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
++  [layer addAnimation:animation forKey:@"notice"];
++  [CATransaction commit];
++}
++
++void NativeNoticeGlass::TrackToolbar(const views::View& anchor,
++                                     base::RepeatingClosure resize) {
++  if (auto* browser = GetNativeNoticeBrowser(anchor)) {
++    impl_->toolbar_subscription =
++        GetOrCreateNativeToastToolbarState(*browser).Track(std::move(resize));
++  }
++}
++
++void SetNativeToastToolbarPresented(BrowserView& browser,
++                                    bool presented,
++                                    int top_offset) {
++  if (presented || browser.GetProperty(kNativeToastToolbarStateKey)) {
++    GetOrCreateNativeToastToolbarState(browser).SetPresented(presented,
++                                                             top_offset);
++  }
++}
++
++std::optional<int> NativeNoticeToolbarBottom(const views::View& anchor) {
++  BrowserView* browser_view = GetNativeNoticeBrowser(anchor);
++  if (!browser_view || !browser_view->browser_widget()) {
++    return std::nullopt;
++  }
++  BrowserFrameView* frame = browser_view->browser_widget()->GetFrameView();
++  if (!frame || !frame->HasFloatingAddressBar()) {
++    return std::nullopt;
++  }
++  auto* state = browser_view->GetProperty(kNativeToastToolbarStateKey);
++  return browser_view->GetBoundsInScreen().y() + (state ? state->inset() : 0);
++}
++
++}  // namespace helium
++
++namespace helium {
++namespace {
++
++// The Cocoa control draws inside the glass. Views retains hit testing,
++// button callbacks, focus rings and accessibility for the same bounds.
++class NativeFooterActionButton : public views::MdTextButton {
++  METADATA_HEADER(NativeFooterActionButton, views::MdTextButton)
++
++ public:
++  using views::MdTextButton::MdTextButton;
++
++  ~NativeFooterActionButton() override { [native_button_ removeFromSuperview]; }
++
++  base::WeakPtr<NativeFooterActionButton> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
++
++  void SetNativeContainer(NSView* container) {
++    auto* ink_drop = views::InkDrop::Get(this);
++    if (container) {
++      native_button_ = [NSButton buttonWithTitle:base::SysUTF16ToNSString(GetText())
++                                        target:nil
++                                        action:nil];
++      native_button_.bezelStyle = NSBezelStyleAccessoryBarAction;
++      if (@available(macOS 26, *)) {
++        native_button_.borderShape = NSControlBorderShapeCapsule;
++        native_button_.tintProminence = NSTintProminenceNone;
++      }
++      native_button_.accessibilityHidden = YES;
++      native_button_.imageHugsTitle = YES;
++      native_button_.imageScaling = NSImageScaleProportionallyDown;
++      [container addSubview:native_button_];
++      fallback_ink_drop_mode_ = ink_drop->GetMode();
++      ink_drop->SetMode(views::InkDropHost::InkDropMode::OFF);
++      SyncNativeState();
++      SyncNativeFrame();
++    } else {
++      [native_button_ removeFromSuperview];
++      native_button_ = nil;
++      standard_font_ = nil;
++      native_style_ = ui::ButtonStyle::kDefault;
++      ink_drop->SetMode(fallback_ink_drop_mode_);
++    }
++    SchedulePaint();
++  }
++
++  bool SyncNativeFrame() {
++    const gfx::Rect bounds = GetBoundsInScreen();
++    native_button_.hidden = !IsDrawn() || bounds.IsEmpty();
++    if (native_button_.hidden) {
++      return false;
++    }
++    const NSControlSize control_size =
++        bounds.height() < 28 ? NSControlSizeSmall : NSControlSizeRegular;
++    if (native_button_.controlSize != control_size) {
++      if (standard_font_) {
++        native_button_.font = standard_font_;
++        standard_font_ = nil;
++      }
++      native_button_.controlSize = control_size;
++      ApplySecondaryFont();
++    }
++    SetNoticeFrame(native_button_, bounds);
++    UpdatePrimaryCornerRadius();
++    return true;
++  }
++
++  void SetPairedStyle(bool has_primary_and_secondary) {
++    const auto style = has_primary_and_secondary ? GetStyle()
++                                                 : ui::ButtonStyle::kDefault;
++    if (native_style_ == style) {
++      return;
++    }
++    if (native_style_ == ui::ButtonStyle::kProminent) {
++      native_button_.layer.backgroundColor = nil;
++    }
++    native_style_ = style;
++    if (standard_font_) {
++      native_button_.font = standard_font_;
++      standard_font_ = nil;
++    }
++    ApplySecondaryFont();
++
++    if (native_style_ == ui::ButtonStyle::kProminent) {
++      native_button_.wantsLayer = YES;
++      UpdatePrimaryCornerRadius();
++    }
++    UpdatePrimaryFill();
++  }
++
++  void SetText(std::u16string_view text) override {
++    views::MdTextButton::SetText(text);
++    native_button_.title = base::SysUTF16ToNSString(GetText());
++  }
++
++  void OnThemeChanged() override {
++    views::MdTextButton::OnThemeChanged();
++    SyncNativeState();
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::MdTextButton::StateChanged(old_state);
++    SyncNativeState();
++  }
++
++ protected:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (!native_button_) {
++      views::MdTextButton::OnPaintBackground(canvas);
++    }
++  }
++
++  void OnPaintBorder(gfx::Canvas* canvas) override {
++    if (!native_button_) {
++      views::MdTextButton::OnPaintBorder(canvas);
++    }
++  }
++
++  void PaintChildren(const views::PaintInfo& info) override {
++    // The focus ring has its own layer and still paints through the mirror.
++    if (!native_button_) {
++      views::MdTextButton::PaintChildren(info);
++    }
++  }
++
++ private:
++  void ApplySecondaryFont() {
++    if (native_style_ != ui::ButtonStyle::kTonal) {
++      return;
++    }
++    standard_font_ = native_button_.font;
++    native_button_.font = [NSFont systemFontOfSize:standard_font_.pointSize
++                                          weight:NSFontWeightMedium];
++  }
++
++  void UpdatePrimaryCornerRadius() {
++    if (native_style_ != ui::ButtonStyle::kProminent) {
++      return;
++    }
++    const NSSize size = native_button_.bounds.size;
++    CGFloat radius = 5;
++    if (@available(macOS 26, *)) {
++      radius = std::min(size.width, size.height) / 2;
++    }
++    if (native_button_.layer.cornerRadius != radius) {
++      native_button_.layer.cornerRadius = radius;
++    }
++  }
++
++  void UpdatePrimaryFill() {
++    // Keep AppKit's bezel, label and pressed appearance above a neutral fill.
++    if (native_style_ == ui::ButtonStyle::kProminent) {
++      const CGFloat opacity = native_button_.enabled ? .10 : .05;
++      native_button_.layer.backgroundColor =
++          [NSColor.blackColor colorWithAlphaComponent:opacity].CGColor;
++    }
++  }
++
++  void SyncNativeState() {
++    if (!native_button_) {
++      return;
++    }
++    const ButtonState state = GetState();
++    native_button_.enabled = state != STATE_DISABLED;
++    UpdatePrimaryFill();
++    gfx::ImageSkia image = GetImage(state);
++    native_button_.image = image.isNull() ? nil : gfx::NSImageFromImageSkia(image);
++    native_button_.imagePosition = image.isNull() ? NSNoImage : NSImageLeading;
++    [native_button_ highlight:state == STATE_PRESSED];
++  }
++
++  NSButton* __strong native_button_ = nil;
++  NSFont* __strong standard_font_ = nil;
++  ui::ButtonStyle native_style_ = ui::ButtonStyle::kDefault;
++  views::InkDropHost::InkDropMode fallback_ink_drop_mode_ =
++      views::InkDropHost::InkDropMode::OFF;
++  base::WeakPtrFactory<NativeFooterActionButton> weak_factory_{this};
++};
++
++BEGIN_METADATA(NativeFooterActionButton)
++END_METADATA
++
++void AttachNativeFooterActions(
++    views::View& view,
++    NSView* container,
++    std::vector<base::WeakPtr<NativeFooterActionButton>>& actions) {
++  if (auto* button = views::AsViewClass<NativeFooterActionButton>(&view)) {
++    button->SetNativeContainer(container);
++    actions.push_back(button->GetWeakPtr());
++    return;
++  }
++  for (views::View* child : view.children()) {
++    AttachNativeFooterActions(*child, container, actions);
++  }
++}
++
++constexpr int kFooterGlassShadowOutset = 12;
++
++// AppKit and the browser use separate compositors. Mirror the painted contents
++// without moving any Views layers or changing their input/accessibility tree.
++class FooterLayerMirror {
++ public:
++  explicit FooterLayerMirror(ui::Layer& source, bool is_root = false)
++      : source_(source.AsWeakPtr()),
++        layer_(source.Mirror({.sync_bounds = !is_root})),
++        is_root_(is_root) {
++    if (is_root_) {
++      // The popup paints the controls over AppKit glass. A mirror inherits the
++      // source layer's filter and opacity flags unless cleared here.
++      layer_->SetBackgroundBlur(0);
++      layer_->ClearBackdropFilterBounds();
++      layer_->SetFillsBoundsOpaquely(false);
++    }
++  }
++
++  ui::Layer* source() const { return source_.get(); }
++  ui::Layer& layer() const { return *layer_; }
++
++  void Sync() {
++    if (!source_) {
++      return;
++    }
++    if (!is_root_) {
++      if (layer_->opacity() != source_->opacity()) {
++        layer_->SetOpacity(source_->opacity());
++      }
++      if (layer_->transform() != source_->transform()) {
++        layer_->SetTransform(source_->transform());
++      }
++    }
++
++    auto* source_mask = source_->layer_mask_layer();
++    if (source_mask != (mask_ ? mask_->source() : nullptr)) {
++      layer_->SetMaskLayer(nullptr);
++      mask_.reset();
++      if (source_mask) {
++        mask_ = std::make_unique<FooterLayerMirror>(*source_mask);
++        layer_->SetMaskLayer(mask_->layer().AsTextured());
++      }
++    }
++
++    const auto& layers = source_->children();
++    bool rebuild = children_.size() != layers.size();
++    if (!rebuild) {
++      for (size_t index = 0; index < layers.size(); ++index) {
++        if (children_[index]->source() != layers[index]) {
++          rebuild = true;
++          break;
++        }
++      }
++    }
++    if (rebuild) {
++      children_.clear();
++      for (const auto& child : layers) {
++        auto mirror = std::make_unique<FooterLayerMirror>(*child);
++        layer_->Add(&mirror->layer());
++        children_.push_back(std::move(mirror));
++      }
++    }
++    for (const auto& child : children_) {
++      child->Sync();
++    }
++    if (mask_) {
++      mask_->Sync();
++    }
++  }
++
++ private:
++  base::WeakPtr<ui::Layer> source_;
++  std::unique_ptr<ui::Layer> layer_;
++  const bool is_root_;
++  std::unique_ptr<FooterLayerMirror> mask_;
++  std::vector<std::unique_ptr<FooterLayerMirror>> children_;
++};
++
++}  // namespace
++
++class NativeFooterGlass : public views::ViewObserver,
++                          public ui::CompositorObserver {
++ public:
++  explicit NativeFooterGlass(views::View& footer) {
++    view_observation_.Observe(&footer);
++  }
++
++  ~NativeFooterGlass() override { ResetPresentation(); }
++
++  bool BeginDismissal() {
++    if (!popup_ || !popup_->IsVisible() || !glass_ || glass_.hidden) {
++      return false;
++    }
++    dismissal_height_ = view_observation_.GetSource()->height();
++    return true;
++  }
++
++  std::optional<int> dismissal_height() const { return dismissal_height_; }
++
++  bool Update(float opacity) {
++    if (updating_) {
++      return mirror_ != nullptr;
++    }
++    base::AutoReset updating(&updating_, true);
++    opacity_ = opacity;
++    auto* footer = view_observation_.GetSource();
++    if (!footer || !footer->layer()) {
++      return false;
++    }
++    auto* parent = footer->GetWidget();
++    auto* browser = GetNativeNoticeBrowser(*footer);
++    if (!parent || parent->IsClosed() || !parent->GetCompositor() ||
++        !browser) {
++      ResetPresentation();
++      return false;
++    }
++
++    const gfx::Rect bounds = footer->GetBoundsInScreen();
++    if (!footer->IsDrawn() || bounds.IsEmpty() || opacity_ <= 0) {
++      if (popup_ && !popup_->IsClosed()) {
++        glass_.hidden = YES;
++        popup_->Hide();
++      }
++      return true;
++    }
++
++    gfx::Rect popup_bounds = bounds;
++    popup_bounds.Outset(kFooterGlassShadowOutset);
++    if (!popup_ || popup_->IsClosed()) {
++      ResetPresentation();
++      if (!CreatePresentation(*footer, *browser, *parent, popup_bounds)) {
++        return false;
++      }
++    }
++
++    if (current_bounds_ != popup_bounds) {
++      current_bounds_ = popup_bounds;
++      popup_->SetBounds(popup_bounds);
++      gfx::Rect local_bounds(bounds.size());
++      local_bounds.Offset(kFooterGlassShadowOutset, kFooterGlassShadowOutset);
++      mirror_->layer().SetBounds(local_bounds);
++      SetNoticeFrame(glass_, bounds);
++    }
++    glass_.alphaValue = opacity_;
++    glass_.hidden = NO;
++    SyncActions();
++    if (mirror_->layer().opacity() != opacity_) {
++      mirror_->layer().SetOpacity(opacity_);
++    }
++    if (footer->layer()->opacity() != 0) {
++      footer->layer()->SetOpacity(0);
++    }
++    if (!popup_->IsVisible()) {
++      mirror_->Sync();
++      popup_->ShowInactive();
++    }
++    return true;
++  }
++
++ private:
++  bool CreatePresentation(views::View& footer,
++                          BrowserView& browser,
++                          views::Widget& parent,
++                          const gfx::Rect& popup_bounds) {
++    views::Widget::InitParams params(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
++                                     views::Widget::InitParams::TYPE_POPUP);
++    params.parent = parent.GetNativeView();
++    params.child = true;
++    params.activatable = views::Widget::InitParams::Activatable::kNo;
++    params.accept_events = false;
++    params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++    params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
++    params.bounds = popup_bounds;
++    params.name = "Floating warning visuals";
++    popup_ = std::make_unique<views::Widget>();
++    popup_->Init(std::move(params));
++    popup_->SetCanAppearInExistingFullscreenSpaces(true);
++    popup_->SetVisibilityChangedAnimationsEnabled(false);
++    NSView* host = parent.GetNativeView().GetNativeNSView();
++    if (!host || !popup_->GetLayer()) {
++      ResetPresentation();
++      return false;
++    }
++
++    glass_ = CreateNativeNoticeGlass(NSZeroRect);
++    [host addSubview:glass_ positioned:NSWindowAbove relativeTo:nil];
++    StyleNativeNoticeGlass(glass_, &browser);
++    footer.SetBackground(nullptr);
++    footer.SetBorder(nullptr);
++    AttachNativeFooterActions(footer, NativeNoticeGlassContentView(glass_),
++                              actions_);
++    mirror_ = std::make_unique<FooterLayerMirror>(*footer.layer(), true);
++    popup_->GetLayer()->Add(&mirror_->layer());
++    compositor_observation_.Observe(parent.GetCompositor());
++    prefs_.Init(browser.GetProfile()->GetPrefs());
++    prefs_.Add(prefs::kHeliumContentAwareChrome,
++               base::BindRepeating(&NativeFooterGlass::UpdateStyle,
++                                   base::Unretained(this)));
++    return true;
++  }
++
++  void ResetPresentation() {
++    compositor_observation_.Reset();
++    prefs_.Reset();
++    for (const auto& action : actions_) {
++      if (action) {
++        action->SetNativeContainer(nil);
++      }
++    }
++    actions_.clear();
++    mirror_.reset();
++    [glass_ removeFromSuperview];
++    glass_ = nil;
++    popup_.reset();
++    current_bounds_ = gfx::Rect();
++    dismissal_height_.reset();
++    if (auto* view = view_observation_.GetSource(); view && view->layer() &&
++        view->layer()->opacity() != opacity_) {
++      view->layer()->SetOpacity(opacity_);
++    }
++  }
++
++  void SyncActions() {
++    size_t visible_actions = 0;
++    NativeFooterActionButton* primary = nullptr;
++    NativeFooterActionButton* secondary = nullptr;
++    for (const auto& action : actions_) {
++      if (!action || !action->SyncNativeFrame()) {
++        continue;
++      }
++      ++visible_actions;
++      if (action->GetStyle() == ui::ButtonStyle::kProminent) {
++        primary = action.get();
++      } else if (action->GetStyle() == ui::ButtonStyle::kTonal) {
++        secondary = action.get();
++      }
++    }
++
++    const bool has_pair = visible_actions == 2 && primary && secondary;
++    for (const auto& action : actions_) {
++      if (action) {
++        action->SetPairedStyle(
++            has_pair && (action.get() == primary || action.get() == secondary));
++      }
++    }
++  }
++
++  void UpdateStyle() {
++    auto* view = view_observation_.GetSource();
++    if (glass_ && view) {
++      if (auto* browser = GetNativeNoticeBrowser(*view)) {
++        StyleNativeNoticeGlass(glass_, browser);
++      }
++    }
++  }
++
++  void OnViewBoundsChanged(views::View*) override { Update(opacity_); }
++  void OnViewLayerBoundsSet(views::View*) override {
++    if (popup_) {
++      Update(opacity_);
++    }
++  }
++  void OnViewVisibilityChanged(views::View*, views::View*, bool visible) override {
++    if (!visible && popup_ && !popup_->IsClosed()) {
++      glass_.hidden = YES;
++      popup_->Hide();
++    } else if (visible) {
++      Update(opacity_);
++    }
++  }
++  void OnViewRemovedFromWidget(views::View*) override { ResetPresentation(); }
++  void OnViewThemeChanged(views::View*) override { UpdateStyle(); }
++  void OnViewHierarchyWillBeDeleted(views::View*) override {
++    view_observation_.Reset();
++    ResetPresentation();
++  }
++  void OnCompositingDidCommit(ui::Compositor*) override {
++    if (mirror_ && popup_->IsVisible()) {
++      mirror_->Sync();
++      SyncActions();
++    }
++  }
++  void OnCompositingShuttingDown(ui::Compositor*) override {
++    ResetPresentation();
++  }
++
++  base::ScopedObservation<views::View, views::ViewObserver> view_observation_{
++      this};
++  base::ScopedObservation<ui::Compositor, ui::CompositorObserver>
++      compositor_observation_{this};
++  PrefChangeRegistrar prefs_;
++  std::unique_ptr<views::Widget> popup_;
++  std::unique_ptr<FooterLayerMirror> mirror_;
++  std::vector<base::WeakPtr<NativeFooterActionButton>> actions_;
++  NSView* __strong glass_ = nil;
++  gfx::Rect current_bounds_;
++  std::optional<int> dismissal_height_;
++  float opacity_ = 1;
++  bool updating_ = false;
++};
++
++}  // namespace helium
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(helium::NativeFooterGlass*)
++
++namespace helium {
++namespace {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(NativeFooterGlass, kNativeFooterGlassKey)
++
++}  // namespace
++
++std::unique_ptr<views::MdTextButton> CreateNativeFooterActionButton(
++    base::RepeatingClosure action,
++    std::u16string_view title,
++    int button_context,
++    bool use_text_color_for_icon) {
++  return std::make_unique<NativeFooterActionButton>(
++      std::move(action), title, button_context, use_text_color_for_icon);
++}
++
++bool UpdateNativeFooterGlass(views::View& footer, bool floating, float opacity) {
++  if (!floating || !footer.GetWidget()) {
++    footer.ClearProperty(kNativeFooterGlassKey);
++    return false;
++  }
++  auto* glass = footer.GetProperty(kNativeFooterGlassKey);
++  if (!glass) {
++    glass = footer.SetProperty(kNativeFooterGlassKey,
++                               std::make_unique<NativeFooterGlass>(footer));
++  }
++  return glass->Update(opacity);
++}
++
++bool BeginNativeFooterDismissal(views::View& footer) {
++  auto* glass = footer.GetProperty(kNativeFooterGlassKey);
++  return glass && glass->BeginDismissal();
++}
++
++std::optional<int> NativeFooterDismissalHeight(const views::View& footer) {
++  auto* glass = footer.GetProperty(kNativeFooterGlassKey);
++  return glass ? glass->dismissal_height() : std::nullopt;
++}
++
++}  // namespace helium
++
++namespace helium {
++
+ SkColor NativeFrameSeparatorColor(const views::View& view) {
+   NSView* native = view.GetWidget()->GetNativeView().GetNativeNSView();
+   __block SkColor result = SK_ColorTRANSPARENT;
+@@ -113,6 +907,13 @@ void ConfigureNativePopoverHighlight(vie
+ }
+ 
+ void AddNativeFallbackSurfaceEdge(NSView* surface, CGFloat radius) {
++  for (NSView* child in surface.subviews) {
++    if ([child isKindOfClass:HeliumFallbackSurfaceEdge.class]) {
++      ((HeliumFallbackSurfaceEdge*)child).cornerRadius = radius;
++      child.needsDisplay = YES;
++      return;
++    }
++  }
+   HeliumFallbackSurfaceEdge* edge =
+       [[HeliumFallbackSurfaceEdge alloc] initWithFrame:surface.bounds];
+   edge.cornerRadius = radius;
+--- a/chrome/browser/ui/views/infobars/infobar_container_view.cc
++++ b/chrome/browser/ui/views/infobars/infobar_container_view.cc
+@@ -209,14 +209,21 @@ void InfoBarContainerView::Layout(PassKe
+     if (child == chrome_border_) {
+       continue;
+     }
+-    const int height = static_cast<InfoBarView*>(child)->computed_height();
++    const int height = static_cast<InfoBarView*>(child)->GetDisplayHeight();
+     // Do not add separator dip if it's the first infobar. The first infobar
+     // should be flush with the top of InfoBarContainerView.
+     const int add_separator_height =
+         first_infobar || height == 0
+             ? 0
+             : (floating_ ? kFloatingInfoBarSpacing : kSeparatorHeightDip);
+-    child->SetBounds(0, top + add_separator_height, width(), height);
++    int child_width = width();
++#if BUILDFLAG(IS_MAC)
++    if (floating_) {
++      child_width = std::min(child_width, child->GetPreferredSize().width());
++    }
++#endif
++    child->SetBounds((width() - child_width) / 2, top + add_separator_height,
++                     child_width, height);
+     top = child->bounds().bottom();
+     first_infobar = first_infobar && height == 0;
+   }
+@@ -241,6 +248,12 @@ gfx::Size InfoBarContainerView::Calculat
+         preferred_size.height() + child_size.height() + add_separator_height);
+     first_infobar = first_infobar && child_size.height() == 0;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (floating_ && available_size.width().is_bounded()) {
++    preferred_size.set_width(
++        std::min(preferred_size.width(), available_size.width().value()));
++  }
++#endif
+   return preferred_size;
+ }
+ 
+--- a/chrome/browser/ui/views/infobars/infobar_view.cc
++++ b/chrome/browser/ui/views/infobars/infobar_view.cc
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/time/time.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+@@ -24,7 +25,10 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/base/window_open_disposition_utils.h"
++#include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
+@@ -33,10 +37,12 @@
+ #include "ui/gfx/text_constants.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/ink_drop.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+@@ -73,6 +79,13 @@ template void InfoBarView::AssignLabelDe
+ 
+ namespace {
+ const int kInfobarIconSize = 24;
++#if BUILDFLAG(IS_MAC)
++constexpr int kFloatingCloseButtonSize = 28;
++constexpr int kFloatingCloseSymbolSize = 14;
++constexpr int kFloatingLeadingInset = 16;
++constexpr int kFloatingCloseSpacing = 6;
++constexpr auto kFloatingDismissDuration = base::Milliseconds(160);
++#endif
+ 
+ class FloatingInfoBarBorder : public views::Border {
+  public:
+@@ -274,6 +287,11 @@ InfoBarView::~InfoBarView() {
+ 
+ void InfoBarView::RecalculateLayoutBalancing() {
+   // We need both the balancer and the container to exist.
++#if BUILDFLAG(IS_MAC)
++  if (floating_) {
++    return;
++  }
++#endif
+   if (!left_balancer_ || !right_side_container_) {
+     return;
+   }
+@@ -293,6 +311,7 @@ void InfoBarView::RecalculateLayoutBalan
+ 
+ void InfoBarView::Layout(PassKey) {
+   if (GetLayoutManager()) {
++#if !BUILDFLAG(IS_MAC)
+     if (floating_ && close_button_) {
+       auto* layout = static_cast<views::FlexLayout*>(GetLayoutManager());
+       gfx::Insets margin = layout->interior_margin();
+@@ -304,6 +323,7 @@ void InfoBarView::Layout(PassKey) {
+       margin.set_right(std::max(0, gap - GetInsets().right()));
+       layout->SetInteriorMargin(margin);
+     }
++#endif
+     // Since we are using flex layout, simply return as no manual calculations
+     // are needed for the layout.
+     LayoutSuperclass<views::View>(this);
+@@ -313,6 +333,12 @@ void InfoBarView::Layout(PassKey) {
+ 
+ gfx::Size InfoBarView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
++#if BUILDFLAG(IS_MAC)
++  if (floating_) {
++    return gfx::Size(GetLayoutManager()->GetPreferredSize(this).width(),
++                     GetDisplayHeight());
++  }
++#endif
+   // With the refresh, the infobar has a fixed height and centers its content.
+   // The preferred width is the width of the content.
+   int width = 0;
+@@ -337,6 +363,11 @@ void InfoBarView::OnThemeChanged() {
+   views::View::OnThemeChanged();
+ 
+   UpdateBackground();
++#if BUILDFLAG(IS_MAC)
++  if (floating_) {
++    UpdateFloatingCloseButton();
++  }
++#endif
+ 
+   // Set dark mode status so that it can be used to set a different icon image
+   // that is more suitable for a dark background.
+@@ -347,12 +378,75 @@ void InfoBarView::OnThemeChanged() {
+   }
+ }
+ 
++std::unique_ptr<views::MdTextButton> InfoBarView::CreateActionButton(
++    base::RepeatingClosure action,
++    std::u16string_view title,
++    int button_context,
++    bool use_text_color_for_icon) const {
++#if BUILDFLAG(IS_MAC)
++  return helium::CreateNativeFooterActionButton(
++      std::move(action), title, button_context, use_text_color_for_icon);
++#else
++  return std::make_unique<views::MdTextButton>(
++      std::move(action), title, button_context, use_text_color_for_icon);
++#endif
++}
++
++int InfoBarView::GetDisplayHeight() const {
++#if BUILDFLAG(IS_MAC)
++  if (floating_) {
++    if (auto height = helium::NativeFooterDismissalHeight(*this)) {
++      return *height;
++    }
++  }
++#endif
++  return computed_height();
++}
++
+ void InfoBarView::SetFloating(bool floating) {
+   if (floating_ == floating) {
+     return;
+   }
+   floating_ = floating;
++#if BUILDFLAG(IS_MAC)
++  auto* layout = static_cast<views::FlexLayout*>(GetLayoutManager());
++  const int default_margin = ChromeLayoutProvider::Get()->GetDistanceMetric(
++      views::DISTANCE_UNRELATED_CONTROL_HORIZONTAL);
++  const int trailing_inset =
++      close_button_
++          ? std::max(0, (target_height() - kFloatingCloseButtonSize) / 2)
++          : kFloatingLeadingInset;
++  layout->SetInteriorMargin(
++      floating ? gfx::Insets::TLBR(0, kFloatingLeadingInset, 0, trailing_inset)
++               : gfx::Insets::VH(0, default_margin));
++  left_balancer_->SetVisible(!floating);
++  right_spacer_->SetVisible(!floating);
++  if (close_button_) {
++    close_button_->SetPreferredSize(
++        floating ? std::optional(gfx::Size(kFloatingCloseButtonSize,
++                                           kFloatingCloseButtonSize))
++                 : std::nullopt);
++    close_button_->SetProperty(
++        views::kMarginsKey,
++        gfx::Insets::TLBR(0, floating ? kFloatingCloseSpacing : default_margin,
++                          0, 0));
++    close_button_->SetHasInkDropActionOnClick(!floating);
++    if (floating) {
++      helium::ConfigureNativePopoverHighlight(
++          *close_button_, /*is_icon_button=*/true, /*horizontal_inset=*/0,
++          /*highlight_on_focus=*/false);
++    } else {
++      auto* ink_drop = views::InkDrop::Get(close_button_);
++      ink_drop->SetCreateInkDropCallback({});
++      ink_drop->SetHighlightOpacity(std::nullopt);
++      ink_drop->SetMode(views::InkDropHost::InkDropMode::ON);
++    }
++  }
++  UpdateFloatingCloseButton();
++  RecalculateLayoutBalancing();
++#endif
+   UpdateBackground();
++  PreferredSizeChanged();
+ }
+ 
+ bool InfoBarView::GetHitTestMask(SkPath* mask) const {
+@@ -370,17 +464,67 @@ void InfoBarView::OnBoundsChanged(const
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void InfoBarView::UpdateFloatingCloseButton() {
++  if (!close_button_) {
++    return;
++  }
++  const gfx::VectorIcon& fallback =
++      features::IsRoundedIconsEnabled()
++          ? vector_icons::kCloseIcon
++          : vector_icons::kCloseChromeRefreshOldIcon;
++  views::SetImageFromVectorIconWithColor(
++      close_button_, fallback,
++      {kColorInfoBarButtonIcon, kColorInfoBarForeground,
++       kColorInfoBarButtonIconHovered});
++  if (!floating_ || !GetColorProvider()) {
++    return;
++  }
++  views::InkDrop::Get(close_button_)->SetBaseColor(
++      kColorHoverButtonBackgroundHovered);
++
++  const SkColor foreground =
++      GetColorProvider()->GetColor(kColorInfoBarForeground);
++  auto symbol = helium::NativeToolbarSymbolForName(
++      "xmark", kFloatingCloseSymbolSize, foreground, /*symbol_point_size=*/11);
++  if (!symbol.isNull()) {
++    close_button_->SetImageModel(views::Button::STATE_NORMAL,
++                                 ui::ImageModel::FromImageSkia(symbol));
++    close_button_->SetImageModel(views::Button::STATE_HOVERED,
++                                 ui::ImageModel());
++    close_button_->SetImageModel(views::Button::STATE_PRESSED,
++                                 ui::ImageModel());
++  }
++}
++#endif
++
+ float InfoBarView::GetFloatingCornerRadius() const {
++#if BUILDFLAG(IS_MAC)
++  return std::min(height(), width()) / 2.0f;
++#else
+   // Concentric with the window corner at the layout's 8 DIP content inset.
+   // Clamp while the infobar animates open or closed.
+   return std::min({static_cast<float>(std::max(0, GetSystemWindowRadius() - 8)),
+                    height() / 2.0f, width() / 2.0f});
++#endif
+ }
+ 
+ void InfoBarView::UpdateBackground() {
+   const bool should_use_native_frame_materials =
+       !floating_ && helium::ShouldUseNativeFrameMaterials(this);
+   const float radius = floating_ ? GetFloatingCornerRadius() : 0;
++#if BUILDFLAG(IS_MAC)
++  const float opacity = floating_ ? animation()->GetCurrentValue() : 1.0f;
++  const bool native_glass =
++      helium::UpdateNativeFooterGlass(*this, floating_, opacity);
++#endif
++#if BUILDFLAG(IS_MAC)
++  if (native_glass) {
++    SetBackground(nullptr);
++    SetBorder(nullptr);
++    floating_shadow_.reset();
++  } else
++#endif
+   if (floating_) {
+     SetBackground(
+         views::CreateRoundedRectBackground(kColorInfoBarBackground, radius));
+@@ -405,9 +549,12 @@ void InfoBarView::UpdateBackground() {
+   }
+   if (layer()) {
+     layer()->SetFillsBoundsOpaquely(!floating_ &&
+-                                   !should_use_native_frame_materials);
++                                    !should_use_native_frame_materials);
+     layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(radius));
+     layer()->SetIsFastRoundedCorner(floating_);
++#if BUILDFLAG(IS_MAC)
++    layer()->SetOpacity(native_glass ? 0.0f : opacity);
++#endif
+   }
+ }
+ 
+@@ -594,6 +741,14 @@ void InfoBarView::PlatformSpecificHide(b
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (floating_ && gfx::Animation::ShouldRenderRichAnimation() &&
++      helium::BeginNativeFooterDismissal(*this)) {
++    animation()->SetSlideDuration(kFloatingDismissDuration);
++    animation()->SetTweenType(gfx::Tween::EASE_OUT);
++  }
++#endif
++
+   // Do not restore focus (and active state with it) if some other top-level
+   // window became active.
+   views::Widget* widget = GetWidget();
+@@ -603,6 +758,14 @@ void InfoBarView::PlatformSpecificHide(b
+ }
+ 
+ void InfoBarView::PlatformSpecificOnHeightRecalculated() {
++#if BUILDFLAG(IS_MAC)
++  if (floating_) {
++    const float opacity = animation()->GetCurrentValue();
++    if (!helium::UpdateNativeFooterGlass(*this, true, opacity)) {
++      layer()->SetOpacity(opacity);
++    }
++  }
++#endif
+   // Ensure that notifying our container of our size change will result in a
+   // re-layout.
+   InvalidateLayout();
+--- a/chrome/browser/ui/views/infobars/infobar_view.h
++++ b/chrome/browser/ui/views/infobars/infobar_view.h
+@@ -10,12 +10,15 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
++#include "base/functional/callback_forward.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/types/pass_key.h"
++#include "build/build_config.h"
+ #include "components/infobars/core/infobar.h"
+ #include "components/infobars/core/infobar_container.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -34,6 +37,7 @@ class ImageButton;
+ class ImageView;
+ class Label;
+ class Link;
++class MdTextButton;
+ class MenuRunner;
+ class StyledLabel;
+ class ViewDecoration;
+@@ -60,6 +64,7 @@ class InfoBarView : public infobars::Inf
+   ~InfoBarView() override;
+ 
+   void SetFloating(bool floating);
++  int GetDisplayHeight() const;
+   bool GetHitTestMask(SkPath* mask) const override;
+ 
+   // views::View:
+@@ -84,6 +89,12 @@ class InfoBarView : public infobars::Inf
+  protected:
+   using Labels = std::vector<views::Label*>;
+ 
++  std::unique_ptr<views::MdTextButton> CreateActionButton(
++      base::RepeatingClosure action,
++      std::u16string_view title,
++      int button_context,
++      bool use_text_color_for_icon) const;
++
+   // Creates a label with the appropriate font and color for an infobar.
+   std::unique_ptr<views::Label> CreateLabel(const std::u16string& text) const;
+ 
+@@ -174,6 +185,9 @@ class InfoBarView : public infobars::Inf
+ 
+   float GetFloatingCornerRadius() const;
+   void UpdateBackground();
++#if BUILDFLAG(IS_MAC)
++  void UpdateFloatingCloseButton();
++#endif
+   bool floating_ = false;
+   std::unique_ptr<views::ViewDecoration> floating_shadow_;
+ 
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -731,6 +731,55 @@ cc::Region DockedDevToolsHeaderExclusion
+ - (void)didFadeOut {}
+ @end
+ 
++@interface HeliumNoticeGlassSurface : HeliumGlassSurface
++- (NSView*)noticeContentView;
++@end
++
++@implementation HeliumNoticeGlassSurface
++- (NSView*)noticeContentView {
++  return _controls;
++}
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++- (CGFloat)materialCornerRadius {
++  return std::min(NSWidth(self.bounds), NSHeight(self.bounds)) / 2;
++}
++- (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
++  [super resizeSubviewsWithOldSize:oldSize];
++  const CGFloat radius = [self materialCornerRadius];
++  _backdrop.layer.cornerRadius = radius;
++  if (@available(macOS 26, *)) {
++    ((NSGlassEffectView*)_effect).cornerRadius = radius;
++  } else {
++    _effect.layer.cornerRadius = radius;
++    helium::AddNativeFallbackSurfaceEdge(_effect, radius);
++  }
++}
++@end
++
++namespace helium {
++
++NSView* CreateNativeNoticeGlass(NSRect frame) {
++  auto* surface = [[HeliumNoticeGlassSurface alloc] initWithFrame:frame];
++  [surface setRevealFraction:1];
++  return surface;
++}
++
++NSView* NativeNoticeGlassContentView(NSView* surface) {
++  return [(HeliumNoticeGlassSurface*)surface noticeContentView];
++}
++
++void StyleNativeNoticeGlass(NSView* surface, BrowserView* browser) {
++  auto* glass = (HeliumNoticeGlassSurface*)surface;
++  glass.appearance = FloatingChromeAppearance(browser);
++  glass.themeTintColor = NativeGlassThemeTintColor(browser);
++  glass.contentAware =
++      browser->GetProfile()->GetPrefs()->GetBoolean(prefs::kHeliumContentAwareChrome);
++}
++
++}  // namespace helium
++
+ namespace {
+ constexpr CGFloat kToolbarHoverDiameter = 30;
+ constexpr NSTimeInterval kToolbarSymbolHoverDuration = .10;
+@@ -3899,9 +3948,7 @@ FullscreenToolbarStyle GetUserPreferredT
+ // BrowserFrameViewMac, public:
+ 
+ namespace {
+-constexpr int kFloatingToolbarHeight =
+-    helium::kNativeToolbarControlHeight +
+-    2 * helium::kNativeToolbarVerticalPadding;
++constexpr int kFloatingToolbarHeight = helium::kNativeFloatingToolbarHeight;
+ constexpr int kGlassControlInset = helium::kNativeToolbarVerticalPadding;
+ // The Setup WebUI reserves this space above its scrollable content.
+ constexpr int kSetupDragStripHeight = 32;
+@@ -4873,6 +4920,7 @@ void BrowserFrameViewMac::UpdateFloating
+   for (const auto& child :
+        views::Widget::GetAllOwnedWidgets(GetWidget()->GetNativeView())) {
+     if (child != GetWidget() && child->IsVisible() && !child->IsClosed() &&
++        child->GetName() != helium::kNativeToastWidgetName &&
+         child->widget_delegate() &&
+         child->widget_delegate()->AsBubbleDialogDelegate()) {
+       bubble_open = true;
+@@ -5230,6 +5278,8 @@ void BrowserFrameViewMac::ResetFloatingT
+ void BrowserFrameViewMac::UpdateFloatingToolbar(const gfx::Rect& region,
+                                                 bool presented) {
+   auto* view = GetBrowserView();
++  helium::SetNativeToastToolbarPresented(*view, presented,
++                                         TopUIFullscreenYOffset());
+   auto* nav =
+       static_cast<views::NativeViewHost*>(floating_navigation_host_.view());
+   auto* drag = static_cast<views::NativeViewHost*>(floating_drag_host_.view());
+--- a/chrome/browser/ui/views/infobars/confirm_infobar.cc
++++ b/chrome/browser/ui/views/infobars/confirm_infobar.cc
+@@ -59,6 +59,13 @@ T* ConfirmInfoBar::AssignMessageLabel(st
+   if (GetDelegate()->ShouldShowLinkBeforeButton()) {
+     kHorizontalDistanceLabel = 4;
+   }
++#if BUILDFLAG(IS_MAC)
++  // A message without actions uses the dismiss button's own spacing.
++  if (GetDelegate()->GetButtons() == ConfirmInfoBarDelegate::BUTTON_NONE &&
++      GetDelegate()->GetLinkText().empty()) {
++    kHorizontalDistanceLabel = 0;
++  }
++#endif
+   // Set horizontal distance for label for flex layout.
+   message_label->SetProperty(views::kMarginsKey,
+                              std::make_unique<gfx::Insets>(gfx::Insets::TLBR(
+@@ -98,9 +105,9 @@ ConfirmInfoBar::ConfirmInfoBar(std::uniq
+   const auto create_button = [&](ConfirmInfoBarDelegate::InfoBarButton type,
+                                  void (ConfirmInfoBar::*click_function)()) {
+     // Safe: `this` owns the button.
+-    auto button = std::make_unique<views::MdTextButton>(
++    auto button = CreateActionButton(
+         base::BindRepeating(click_function, base::Unretained(this)),
+-        GetDelegate()->GetButtonLabel(type), views::style::CONTEXT_BUTTON_MD,
++        delegate_ptr->GetButtonLabel(type), views::style::CONTEXT_BUTTON_MD,
+         delegate_ptr->ShouldUseTextColorForButtonIcon(type));
+     auto* button_ptr = button.get();
+     // Set custom padding on the buttons.
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.h
+@@ -30,6 +30,11 @@ NSColor* NativeSidebarGlassTintColor(Bro
+ void SetNativeGlassControlAppearance(views::Widget* widget,
+                                      NSAppearance* appearance);
+ 
++// Notice capsules share the toolbar glass, tint, appearance and shadow.
++NSView* CreateNativeNoticeGlass(NSRect frame);
++NSView* NativeNoticeGlassContentView(NSView* surface);
++void StyleNativeNoticeGlass(NSView* surface, BrowserView* browser);
++
+ NSView* CreateNativeFrameMaterialBackgroundView(NSRect frame);
+ 
+ void UpdateNativeFrameMaterialBackgroundView(
+--- a/chrome/browser/ui/views/status_bubble_views.cc
++++ b/chrome/browser/ui/views/status_bubble_views.cc
+@@ -55,6 +55,10 @@
+ #include "ui/views/widget/widget.h"
+ #include "url/gurl.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "ash/public/cpp/window_properties.h"
+ #endif
+@@ -195,6 +199,11 @@ class StatusBubbleViews::StatusView : pu
+ 
+   bool IsDestroyPopupTimerRunning() const;
+ 
++#if BUILDFLAG(IS_MAC)
++  void InitNativeGlass();
++  bool UsesNativeGlass() const { return !!glass_; }
++#endif
++
+  protected:
+   // views::View:
+   void OnThemeChanged() override;
+@@ -237,6 +246,10 @@ class StatusBubbleViews::StatusView : pu
+   // The currently-displayed text.
+   raw_ptr<views::Label> text_;
+ 
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<helium::NativeNoticeGlass> glass_;
++#endif
++
+   base::CallbackListSubscription paint_as_active_subscription_;
+ 
+   base::WeakPtrFactory<StatusBubbleViews::StatusView> timer_factory_{this};
+@@ -338,7 +351,26 @@ void StatusView::ResetTimer() {
+ 
+ void StatusView::SetOpacity(float opacity) {
+   GetWidget()->SetOpacity(opacity);
++#if BUILDFLAG(IS_MAC)
++  if (glass_) {
++    glass_->SetOpacity(opacity);
++  }
++#endif
++}
++
++#if BUILDFLAG(IS_MAC)
++void StatusView::InitNativeGlass() {
++  auto glass = std::make_unique<helium::NativeNoticeGlass>(
++      *GetWidget(), gfx::Insets(kBubblePaintMargin));
++  if (glass->UpdateAppearance(*status_bubble_->base_view())) {
++    glass->SetOpacity(0.f);
++    glass_ = std::move(glass);
++    text_->SetAutoColorReadabilityEnabled(false);
++    text_->SetSubpixelRenderingEnabled(false);
++    SetTextLabelColors(text_);
++  }
+ }
++#endif
+ 
+ void StatusView::OnAnimationEnded() {
+   if (state_ == BubbleState::kFadingIn) {
+@@ -354,6 +386,11 @@ bool StatusView::IsDestroyPopupTimerRunn
+ 
+ void StatusView::OnThemeChanged() {
+   views::View::OnThemeChanged();
++#if BUILDFLAG(IS_MAC)
++  if (glass_) {
++    glass_->UpdateAppearance(*status_bubble_->base_view());
++  }
++#endif
+   SetTextLabelColors(text_);
+ }
+ 
+@@ -466,13 +503,25 @@ void StatusView::CancelDestroyTimer() {
+ void StatusView::SetTextLabelColors(views::Label* text) {
+   const bool active =
+       status_bubble_->base_view()->GetWidget()->ShouldPaintAsActive();
+-  text->SetBackgroundColor(ui::kColorSysOmniboxContainer);
++#if BUILDFLAG(IS_MAC)
++  if (glass_) {
++    text->SetBackgroundColor(SK_ColorTRANSPARENT);
++  } else
++#endif
++  {
++    text->SetBackgroundColor(ui::kColorSysOmniboxContainer);
++  }
+   // Text color is the focused tab text color, adjusted if required.
+   text->SetEnabledColor(active ? kColorTabForegroundActiveFrameActive
+                                : kColorTabForegroundActiveFrameInactive);
+ }
+ 
+ void StatusView::OnPaint(gfx::Canvas* canvas) {
++#if BUILDFLAG(IS_MAC)
++  if (glass_) {
++    return;
++  }
++#endif
+   gfx::ScopedCanvas scoped(canvas);
+   const float scale = canvas->UndoDeviceScaleFactor();
+   const float stroke_width = kBubbleStrokeWidth * scale;
+@@ -687,6 +736,9 @@ void StatusBubbleViews::InitPopup() {
+     popup_->SetVisibilityChangedAnimationsEnabled(false);
+     popup_->SetOpacity(0.f);
+     view_ = popup_->SetContentsView(std::make_unique<StatusView>(this));
++#if BUILDFLAG(IS_MAC)
++    view_->InitNativeGlass();
++#endif
+     expand_view_ = std::make_unique<StatusViewExpander>(this, view_);
+ #if !BUILDFLAG(IS_MAC)
+     // Stack the popup above the base widget and below higher z-order windows.
+@@ -939,7 +991,16 @@ void StatusBubbleViews::AvoidMouse(const
+         display::Screen::Get()->GetDisplayNearestView(view).work_area();
+     const int bubble_bottom_y = top_left.y() + position_.y() + size_.height();
+ 
+-    if (bubble_bottom_y + offset > monitor_rect.height()) {
++    int bottom_limit = monitor_rect.height();
++#if BUILDFLAG(IS_MAC)
++    if (view_->UsesNativeGlass()) {
++      // The material is hosted inside the browser window. Move to the other
++      // corner before the painted capsule would leave that window.
++      bottom_limit = std::min(bottom_limit, top_left.y() +
++          base_view_->height() + kBubblePaintMargin);
++    }
++#endif
++    if (bubble_bottom_y + offset > bottom_limit) {
+       // The offset is still too large. Move the bubble to the right and reset
+       // Y offset_ to zero.
+       view_->SetStyle(StatusView::BubbleStyle::kStandardRight);
+--- a/chrome/browser/ui/views/tab_sharing/tab_sharing_infobar.cc
++++ b/chrome/browser/ui/views/tab_sharing/tab_sharing_infobar.cc
+@@ -77,7 +77,7 @@ TabSharingInfoBar::TabSharingInfoBar(
+         const bool use_text_color_for_icon =
+             type != TabSharingInfoBarDelegate::kCapturedSurfaceControlIndicator;
+         auto* button =
+-            AddContentChildView(std::make_unique<views::MdTextButton>(
++            AddContentChildView(CreateActionButton(
+                 base::BindRepeating(click_function, base::Unretained(this)),
+                 delegate_ptr->GetButtonLabel(type), button_context,
+                 use_text_color_for_icon));
