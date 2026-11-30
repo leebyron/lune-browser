@@ -1,0 +1,378 @@
+--- a/chrome/browser/ui/views/toolbar/app_menu_mac.mm
++++ b/chrome/browser/ui/views/toolbar/app_menu_mac.mm
+@@ -10,6 +10,7 @@
+ #include "base/i18n/number_formatting.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_commands.h"
+@@ -24,6 +25,7 @@
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "ui/base/accelerators/platform_accelerator_cocoa.h"
+ #include "ui/base/class_property.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/events/cocoa/cocoa_event_utils.h"
+ #include "ui/gfx/image/image.h"
+@@ -107,6 +109,7 @@ NSString* CommandSymbol(int command) {
+     case IDC_SHOW_TRANSLATE:
+       return @"character.book.closed";
+     case IDC_SHOW_BOOKMARK_BAR:
++    case IDC_BOOKMARK_BAR_SUBMENU:
+       return @"menubar.rectangle";
+     case IDC_BOOKMARK_ALL_TABS:
+       return @"bookmark.fill";
+@@ -157,12 +160,6 @@ NSString* CommandSymbol(int command) {
+   }
+ }
+ 
+-NSImage* MenuSymbol(NSString* name) {
+-  if (!name)
+-    return nil;
+-  return [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+-}
+-
+ void SetShortcut(NSMenuItem* item, const ui::Accelerator& accelerator) {
+   auto* shortcut =
+       ui::GetKeyEquivalentAndModifierMaskFromAccelerator(accelerator);
+@@ -529,13 +526,13 @@ void SetShortcut(NSMenuItem* item, const
+                                          keyEquivalent:@""];
+   item.tag = command;
+   item.target = self;
+-  item.image = MenuSymbol(CommandSymbol(command));
++  item.image = ui::CreateMenuSymbol(CommandSymbol(command));
+   if (command == IDC_FULLSCREEN &&
+       _model->browser()->GetWindow()->IsFullscreen()) {
+     auto action =
+         helium_command_bar_model::CommandForId(_model->browser(), command);
+     if (action)
+-      item.image = MenuSymbol(@(action->symbol_name.c_str()));
++      item.image = ui::CreateMenuSymbol(@(action->symbol_name.c_str()));
+   }
+   if (@available(macOS 27, *)) {
+     item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
+@@ -611,8 +608,8 @@ void SetShortcut(NSMenuItem* item, const
+       item.enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
+   NSTextField* label = [NSTextField labelWithString:title];
+   _zoomValue = [NSTextField labelWithString:_currentZoom.title ?: @"—"];
+-  NSImageView* arrows =
+-      [NSImageView imageViewWithImage:MenuSymbol(@"chevron.up.chevron.down")];
++  NSImageView* arrows = [NSImageView
++      imageViewWithImage:ui::CreateMenuSymbol(@"chevron.up.chevron.down")];
+   label.font = _zoomValue.font = [NSFont menuFontOfSize:0];
+   for (NSView* view in @[ icon, label, _zoomValue, arrows ]) {
+     view.translatesAutoresizingMaskIntoConstraints = NO;
+@@ -664,11 +661,15 @@ void SetShortcut(NSMenuItem* item, const
+       [menu addItem:NSMenuItem.separatorItem];
+       continue;
+     }
+-    if (parent->GetCommand() == IDC_SAVE_AND_SHARE_MENU &&
+-        view->GetType() == views::MenuItemView::Type::kTitle)
++    const auto type = view->GetType();
++    NSString* title = MenuText(view->title());
++    if (type == views::MenuItemView::Type::kTitle) {
++      if (parent->GetCommand() != IDC_SAVE_AND_SHARE_MENU) {
++        [menu addItem:ui::CreateMenuSectionHeader(title)];
++      }
+       continue;
++    }
+     int command = view->GetCommand();
+-    NSString* title = MenuText(view->title());
+     if (command == IDC_ZOOM_MENU) {
+       [self addZoomTo:menu title:title];
+       continue;
+@@ -681,23 +682,31 @@ void SetShortcut(NSMenuItem* item, const
+     }
+     auto* item = [self itemWithTitle:title command:command];
+     auto artwork = view->GetIcon();
+-    if (artwork.IsVectorIcon() &&
+-        !helium_command_bar_model::SymbolForCommand(command) &&
+-        !view->HasSubmenu()) {
+-      auto glyph = helium::NativeToolbarSymbolForIcon(
+-          artwork.GetVectorIcon().vector_icon()->name, 16, SK_ColorBLACK);
+-      if (!glyph.isNull()) {
+-        item.image = gfx::Image(glyph).ToNSImage();
+-        [item.image setTemplate:YES];
+-      }
++    if (command == IDC_INSTALL_PWA && artwork.IsVectorIcon()) {
++      // The generic install command has a vector icon. A site's own app
++      // artwork is a bitmap and goes through the regular image path below.
++      item.image = ui::CreateMenuSymbol(@"arrow.down.app");
+     }
+     if (!item.image && !artwork.IsEmpty()) {
+-      auto pixels = artwork.Rasterize(
+-          views::Widget::GetWidgetForNativeWindow(
+-              _model->browser()->GetWindow()->GetNativeWindow())
+-              ->GetColorProvider());
+-      if (!pixels.isNull())
++      gfx::ImageSkia pixels;
++      if (artwork.IsVectorIcon() && !view->HasSubmenu()) {
++        pixels = helium::NativeToolbarSymbolForIcon(
++            artwork.GetVectorIcon().vector_icon()->name, 16, SK_ColorBLACK);
++      }
++      if (pixels.isNull()) {
++        pixels = artwork.Rasterize(
++            views::Widget::GetWidgetForNativeWindow(
++                _model->browser()->GetWindow()->GetNativeWindow())
++                ->GetColorProvider());
++      }
++      if (favicon::IsDefaultFavicon(pixels)) {
++        item.image = ui::CreateMenuFaviconPlaceholder();
++      } else if (!pixels.isNull()) {
+         item.image = gfx::Image(pixels).ToNSImage();
++        if (artwork.IsVectorIcon()) {
++          [item.image setTemplate:YES];
++        }
++      }
+     }
+     item.enabled =
+         view->GetEnabled() && command > 0 && _owner->IsCommandEnabled(command);
+@@ -711,7 +720,6 @@ void SetShortcut(NSMenuItem* item, const
+       ui::Accelerator shortcut;
+       if (_owner->GetAccelerator(command, &shortcut))
+         SetShortcut(item, shortcut);
+-      auto type = view->GetType();
+       if ((type == views::MenuItemView::Type::kCheckbox ||
+            type == views::MenuItemView::Type::kRadio) &&
+           _owner->IsItemChecked(command))
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -25,6 +25,7 @@
+ #include "components/web_distiller/core/web_distiller_features.h"
+ #include "ui/base/accelerators/platform_accelerator_cocoa.h"
+ #import "ui/base/cocoa/macos27_sdk.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #import "ui/base/l10n/l10n_util_mac.h"
+ #include "ui/strings/grit/ui_strings.h"
+@@ -660,15 +661,7 @@ NSMenuItem* MenuItemBuilder::Build() con
+   }
+ 
+   if (is_section_header_) {
+-    NSMenuItem* item;
+-    if (@available(macOS 14, *)) {
+-      item = [NSMenuItem sectionHeaderWithTitle:title];
+-    } else {
+-      item = [[NSMenuItem alloc] initWithTitle:title
+-                                        action:nil
+-                                 keyEquivalent:@""];
+-      item.enabled = NO;
+-    }
++    NSMenuItem* item = ui::CreateMenuSectionHeader(title);
+     if (tag_) {
+       item.tag = tag_;
+     }
+--- a/chrome/browser/ui/cocoa/profiles/profile_menu_controller.mm
++++ b/chrome/browser/ui/cocoa/profiles/profile_menu_controller.mm
+@@ -29,6 +29,7 @@
+ #include "chrome/grit/generated_resources.h"
+ #include "components/prefs/pref_service.h"
+ #import "ui/base/cocoa/macos27_sdk.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
+ #include "ui/gfx/image/image.h"
+ 
+@@ -177,14 +178,7 @@ class Observer : public BrowserCollectio
+   }
+ 
+   if (dock) {
+-    NSMenuItem* header;
+-    if (@available(macOS 14, *)) {
+-      header = [NSMenuItem sectionHeaderWithTitle:GetProfileMenuTitle()];
+-    } else {
+-      header = [[NSMenuItem alloc] initWithTitle:GetProfileMenuTitle()
+-                                          action:nil
+-                                   keyEquivalent:@""];
+-    }
++    NSMenuItem* header = ui::CreateMenuSectionHeader(GetProfileMenuTitle());
+     header.enabled = NO;
+     [menu insertItem:header atIndex:offset++];
+   }
+--- a/ui/base/cocoa/menu_utils.h
++++ b/ui/base/cocoa/menu_utils.h
+@@ -14,7 +14,9 @@
+ #include "ui/gfx/geometry/point.h"
+ 
+ @class NSEvent;
++@class NSImage;
+ @class NSMenu;
++@class NSMenuItem;
+ @class NSView;
+ @class NSWindow;
+ 
+@@ -24,6 +26,18 @@ class Point;
+ 
+ namespace ui {
+ 
++// Creates a native section header, or a disabled title on older macOS.
++COMPONENT_EXPORT(UI_BASE)
++NSMenuItem* CreateMenuSectionHeader(NSString* title);
++
++// Creates an AppKit template symbol which follows menu appearance.
++COMPONENT_EXPORT(UI_BASE)
++NSImage* CreateMenuSymbol(NSString* name);
++
++// Creates the template globe shown when a page has no favicon.
++COMPONENT_EXPORT(UI_BASE)
++NSImage* CreateMenuFaviconPlaceholder();
++
+ // Returns an appropriate event (with a location) suitable for showing a context
+ // menu. Uses [NSApp currentEvent] if `prefer_current_mouse_event` is true and
+ // the current event is a mouse click. Otherwise creates an autoreleased dummy
+--- a/ui/base/cocoa/menu_utils.mm
++++ b/ui/base/cocoa/menu_utils.mm
+@@ -36,6 +36,31 @@ NSEvent* MakeContextMenuEvent(const NSPo
+ 
+ namespace ui {
+ 
++NSMenuItem* CreateMenuSectionHeader(NSString* title) {
++  if (@available(macOS 14, *)) {
++    return [NSMenuItem sectionHeaderWithTitle:title];
++  }
++  NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:title
++                                              action:nil
++                                       keyEquivalent:@""];
++  item.enabled = NO;
++  return item;
++}
++
++NSImage* CreateMenuSymbol(NSString* name) {
++  if (!name) {
++    return nil;
++  }
++  NSImage* image =
++      [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
++  [image setTemplate:YES];
++  return image;
++}
++
++NSImage* CreateMenuFaviconPlaceholder() {
++  return CreateMenuSymbol(@"globe");
++}
++
+ NSEvent* EventForPositioningContextMenu(const gfx::Point& anchor,
+                                         NSWindow* window,
+                                         bool prefer_current_mouse_event) {
+--- a/chrome/browser/favicon/favicon_utils.cc
++++ b/chrome/browser/favicon/favicon_utils.cc
+@@ -104,6 +104,14 @@ gfx::Image GetDefaultFavicon() {
+       ui::NativeTheme::PreferredColorScheme::kDark);
+ }
+ 
++bool IsDefaultFavicon(const gfx::ImageSkia& image) {
++  return !image.isNull() &&
++         (image.BackedBySameObjectAs(
++              *GetDefaultFaviconForColorScheme(false).ToImageSkia()) ||
++          image.BackedBySameObjectAs(
++              *GetDefaultFaviconForColorScheme(true).ToImageSkia()));
++}
++
+ ui::ImageModel GetDefaultFaviconModel(ui::ColorId bg_color) {
+   return ui::ImageModel::FromImageGenerator(
+       base::BindRepeating(
+--- a/chrome/browser/favicon/favicon_utils.h
++++ b/chrome/browser/favicon/favicon_utils.h
+@@ -17,6 +17,7 @@ class WebContents;
+ 
+ namespace gfx {
+ class Image;
++class ImageSkia;
+ }  // namespace gfx
+ 
+ namespace favicon {
+@@ -37,6 +38,9 @@ SkBitmap GenerateMonogramFavicon(GURL ur
+ // into account if necessary.
+ gfx::Image GetDefaultFavicon();
+ 
++// Reports whether the image is backed by either bundled fallback favicon.
++bool IsDefaultFavicon(const gfx::ImageSkia& image);
++
+ // Returns the image to use when no favicon is available, taking the background
+ // color into account. If no background color is provided the window background
+ // color will be used (which is appropriate for most use cases).
+--- a/chrome/browser/ui/cocoa/bookmarks/bookmark_menu_bridge.mm
++++ b/chrome/browser/ui/cocoa/bookmarks/bookmark_menu_bridge.mm
+@@ -11,7 +11,6 @@
+ #include "chrome/browser/bookmarks/bookmark_merged_surface_service_factory.h"
+ #include "chrome/browser/bookmarks/bookmark_parent_folder.h"
+ #include "chrome/browser/bookmarks/bookmark_parent_folder_children.h"
+-#include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_utils_desktop.h"
+@@ -22,6 +21,7 @@
+ #include "components/bookmarks/browser/bookmark_node.h"
+ #include "components/bookmarks/managed/managed_bookmark_service.h"
+ #import "ui/base/cocoa/macos27_sdk.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/resource/resource_bundle.h"
+ #include "ui/gfx/image/image.h"
+@@ -367,12 +367,7 @@ void BookmarkMenuBridge::ConfigureMenuIt
+       favicon = image.ToNSImage();
+     }
+   }
+-  // If we do not have a loaded favicon, use the default site image instead.
+-  if (!favicon) {
+-    favicon = favicon::GetDefaultFavicon().ToNSImage();
+-    [favicon setTemplate:YES];
+-  }
+-  item.image = favicon;
++  item.image = favicon ? favicon : ui::CreateMenuFaviconPlaceholder();
+   if (@available(macOS 27, *)) {
+     item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
+   }
+--- a/chrome/browser/ui/cocoa/history_menu_bridge.h
++++ b/chrome/browser/ui/cocoa/history_menu_bridge.h
+@@ -316,9 +316,6 @@ class HistoryMenuBridge : public session
+   // updates are blocked while the menu is tracking.
+   bool is_menu_open_ = false;
+ 
+-  // The default favicon if a HistoryItem does not have one.
+-  NSImage* __strong default_favicon_;
+-
+   base::ScopedObservation<history::HistoryService,
+                           history::HistoryServiceObserver>
+       history_service_observation_{this};
+--- a/chrome/browser/ui/cocoa/history_menu_bridge.mm
++++ b/chrome/browser/ui/cocoa/history_menu_bridge.mm
+@@ -42,9 +42,9 @@
+ #include "components/split_tabs/split_tab_visual_data.h"
+ #include "components/tab_groups/tab_group_visual_data.h"
+ #import "ui/base/cocoa/macos27_sdk.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/models/image_model.h"
+-#include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/favicon_size.h"
+@@ -52,7 +52,6 @@
+ #include "ui/gfx/image/image_skia_util_mac.h"
+ #include "ui/gfx/mac/menu_text_elider_mac.h"
+ #include "ui/gfx/paint_vector_icon.h"
+-#include "ui/resources/grit/ui_resources.h"
+ 
+ namespace {
+ 
+@@ -132,9 +131,6 @@ HistoryMenuBridge::HistoryMenuBridge(Pro
+     }
+   }
+ 
+-  ui::ResourceBundle& rb = ui::ResourceBundle::GetSharedInstance();
+-  default_favicon_ = rb.GetNativeImageNamed(IDR_DEFAULT_FAVICON).ToNSImage();
+-
+   [HistoryMenu() setDelegate:controller_];
+ }
+ 
+@@ -328,7 +324,7 @@ NSMenuItem* HistoryMenuBridge::AddItemTo
+   if (item->icon) {
+     menu_item.image = item->icon;
+   } else if (item->tabs.empty()) {
+-    menu_item.image = default_favicon_;
++    menu_item.image = ui::CreateMenuFaviconPlaceholder();
+   }
+   if (@available(macOS 27, *)) {
+     menu_item.preferredImageVisibility = NSMenuItemImageVisibilityVisible;
