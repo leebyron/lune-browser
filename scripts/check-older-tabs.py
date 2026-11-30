@@ -10,6 +10,7 @@ Older tabs fresh retention clocks so a manual preview remains available.
 input, restart, active-tab protection, automatic closing and explicit recovery.
 --startup-check tests a clean quit with Continue, New Tab, or specified pages;
 it relaunches without a command-line page that could override startup policy.
+--window-restore-check compares whole-window and individual tab recovery.
 Requires requests and the bundled build's ChromeDriver; never uses a personal
 profile, a remote test page, or real Keychain credentials.
 """
@@ -71,6 +72,11 @@ p.add_argument(
     action="store_true",
     help="Verify Never disables cleanup across a clean session restore",
 )
+p.add_argument(
+    "--window-restore-check",
+    action="store_true",
+    help="Verify that restoring a window preserves Older Tabs metadata and order",
+)
 a = p.parse_args()
 automatic_cases = [
     a.entry_clock_check,
@@ -81,6 +87,7 @@ automatic_cases = [
     a.pinned_check,
     bool(a.startup_check),
     a.never_check,
+    a.window_restore_check,
 ]
 if sum(automatic_cases) > 1 or (a.interactive and any(automatic_cases)):
     p.error("automatic check variants are mutually exclusive and cannot be interactive")
@@ -235,6 +242,7 @@ def launch(phase, startup_mode=None):
                     or a.startup_check
                     or a.never_check
                     or a.arrangement_check
+                    or a.window_restore_check
                 )
                 else []
             ),
@@ -499,6 +507,75 @@ def check_entry_clock(mapping):
     dump("passed", True)
 
 
+def check_window_restore():
+    control = next(tab for tab in tabs() if tab["url"].startswith("chrome-extension:"))
+    source_window = control["windowId"]
+    scratch = asyncjs(
+        "chrome.windows.create({tabId: arguments[0]}, arguments[arguments.length-1]);",
+        control["id"],
+    )
+    assert scratch["id"] != source_window
+
+    def window_tabs(window_id):
+        return sorted(
+            (tab for tab in tabs() if tab["windowId"] == window_id),
+            key=lambda tab: tab["index"],
+        )
+
+    def saved_states(window):
+        for _ in range(75):
+            saved = states(profile)
+            if all(tab["id"] in saved for tab in window):
+                return {tab["url"]: saved[tab["id"]] for tab in window}
+            time.sleep(0.2)
+        raise AssertionError((window, saved))
+
+    def restore_most_recent(kind):
+        return asyncjs(
+            """
+            const kind = arguments[0];
+            const done = arguments[arguments.length-1];
+            chrome.sessions.getRecentlyClosed({}, ([entry]) => {
+              if (!entry?.[kind]) return done({error: `Expected a recently closed ${kind}`});
+              chrome.sessions.restore(entry[kind].sessionId, result => {
+                done(chrome.runtime.lastError ? {error: chrome.runtime.lastError.message} : result);
+              });
+            });
+            """,
+            kind,
+        )
+
+    original_tabs = window_tabs(source_window)
+    originals = saved_states(original_tabs)
+    older_urls = {url for url, state in originals.items() if state["close_clock"] != "0"}
+    assert len(older_urls) >= 3 and len(older_urls) < len(original_tabs), originals
+    dump("before_window_close", originals)
+    asyncjs("chrome.windows.remove(arguments[0], arguments[arguments.length-1]);", source_window)
+    restored = restore_most_recent("window")
+    assert restored.get("window"), restored
+    after_tabs = window_tabs(restored["window"]["id"])
+    after = saved_states(after_tabs)
+    dump("after_window_restore", after)
+    assert [(tab["url"], tab["active"]) for tab in after_tabs] == [
+        (tab["url"], tab["active"]) for tab in original_tabs
+    ], (original_tabs, after_tabs)
+    assert {url for url, state in after.items() if state["close_clock"] != "0"} == older_urls, after
+    for url in older_urls:
+        for key in ("id", "age", "close_clock", "frozen", "order"):
+            assert after[url][key] == originals[url][key], (url, key, originals[url], after[url])
+
+    older_tab = next(tab for tab in after_tabs if tab["url"] in older_urls and not tab["active"])
+    asyncjs("chrome.tabs.remove(arguments[0], arguments[arguments.length-1]);", older_tab["id"])
+    reopened = restore_most_recent("tab")
+    assert reopened.get("tab", {}).get("url") == older_tab["url"], reopened
+    individual = saved_states([reopened["tab"]])[older_tab["url"]]
+    assert individual["id"] != after[older_tab["url"]]["id"], individual
+    assert individual["close_clock"] == individual["frozen"] == "0", individual
+    dump("individual_tab_reopened_as_regular", individual)
+    quit_browser()
+    dump("passed", True)
+
+
 def check_startup(mapping):
     mode = a.startup_check or "continue"
     choice = {"continue": 1, "new-tab": 5, "urls": 4}[mode]
@@ -741,6 +818,7 @@ try:
                 or a.startup_check
                 or a.never_check
                 or a.arrangement_check
+                or a.window_restore_check
             )
             else ids["A"]
         ),
@@ -764,7 +842,7 @@ try:
     quit_browser()
     mapping = seed(
         profile,
-        review=a.review or bool(a.startup_check) or a.never_check,
+        review=a.review or bool(a.startup_check) or a.never_check or a.window_restore_check,
         group_check=a.group_check,
         immediate_check=a.immediate_check,
         pinned_check=a.pinned_check,
@@ -819,6 +897,9 @@ try:
     dump("ready", {"debug_port": debug, "driver_port": port})
     if a.entry_clock_check:
         check_entry_clock(mapping)
+        raise SystemExit(0)
+    if a.window_restore_check:
+        check_window_restore()
         raise SystemExit(0)
     if a.arrangement_check:
         check_arrangement(mapping)

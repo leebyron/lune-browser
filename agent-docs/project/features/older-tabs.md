@@ -16,10 +16,11 @@ Older Tabs remain live WebContents in their original browser window. A browser-o
 | Complete drag into regular tabs | Reset | Clear | Use the chosen drop position |
 | Cancel drag or return to the Older region | Preserve | Preserve | Retain the original Older position |
 | Reopen a recently closed tab | Fresh | Clear | New regular residency and identity |
+| Restore a recently closed window | Preserve | Preserve | Restore Older membership, frozen dates and logical order |
 
 Activity updates last-use history without extending an Older tab’s fixed entry-based retention clock. Qualifying input is activation or Chromium's browser-side trusted pointer, key, touch or scroll-start event. Background navigation, network traffic, title changes, animation and hover do not count. Arrangement-only movement preserves last use and the regular aging baseline, including regular-tab and group reorders, extension/model moves, window transfers and completed drags that end at the original positions or only move a window. Normal activation still counts if the gesture selects a different tab. Deliberately dragging an Older tab into the regular stack retains its Keep semantics. Persisted state includes a stable random identity, last use, independent regular age and close baselines, frozen pre-entry last use and a logical ordering key. Keep preserves relative order even when several tabs age out and are kept in reverse order. Missing neighbors use surviving logical order; a newly formed group uses its leading boundary. Explicit drag establishes the new position.
 
-Lifecycle metadata follows window transfer and replacement/discard. Recently-closed recovery clears residency and receives fresh aging grace. Missing, malformed or future metadata is treated conservatively. Existing tabs receive a first-observed last-use fallback and a fresh regular age baseline. One sweep performs at most one transition per tab; downtime cannot move and immediately close the same regular tab.
+Lifecycle metadata follows window transfer and replacement/discard. Individual tab recovery clears residency and receives fresh aging grace. Whole-window recovery applies the saved Older Tabs metadata before adding the tabs to the model. Missing, malformed or future metadata is treated conservatively. Existing tabs receive a first-observed last-use fallback and a fresh regular age baseline. One sweep performs at most one transition per tab; downtime cannot move and immediately close the same regular tab.
 
 ## Settings and protection
 
@@ -127,3 +128,9 @@ The owner accepted the native preview for future builds. The validation record i
 Hovering an Older Tabs row reveals Keep Tab immediately to the left of Close. Keep uses the `arrow.turn.left.up` SF Symbol and the localized Keep Tab label for its tooltip and accessibility name. The two click targets meet in both sidebar densities. Keeping a tab restores its logical position in the regular stack without activating it and restarts its regular aging clock.
 
 Signed input `inputs/older-tabs-keep-1/macos` selects the owner-approved change for future builds. The [adoption record](../builds/2026-11-23-older-tabs-keep-button.json) covers strict source preparation, exact parity with the accepted preview, both architecture builds and native pointer checks. Intel execution uses Rosetta on Apple silicon.
+
+## Restore a closed window
+
+[Issue #59](https://github.com/leebyron/lune-browser/issues/59) covers the Older Tabs arrangement during whole-window recovery. The window entry restores saved membership, frozen dates, order and retention clocks before inserting its tabs. A single reopened tab still receives a fresh regular age and identity. The Older Tabs policy is independent of Chromium’s existing activation and page-loading behavior.
+
+Run `scripts/check-older-tabs.py BUILD_OUTPUT EVIDENCE_DIR --window-restore-check` to check both recovery paths with an isolated profile. The [validation record](../builds/2026-11-30-older-tabs-window-restore.json) identifies the standalone candidate and the signed input composed with the native menu changes for main builds.
