@@ -90,13 +90,17 @@ def replace_grit_tree(text):
             if fingerprint_map.get(fingerprint, fingerprint) != fingerprint:
                 raise ValueError('Upstream attribution conflicts with a renamed message')
             fingerprint_map[fingerprint] = fingerprint
-        elif not HELIUM_PASS and any(
-                internal_url.search(ph.text or '') for ph in message.iter('ph')):
+        elif not HELIUM_PASS and 'helium://' in ''.join(message.itertext()):
             # An href-only edit changes the emitted markup but keeps the
             # fingerprint (GRIT hashes placeholder names, not their bodies).
             # The upstream file writer requires a nonempty map to save edits.
             fingerprint = util.compute_fp(message)
-            fingerprint_map.setdefault(fingerprint, fingerprint)
+            if fingerprint in fingerprint_map:
+                # Only URL edits need the extra remap for translations that
+                # describe the destination without spelling out the URL.
+                fingerprint_map['url:' + fingerprint] = fingerprint_map[fingerprint]
+            else:
+                fingerprint_map[fingerprint] = fingerprint
     return result, fingerprint_map
 
 
@@ -105,7 +109,7 @@ def replace_xtb_translation(message, fingerprint_map):
     if fingerprint_map.get(fingerprint) == fingerprint:
         return False
     changed = _replace_xtb_translation(message, fingerprint_map)
-    if not HELIUM_PASS and not changed and fingerprint in fingerprint_map:
+    if not changed and 'url:' + fingerprint in fingerprint_map:
         # A translator can omit the literal URL or refer to the page by name.
         message.set('id', fingerprint_map[fingerprint])
         return True
