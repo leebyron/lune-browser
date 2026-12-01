@@ -1,0 +1,188 @@
+--- a/chrome/browser/ui/window_name_prompt/BUILD.gn
++++ b/chrome/browser/ui/window_name_prompt/BUILD.gn
+@@ -15,6 +15,18 @@ source_set("window_name_prompt") {
+     "//chrome/browser/ui/window_metadata",
+     "//ui/base/interaction",
+   ]
++
++  if (is_mac) {
++    sources += [
++      "window_name_prompt_mac.h",
++      "window_name_prompt_mac.mm",
++    ]
++    deps += [
++      "//ui/base",
++      "//ui/strings",
++    ]
++    frameworks = [ "AppKit.framework" ]
++  }
+ }
+ 
+ source_set("browser_tests") {
+--- a/chrome/browser/ui/window_name_prompt/window_name_prompt.cc
++++ b/chrome/browser/ui/window_name_prompt/window_name_prompt.cc
+@@ -5,6 +5,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+@@ -13,15 +14,17 @@
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/models/dialog_model.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/window_name_prompt/window_name_prompt_mac.h"
++#endif
++
+ namespace chrome {
+ namespace {
+ 
+ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kWindowNameFieldId);
+ 
+-void SetBrowserTitleFromTextfield(BrowserWindowInterface* browser,
+-                                  ui::DialogModel* dialog_model) {
+-  std::string text = base::UTF16ToUTF8(
+-      dialog_model->GetTextfieldByUniqueId(kWindowNameFieldId)->text());
++void SetBrowserTitle(BrowserWindowInterface* browser, const std::string& text) {
+   if (text.empty()) {
+     base::RecordAction(base::UserMetricsAction("WindowNaming_Cleared"));
+   } else {
+@@ -30,6 +33,14 @@ void SetBrowserTitleFromTextfield(Browse
+   WindowMetadataController::From(browser)->SetWindowUserTitle(text);
+ }
+ 
++void SetBrowserTitleFromTextfield(BrowserWindowInterface* browser,
++                                  ui::DialogModel* dialog_model) {
++  SetBrowserTitle(
++      browser,
++      base::UTF16ToUTF8(
++          dialog_model->GetTextfieldByUniqueId(kWindowNameFieldId)->text()));
++}
++
+ std::unique_ptr<ui::DialogModel> CreateWindowNamePromptDialogModel(
+     BrowserWindowInterface* browser) {
+   ui::DialogModel::Builder dialog_builder;
+@@ -57,9 +68,23 @@ std::unique_ptr<ui::DialogModel> CreateW
+ }  // namespace
+ 
+ void ShowWindowNamePrompt(BrowserWindowInterface* browser) {
+-  base::RecordAction(base::UserMetricsAction("WindowNaming_DialogShown"));
+-
++#if BUILDFLAG(IS_MAC)
++  if (!ShowNativeWindowNamePrompt(
++          browser, WindowMetadataController::From(browser)->user_title(),
++          base::BindOnce(
++              [](base::WeakPtr<BrowserWindowInterface> target,
++                 const std::string& name) {
++                if (target) {
++                  SetBrowserTitle(target.get(), name);
++                }
++              },
++              browser->GetWeakPtr()))) {
++    return;
++  }
++#else
+   ShowBrowserModal(browser, CreateWindowNamePromptDialogModel(browser));
++#endif
++  base::RecordAction(base::UserMetricsAction("WindowNaming_DialogShown"));
+ }
+ 
+ std::unique_ptr<ui::DialogModel> CreateWindowNamePromptDialogModelForTesting(
+--- /dev/null
++++ b/chrome/browser/ui/window_name_prompt/window_name_prompt_mac.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_WINDOW_NAME_PROMPT_WINDOW_NAME_PROMPT_MAC_H_
++#define CHROME_BROWSER_UI_WINDOW_NAME_PROMPT_WINDOW_NAME_PROMPT_MAC_H_
++
++#include <string>
++
++#include "base/functional/callback_forward.h"
++
++class BrowserWindowInterface;
++
++namespace chrome {
++
++// Returns whether the sheet was presented. Runs `on_accept` when confirmed.
++bool ShowNativeWindowNamePrompt(
++    BrowserWindowInterface* browser,
++    const std::string& current_name,
++    base::OnceCallback<void(const std::string&)> on_accept);
++
++}  // namespace chrome
++
++#endif  // CHROME_BROWSER_UI_WINDOW_NAME_PROMPT_WINDOW_NAME_PROMPT_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/window_name_prompt/window_name_prompt_mac.mm
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/window_name_prompt/window_name_prompt_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/grit/generated_resources.h"
++#include "ui/base/base_window.h"
++#include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/strings/grit/ui_strings.h"
++
++namespace chrome {
++
++bool ShowNativeWindowNamePrompt(
++    BrowserWindowInterface* browser,
++    const std::string& current_name,
++    base::OnceCallback<void(const std::string&)> on_accept) {
++  ui::BaseWindow* browser_window = browser->GetWindow();
++  NSWindow* parent = browser_window
++                         ? browser_window->GetNativeWindow().GetNativeNSWindow()
++                         : nil;
++  if (!parent || parent.attachedSheet) {
++    return false;
++  }
++
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = l10n_util::GetNSString(IDS_NAME_WINDOW_PROMPT_TITLE);
++  [alert addButtonWithTitle:l10n_util::GetNSString(IDS_APP_OK)];
++  NSButton* cancel =
++      [alert addButtonWithTitle:l10n_util::GetNSString(IDS_APP_CANCEL)];
++  cancel.keyEquivalent = @"\033";
++
++  NSTextField* field =
++      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 220, 22)];
++  field.cell.usesSingleLineMode = YES;
++  field.stringValue = base::SysUTF8ToNSString(current_name);
++  field.accessibilityLabel =
++      l10n_util::GetNSString(IDS_NAME_WINDOW_PROMPT_FIELD_LABEL);
++  alert.accessoryView = field;
++  [alert layout];
++  alert.window.initialFirstResponder = field;
++  [alert.window recalculateKeyViewLoop];
++
++  __block auto accept = std::move(on_accept);
++  [alert beginSheetModalForWindow:parent
++                completionHandler:^(NSModalResponse response) {
++                  if (response == NSAlertFirstButtonReturn) {
++                    NSText* editor = field.currentEditor;
++                    std::move(accept).Run(base::SysNSStringToUTF8(
++                        editor ? editor.string : field.stringValue));
++                  }
++                }];
++  return true;
++}
++
++}  // namespace chrome
