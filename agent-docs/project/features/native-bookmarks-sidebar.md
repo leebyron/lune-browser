@@ -10,3 +10,9 @@
 - Real favicons use their existing slots. The 14 pt fallback globe is centered in both sidebars and the native Bookmarks, Tabs, and History menus. Tab rows show the globe for an empty or default favicon. History rows show it while waiting for a site favicon and keep it when none is available. The built-in New Tab pages supply no site favicon on macOS. [Menu favicon validation](../builds/2026-12-01-menu-favicon-globe.json)
 
 The patch is `patches/helium/ui/native-bookmarks-sidebar-actions.patch` in the macOS component. [Build validation](../builds/2026-12-01-native-bookmarks-sidebar.json)
+
+## Current page bookmark dialog
+
+Command-D opens a native AppKit sheet centered in the initiating browser window. The sheet focuses the current bookmark name and offers the native recent-folder menu. **Remove** uses AppKit’s destructive button style and sits to the left of **Done**. Return saves the name and folder, and Escape dismisses the sheet without applying pending edits. Choose Another Folder opens the full bookmark editor.
+
+[Dialog build validation](../builds/2026-12-01-native-bookmark-dialog.json)
