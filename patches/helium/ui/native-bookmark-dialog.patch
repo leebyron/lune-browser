@@ -1,0 +1,305 @@
+--- a/chrome/browser/ui/bookmarks/recently_used_folders_combo_model.h
++++ b/chrome/browser/ui/bookmarks/recently_used_folders_combo_model.h
+@@ -74,10 +74,10 @@
+   void MaybeChangeParent(const bookmarks::BookmarkNode* node,
+                          size_t selected_index);
+ 
+- private:
+-  // Returns the node at the specified |index|.
++  // Returns the folder at |index|, or null for a heading or command.
+   const bookmarks::BookmarkNode* GetNodeAt(size_t index);
+ 
++ private:
+   struct Item;
+   std::vector<Item> items_;
+ 
+--- a/chrome/browser/ui/views/bookmarks/BUILD.gn
++++ b/chrome/browser/ui/views/bookmarks/BUILD.gn
+@@ -157,6 +157,13 @@
+     "//services/network:network_service",
+     "//skia",
+   ]
++
++  if (is_mac) {
++    sources += [
++      "bookmark_dialog_mac.h",
++      "bookmark_dialog_mac.mm",
++    ]
++  }
+ }
+ 
+ source_set("test_support") {
+--- a/chrome/browser/ui/views/bookmarks/bookmark_bubble_view.cc
++++ b/chrome/browser/ui/views/bookmarks/bookmark_bubble_view.cc
+@@ -77,6 +77,10 @@
+ #include "ui/views/bubble/bubble_dialog_model_host.h"
+ #include "ui/views/controls/styled_label.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/bookmarks/bookmark_dialog_mac.h"
++#endif
++
+ #if !BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/ui/signin/promos/bubble_signin_promo_view.h"
+ #include "chrome/browser/ui/views/bookmarks/bookmark_sign_in_promo_bubble_view.h"
+@@ -452,6 +456,11 @@
+     BrowserWindowInterface* browser,
+     const GURL& url,
+     bool already_bookmarked) {
++#if BUILDFLAG(IS_MAC)
++  if (ShowNativeBookmarkDialog(browser, url, already_bookmarked)) {
++    return;
++  }
++#endif
+   if (bookmark_bubble_) {
+     return;
+   }
+--- /dev/null
++++ b/chrome/browser/ui/views/bookmarks/bookmark_dialog_mac.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BOOKMARKS_BOOKMARK_DIALOG_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_BOOKMARKS_BOOKMARK_DIALOG_MAC_H_
++
++class BrowserWindowInterface;
++class GURL;
++
++// Presents the current page's bookmark prompt as a sheet on |browser|.
++bool ShowNativeBookmarkDialog(BrowserWindowInterface* browser,
++                              const GURL& url,
++                              bool already_bookmarked);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BOOKMARKS_BOOKMARK_DIALOG_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/bookmarks/bookmark_dialog_mac.mm
+@@ -0,0 +1,227 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/bookmarks/bookmark_dialog_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cstdint>
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "base/metrics/user_metrics.h"
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/bookmarks/bookmark_editor.h"
++#include "chrome/browser/ui/bookmarks/recently_used_folders_combo_model.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_utils.h"
++#include "components/bookmarks/common/bookmark_metrics.h"
++#include "components/strings/grit/components_strings.h"
++#include "ui/base/base_window.h"
++#include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace {
++
++constexpr NSInteger kChooseAnotherFolderTag = -1;
++constexpr NSModalResponse kChooseAnotherFolderResponse = 1003;
++
++void FinishBookmarkDialog(base::WeakPtr<BrowserWindowInterface> browser,
++                          int64_t bookmark_id,
++                          NSModalResponse response,
++                          NSTextField* name,
++                          NSPopUpButton* folders) {
++  if (!browser || (response != NSAlertFirstButtonReturn &&
++                   response != NSAlertSecondButtonReturn &&
++                   response != kChooseAnotherFolderResponse)) {
++    return;
++  }
++
++  auto* profile = browser->GetProfile();
++  auto* model = BookmarkModelFactory::GetForBrowserContext(profile);
++  const auto* bookmark = bookmarks::GetBookmarkNodeByID(model, bookmark_id);
++  if (!bookmark) {
++    return;
++  }
++
++  if (response == NSAlertSecondButtonReturn) {
++    base::RecordAction(base::UserMetricsAction("BookmarkBubble_Unstar"));
++    model->Remove(bookmark, bookmarks::metrics::BookmarkEditSource::kUser,
++                  FROM_HERE);
++    return;
++  }
++
++  NSText* editor = name.currentEditor;
++  std::u16string title =
++      base::SysNSStringToUTF16(editor ? editor.string : name.stringValue);
++  if (title != bookmark->GetTitle()) {
++    model->SetTitle(bookmark, title,
++                    bookmarks::metrics::BookmarkEditSource::kUser);
++    base::RecordAction(
++        base::UserMetricsAction("BookmarkBubble_ChangeTitleInBubble"));
++  }
++
++  if (response == kChooseAnotherFolderResponse) {
++    base::RecordAction(
++        base::UserMetricsAction("BookmarkBubble_EditFromCombobox"));
++    BookmarkEditor::Show(browser->GetWindow()->GetNativeWindow(), profile,
++                         BookmarkEditor::EditDetails::EditNode(bookmark),
++                         BookmarkEditor::SHOW_TREE);
++    return;
++  }
++
++  NSInteger folder_id = folders.selectedTag;
++  if (folder_id <= 0) {
++    return;
++  }
++  const auto* folder = bookmarks::GetBookmarkNodeByID(model, folder_id);
++  if (folder && folder->is_folder() && folder != bookmark->parent()) {
++    base::RecordAction(base::UserMetricsAction("BookmarkBubble_ChangeParent"));
++    model->Move(bookmark, folder, folder->children().size());
++  }
++}
++
++}  // namespace
++
++@interface LuneBookmarkFolderAction : NSObject
++@property(nonatomic, weak) NSWindow* sheet;
++- (void)folderChanged:(NSPopUpButton*)sender;
++@end
++
++@implementation LuneBookmarkFolderAction
++@synthesize sheet = _sheet;
++
++- (void)folderChanged:(NSPopUpButton*)sender {
++  if (sender.selectedTag == kChooseAnotherFolderTag) {
++    NSWindow* sheet = self.sheet;
++    [sheet.sheetParent endSheet:sheet returnCode:kChooseAnotherFolderResponse];
++  }
++}
++@end
++
++bool ShowNativeBookmarkDialog(BrowserWindowInterface* browser,
++                              const GURL& url,
++                              bool already_bookmarked) {
++  ui::BaseWindow* window = browser->GetWindow();
++  NSWindow* parent =
++      window ? window->GetNativeWindow().GetNativeNSWindow() : nil;
++  if (!parent) {
++    return false;
++  }
++  if (parent.attachedSheet) {
++    return true;
++  }
++
++  auto* model =
++      BookmarkModelFactory::GetForBrowserContext(browser->GetProfile());
++  const auto* bookmark = model->GetMostRecentlyAddedUserNodeForURL(url);
++  if (!bookmark) {
++    return true;
++  }
++  const int64_t bookmark_id = bookmark->id();
++
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = l10n_util::GetNSString(
++      already_bookmarked ? IDS_BOOKMARK_BUBBLE_PAGE_BOOKMARK
++                         : IDS_BOOKMARK_BUBBLE_PAGE_BOOKMARKED);
++  [alert addButtonWithTitle:l10n_util::GetNSString(IDS_DONE)];
++  NSString* remove_title =
++      l10n_util::GetNSString(IDS_BOOKMARK_BUBBLE_REMOVE_BOOKMARK);
++  NSButton* remove = [alert addButtonWithTitle:remove_title];
++  remove.hasDestructiveAction = YES;
++
++  NSString* name_label = l10n_util::GetNSString(IDS_BOOKMARK_BUBBLE_NAME_LABEL);
++  NSString* folder_label =
++      l10n_util::GetNSString(IDS_BOOKMARK_BUBBLE_FOLDER_LABEL);
++  NSTextField* name = [NSTextField
++      textFieldWithString:base::SysUTF16ToNSString(bookmark->GetTitle())];
++  name.cell.usesSingleLineMode = YES;
++  name.accessibilityLabel =
++      l10n_util::GetNSString(IDS_BOOKMARK_AX_BUBBLE_NAME_LABEL);
++
++  NSPopUpButton* folders =
++      [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++  folders.accessibilityLabel = folder_label;
++  folders.menu.autoenablesItems = NO;
++
++  RecentlyUsedFoldersComboModel recent(model, bookmark);
++  for (size_t index = 0; index < recent.GetItemCount(); ++index) {
++    if (recent.IsItemSeparatorAt(index)) {
++      [folders.menu addItem:NSMenuItem.separatorItem];
++      continue;
++    }
++    NSString* title = base::SysUTF16ToNSString(recent.GetItemAt(index));
++    NSMenuItem* item =
++        [[NSMenuItem alloc] initWithTitle:title
++                                 action:nullptr
++                          keyEquivalent:@""];
++    if (const auto* folder = recent.GetNodeAt(index)) {
++      item.tag = folder->id();
++    } else if (recent.IsItemTitleAt(index)) {
++      item.enabled = NO;
++    } else {
++      item.tag = kChooseAnotherFolderTag;
++    }
++    [folders.menu addItem:item];
++  }
++  [folders selectItemWithTag:bookmark->parent()->id()];
++
++  NSStackView* form = [NSStackView stackViewWithViews:@[
++    [NSTextField labelWithString:name_label], name,
++    [NSTextField labelWithString:folder_label], folders
++  ]];
++  form.orientation = NSUserInterfaceLayoutOrientationVertical;
++  form.alignment = NSLayoutAttributeLeading;
++  form.spacing = 4;
++  [form setCustomSpacing:12 afterView:name];
++  // Align the form with the native button row at the standard alert width.
++  [name.widthAnchor constraintEqualToConstant:228].active = YES;
++  [folders.widthAnchor constraintEqualToAnchor:name.widthAnchor].active = YES;
++  [form setFrameSize:form.fittingSize];
++  alert.accessoryView = form;
++  [alert layout];
++
++  NSWindow* sheet = alert.window;
++  sheet.initialFirstResponder = name;
++  [sheet recalculateKeyViewLoop];
++  LuneBookmarkFolderAction* folder_action =
++      [[LuneBookmarkFolderAction alloc] init];
++  folder_action.sheet = sheet;
++  folders.target = folder_action;
++  folders.action = @selector(folderChanged:);
++
++  // With no Cancel button, keep Escape scoped to this sheet.
++  NSEvent* (^handle_escape)(NSEvent*) = ^NSEvent*(NSEvent* event) {
++    NSWindow* dialog = folder_action.sheet;
++    if (!dialog || event.window != dialog ||
++        ![event.charactersIgnoringModifiers isEqualToString:@"\033"]) {
++      return event;
++    }
++    // Let the field editor dismiss an active text composition first.
++    NSResponder* responder = dialog.firstResponder;
++    if ([responder isKindOfClass:NSTextView.class] &&
++        [(NSTextView*)responder hasMarkedText]) {
++      return event;
++    }
++    [dialog.sheetParent endSheet:dialog returnCode:NSModalResponseCancel];
++    return nil;
++  };
++  id escape_monitor =
++      [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++                                            handler:handle_escape];
++
++  auto weak_browser = browser->GetWeakPtr();
++  [alert beginSheetModalForWindow:parent
++                completionHandler:^(NSModalResponse response) {
++                  [NSEvent removeMonitor:escape_monitor];
++                  folder_action.sheet = nil;
++                  FinishBookmarkDialog(weak_browser, bookmark_id, response,
++                                       name, folders);
++                }];
++  return true;
++}
