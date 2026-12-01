@@ -24,16 +24,18 @@ end = source.index('\ngfx::ImageSkia NativeUBlockToolbarIcon(', start)
 artwork_size = header.index('inline constexpr int kNativeToolbarArtworkSize')
 render_start = source.rindex('gfx::ImageSkia RenderToolbarSymbol(')
 render_start = source.rindex('namespace {', 0, render_start)
-render_end = source.index('\n}  // namespace helium', render_start)
+render_function = source.index('gfx::ImageSkia NativeToolbarSymbolForName(', render_start)
+render_end = source.index('\n}', render_function) + 2
+symbol_decl = header.index('gfx::ImageSkia NativeToolbarSymbolForName(')
 symbol = (header[artwork_size:header.index('\n', artwork_size)] + '\n' +
-          'gfx::ImageSkia NativeToolbarSymbolForName(const char*, int, SkColor, int = 16);\n' +
+          header[symbol_decl:header.index(';', symbol_decl) + 1] + '\n' +
           source[start:end] + '\n' + source[render_start:render_end])
 symbol_constants = (args.source / 'chrome/browser/ui/helium/helium_command_symbols.h').read_text()
 symbol_constants += '\nnamespace command_symbols = helium::command_symbols;\n'
 action_source = (root / 'native_frame_materials.cc').read_text()
 start = action_source.index('const char* NativeToolbarSymbolNameForAction(')
-end = action_source.index('\nbool IsFloatingToolbarControl(', start)
-action_symbols = ('enum { kActionDevTools, kActionTaskManager, '
+end = action_source.index('\n}', start) + 2
+action_symbols = ('enum { kActionDevTools, kActionTaskManager, kActionSidePanelShowBookmarks, '
                   'kActionSidePanelShowCustomizeChrome, '
                   'kActionSidePanelShowCustomizeChromeToolbar };\n' +
                   action_source[start:end])
@@ -42,7 +44,7 @@ start = frame.index('constexpr CGFloat kToolbarHoverDiameter')
 end = frame.index('\n}  // namespace', start)
 highlight_helpers = frame[start:end] + '\n'
 start = frame.index('@interface HeliumGlassToolbarButton')
-end = frame.index('\n@end', frame.index('@implementation HeliumGlassToolbarButton', start))
+end = frame.index('\n@end', frame.index('@implementation HeliumSemanticToolbarButton', start))
 glass_button = frame[start:end + len('\n@end')] + '\n'
 start = frame.index('@interface HeliumHeaderSymbolButton')
 end = frame.index('\n@end', frame.index('@implementation HeliumHeaderSymbolButton', start))
@@ -329,6 +331,7 @@ int main() {
   assert([NSImage imageWithSystemSymbolName:@"play.circle"
       accessibilityDescription:nil]);
   for (auto [action, name] : {
+       std::pair{kActionSidePanelShowBookmarks, command_symbols::kBookmarks},
        std::pair{kActionDevTools, command_symbols::kDeveloperTools},
        std::pair{kActionTaskManager, command_symbols::kTaskManager},
        std::pair{kActionSidePanelShowCustomizeChrome, command_symbols::kCustomizeAppearance},
