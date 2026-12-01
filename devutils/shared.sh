@@ -21,6 +21,8 @@ helium_resources() {
   render_sf_symbols "$_src_dir/components/helium_onboarding/src/assets" checkmark.rectangle.stack
   render_sf_symbols "$_src_dir/chrome/browser/resources/side_panel/customize_chrome/icons" \
     circle.lefthalf.filled finder moon paintpalette sun.max
+  render_sf_symbols "$_src_dir/chrome/browser/resources/side_panel/bookmarks/images/symbols" \
+    bag chevron.left chevron.right folder
 }
 
 render_sf_symbols() {
