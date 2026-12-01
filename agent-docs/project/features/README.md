@@ -38,6 +38,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Automatic Picture-in-Picture](automatic-picture-in-picture.md)
 - [Edge-to-edge macOS frame](edge-to-edge-frame.md)
 - [Native window close controls](native-window-close.md)
+- [Reopen closed browser windows](window-recovery.md)
 - [Content pane shadow](content-pane-shadow.md)
 - [Native chrome appearance](chrome-appearance.md)
 - [Settings row layout](settings-row-layout.md)
