@@ -1,0 +1,85 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -14,6 +14,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/history/history_service_factory.h"
+@@ -189,6 +190,7 @@
+   namespace closed = sessions::tab_restore;
+   std::vector<HeliumCommandBarItem> items;
+   const auto now = base::Time::Now();
++  const auto earliest = now - base::Hours(24);
+   auto add_tab = [&](const closed::Tab& tab, base::Time closed_at) {
+     if (tab.navigations.empty()) {
+       return;
+@@ -205,14 +207,16 @@
+       return;
+     }
+     item.score = query.Score(item, group);
+-    if (!closed_at.is_null()) {
+-      AppendTabDetails(item, ui::TimeFormat::Simple(
+-                                 ui::TimeFormat::FORMAT_ELAPSED,
+-                                 ui::TimeFormat::LENGTH_SHORT, now - closed_at));
+-    }
++    AppendTabDetails(item, ui::TimeFormat::Simple(
++                               ui::TimeFormat::FORMAT_ELAPSED,
++                               ui::TimeFormat::LENGTH_SHORT, now - closed_at));
+     items.push_back(std::move(item));
+   };
+   for (const auto& entry : restore->entries()) {
++    if (entry->timestamp.is_null() || entry->timestamp < earliest ||
++        entry->timestamp > now) {
++      continue;
++    }
+     const std::vector<std::unique_ptr<closed::Tab>>* tabs = nullptr;
+     switch (entry->type) {
+       case closed::TAB:
+@@ -237,6 +241,18 @@
+   return items;
+ }
+ 
++void RemoveClosedTabsWithOpenMatches(
++    std::vector<HeliumCommandBarItem>& closed,
++    const std::vector<HeliumCommandBarItem>& items) {
++  std::erase_if(closed, [&](const auto& tab) {
++    return std::ranges::any_of(items, [&](const auto& item) {
++      return (item.type == HeliumCommandBarItem::Type::kTab ||
++              item.type == HeliumCommandBarItem::Type::kOpenTab) &&
++             item.url == tab.url;
++    });
++  });
++}
++
+ void AppendRecentlyClosedTabs(std::vector<HeliumCommandBarItem>& items,
+                               BrowserWindowInterface* browser,
+                               const std::u16string& query) {
+@@ -245,14 +261,15 @@
+   }
+   auto closed = RecentlyClosedTabsForQuery(browser->GetProfile(),
+                                            TabTextSearch(query));
+-  // A matching restore entry is preferable to reopening the same URL from
+-  // browsing history, which would discard the tab's session.
++  // A recent restore entry suppresses history even if an open tab also
++  // matches its URL. An open tab alone can coexist with history.
+   std::erase_if(items, [&](const auto& item) {
+     return item.type == HeliumCommandBarItem::Type::kHistory &&
+            std::ranges::any_of(closed, [&](const auto& tab) {
+              return tab.url == item.url;
+            });
+   });
++  RemoveClosedTabsWithOpenMatches(closed, items);
+   items.insert(items.end(), std::make_move_iterator(closed.begin()),
+                std::make_move_iterator(closed.end()));
+ }
+@@ -713,6 +730,7 @@
+   }
+ 
+   auto recently_closed = RecentlyClosedTabsForQuery(profile, query);
++  RemoveClosedTabsWithOpenMatches(recently_closed, items);
+   // The first five rows include recently closed matches even when open
+   // tabs alone could fill the viewport. The full list remains scrollable.
+   constexpr size_t kOpenTabsBeforeRecents = 3;
