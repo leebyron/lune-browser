@@ -1,0 +1,128 @@
+--- source.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ source/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -5574,7 +5574,7 @@
+     }
+   }
+   gfx::Rect side = browser_view->GetFloatingSidebarBounds();
+-  if (browser_view->IsZenModeSideChromePinned()) {
++  if (browser_view->IsZenModeSideChromePinnedForLayout()) {
+     if (auto* sidebar = browser_view->GetSidebarView();
+         sidebar && sidebar->GetVisible()) {
+       side = views::View::ConvertRectToTarget(sidebar, browser_view,
+@@ -5783,9 +5783,7 @@
+   const bool eligible = HasFloatingAddressBar();
+   const CGFloat side_reveal = view->IsVerticalTabStripRightAligned()
+                                   ? 0
+-                                  : (view->IsZenModeSideChromePinned()
+-                                         ? 1
+-                                         : view->GetSideChromeRevealRatio());
++                                  : view->GetSideChromeRevealRatio();
+   auto* host = static_cast<views::NativeViewHost*>(
+       floating_window_controls_host_.view());
+   if (!eligible) {
+@@ -6526,15 +6524,16 @@
+   if (sidebar && sidebar->header_view()) {
+     sidebar->header_view()->UpdateFloatingHeaderLayout();
+   }
++  const bool pinned = view->IsZenModeSideChromePinnedForLayout();
+   auto* input =
+       static_cast<views::NativeViewHost*>(pinned_sidebar_input_host_.view());
+   if (input) {
+-    input->SetVisible(eligible && view->IsZenModeSideChromePinned());
++    input->SetVisible(eligible && pinned);
+   }
+   auto* divider =
+       static_cast<views::NativeViewHost*>(pinned_sidebar_divider_host_.view());
+   if (divider) {
+-    divider->SetVisible(eligible && view->IsZenModeSideChromePinned());
++    divider->SetVisible(eligible && pinned);
+   }
+   auto* background = static_cast<views::NativeViewHost*>(
+       floating_sidebar_material_host_.view());
+@@ -6555,7 +6554,7 @@
+     }
+     return;
+   }
+-  const bool detached = !view->IsZenModeSideChromePinned();
++  const bool detached = !pinned;
+   const bool right = view->IsVerticalTabStripRightAligned();
+   const int top_offset = TopUIFullscreenYOffset();
+   const bool show_toggle = view->GetProfile()->GetPrefs()->GetBoolean(
+--- source.orig/chrome/browser/ui/views/frame/browser_view.cc
++++ source/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1796,7 +1796,7 @@
+ }
+ 
+ gfx::Rect BrowserView::GetFloatingSidebarBounds() const {
+-  if (!ShouldDrawVerticalTabStrip() || IsZenModeSideChromePinned() ||
++  if (!ShouldDrawVerticalTabStrip() || IsZenModeSideChromePinnedForLayout() ||
+       !vertical_tab_strip_region_view_ ||
+       !vertical_tab_strip_region_view_->GetVisible()) {
+     return {};
+@@ -1839,6 +1839,15 @@
+              prefs::kHeliumZenModeSidebarPinned);
+ }
+ 
++bool BrowserView::IsZenModeSideChromePinnedForLayout() const {
++  // The native sidebar uses its floating surface until the shared reveal
++  // animation finishes, then attaches to the page at its final position.
++  const auto* frame = GetFrameView();
++  return IsZenModeSideChromePinned() &&
++         (!frame || !frame->HasFloatingAddressBar() ||
++          GetSideChromeRevealRatio() == 1.0f);
++}
++
+ bool BrowserView::IsZenModeTopChromePinned() const {
+ #if BUILDFLAG(IS_MAC)
+   if (fullscreen_utils::IsInContentFullscreen(browser())) {
+@@ -2055,15 +2064,26 @@
+   }
+ 
+   UpdateZenModeTabStripCollapse();
++  const auto* frame = GetFrameView();
++  const bool animate = frame && frame->HasFloatingAddressBar() &&
++                       ShouldDrawVerticalTabStrip();
+   if (IsZenModeSideChromePinned()) {
+-    zen_side_chrome_animation_.Reset(1);
++    if (animate) {
++      zen_side_chrome_animation_.Show();
++    } else {
++      zen_side_chrome_animation_.Reset(1);
++    }
+   } else {
+-    // Unpinning hides the sidebar right away unless the cursor is over it.
++    // Keep the unpinned sidebar revealed if the pointer is already over it.
+     gfx::Point cursor;
+     if (!GetCursorLocationInBrowserView(&cursor) ||
+         (!IsPointInZenSideTrigger(cursor) &&
+          !IsPointInZenSideChromeBounds(cursor))) {
+-      zen_side_chrome_animation_.Reset(0);
++      if (animate) {
++        zen_side_chrome_animation_.Hide();
++      } else {
++        zen_side_chrome_animation_.Reset(0);
++      }
+     }
+     UpdateZenModeRevealFromCursor();
+   }
+--- source.orig/chrome/browser/ui/views/frame/browser_view.h
++++ source/chrome/browser/ui/views/frame/browser_view.h
+@@ -477,6 +477,7 @@
+   float GetTopChromeRevealRatio() const;
+   float GetSideChromeRevealRatio() const;
+   bool IsZenModeSideChromePinned() const;
++  bool IsZenModeSideChromePinnedForLayout() const;
+   bool IsZenModeTopChromePinned() const;
+   bool IsVerticalAddressBarInSidebar() const;
+   static views::BubbleBorder::Arrow GetSidebarBubbleArrow(
+--- source.orig/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
++++ source/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
+@@ -302,7 +302,7 @@
+ }
+ 
+ bool BrowserViewLayoutDelegateImpl::IsZenModeSideChromePinned() const {
+-  return browser_view_->IsZenModeSideChromePinned();
++  return browser_view_->IsZenModeSideChromePinnedForLayout();
+ }
+ 
+ int BrowserViewLayoutDelegateImpl::GetExtraInfobarOffset() const {
