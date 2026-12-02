@@ -1,0 +1,200 @@
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -127,42 +127,28 @@
+ class DownloadPopoverDelegate : public views::BubbleDialogDelegate {
+  public:
+   DownloadPopoverDelegate(const views::BubbleAnchor& anchor,
+-                          views::BubbleBorder::Arrow arrow,
+                           gfx::NativeView browser_view,
+-                          bool reveal_top,
+-                          bool can_use_popover)
+-      : BubbleDialogDelegate(anchor, arrow, views::BubbleBorder::DIALOG_SHADOW,
++                          bool reveal_top)
++      : BubbleDialogDelegate(anchor, views::BubbleBorder::NONE,
++                             views::BubbleBorder::DIALOG_SHADOW,
+                              /*autosize=*/true),
+         browser_view_(browser_view),
+         anchor_rect_(anchor.GetAnchorRect()),
+-        reveal_top_(reveal_top),
+-        can_use_popover_(can_use_popover) {}
+-
+-  bool uses_native_popover() const { return uses_native_popover_; }
++        reveal_top_(reveal_top) {
++    SetBackgroundColor(SK_ColorTRANSPARENT);
++    set_close_on_deactivate(false);
++  }
+ 
+   void OnBeforeBubbleWidgetInit(views::Widget::InitParams* params,
+                                 views::Widget* widget) const override {
+-    if (!can_use_popover_) {
+-      return;
+-    }
+-    auto* native_widget = BrowserView::CreateDownloadsPopover(
++    params->native_widget = BrowserView::CreateDownloadsPopover(
+         widget, browser_view_, anchor_rect_, reveal_top_);
+-    if (native_widget) {
+-      params->native_widget = native_widget;
+-      auto* bubble = params->delegate->AsBubbleDialogDelegate();
+-      bubble->SetArrow(views::BubbleBorder::NONE);
+-      bubble->SetBackgroundColor(SK_ColorTRANSPARENT);
+-      bubble->set_close_on_deactivate(false);
+-      uses_native_popover_ = true;
+-    }
+   }
+ 
+  private:
+   const gfx::NativeView browser_view_;
+   const gfx::Rect anchor_rect_;
+   const bool reveal_top_;
+-  const bool can_use_popover_;
+-  mutable bool uses_native_popover_ = false;
+ };
+ #endif
+ 
+@@ -612,11 +598,13 @@
+ }
+ 
+ void DownloadToolbarUIController::InvokeUI() {
+-  if (uses_native_popover_ && IsShowingDetails()) {
++#if BUILDFLAG(IS_MAC)
++  if (IsShowingDetails()) {
+     CloseDialog(views::Widget::ClosedReason::kCloseButtonClicked);
+     controller_->OnButtonPressed();
+     return;
+   }
++#endif
+   if (!bubble_delegate_ && !bubble_controller_->GetMainView().empty()) {
+     button_click_time_ = base::TimeTicks::Now();
+     ShowBubble(DownloadBubbleMode::kComplete);
+@@ -771,7 +759,7 @@
+   pending_bubble_ = false;
+   // The bubble should not show if the button doesn't exist since it would have
+   // nothing to anchor to.
+-  if (!anchor.has_value()) {
++  if (!browser_view_ || !anchor.has_value() || anchor->IsNull()) {
+     return;
+   }
+   std::vector<DownloadUIModel::DownloadUIModelPtr> primary_view_models =
+@@ -789,20 +777,15 @@
+           ImmersiveModeController::ANIMATE_REVEAL_YES);
+     }
+   }
+-  const views::BubbleBorder::Arrow arrow =
+-      BrowserView::GetSidebarBubbleArrow(anchor.value());
+ #if BUILDFLAG(IS_MAC)
+   const bool reveal_top = !browser_view_->IsVerticalAddressBarInSidebar() ||
+                           helium::IsFloatingToolbarControl(anchor->GetIfView());
+-  auto* contents = browser_view_->GetActiveWebContents();
+   auto bubble_delegate = std::make_unique<DownloadPopoverDelegate>(
+-      anchor.value(), arrow, browser_view_->GetWidget()->GetNativeView(),
+-      reveal_top, primary_view_mode_ == DownloadBubbleMode::kComplete ||
+-          (browser_view_->GetWidget()->IsActive() &&
+-           (!contents || !contents->IsShowingContextMenu())));
++      *anchor, browser_view_->GetWidget()->GetNativeView(), reveal_top);
+ #else
+   auto bubble_delegate = std::make_unique<views::BubbleDialogDelegate>(
+-      anchor.value(), arrow, views::BubbleBorder::DIALOG_SHADOW,
++      *anchor, BrowserView::GetSidebarBubbleArrow(*anchor),
++      views::BubbleBorder::DIALOG_SHADOW,
+       /*autosize=*/true);
+ #endif
+   bubble_delegate->SetOwnedByWidget(
+@@ -835,10 +818,6 @@
+           std::move(bubble_delegate),
+           views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+   CHECK(bubble_widget);
+-#if BUILDFLAG(IS_MAC)
+-  uses_native_popover_ = static_cast<DownloadPopoverDelegate*>(bubble_delegate_)
+-                             ->uses_native_popover();
+-#endif
+ 
+   if (primary_view_mode_ != DownloadBubbleMode::kPartial &&
+       !button_click_time_.is_null()) {
+@@ -861,21 +840,24 @@
+   }
+ 
+   CloseAutofillPopup();
+-  if (ShouldShowBubbleAsInactive()) {
+-    CHECK(anchor.has_value());
++  const bool show_inactive = ShouldShowBubbleAsInactive();
++  if (show_inactive) {
+     bubble_widget->ShowInactive();
+-    bubble_widget->GetRootView()->GetViewAccessibility().AnnounceText(
+-        l10n_util::GetStringUTF16(IDS_SHOW_BUBBLE_INACTIVE_DESCRIPTION));
+   } else {
+     bubble_widget->Show();
+   }
++  // The native host can close synchronously if its anchor can't be presented.
+   if (!bubble_delegate_) {
+     return;
+   }
+-  if (!uses_native_popover_) {
+-    bubble_closer_ = std::make_unique<BubbleCloser>(
+-        anchor.value(), bubble_widget, weak_factory_.GetWeakPtr());
++  if (show_inactive) {
++    bubble_widget->GetRootView()->GetViewAccessibility().AnnounceText(
++        l10n_util::GetStringUTF16(IDS_SHOW_BUBBLE_INACTIVE_DESCRIPTION));
+   }
++#if !BUILDFLAG(IS_MAC)
++  bubble_closer_ = std::make_unique<BubbleCloser>(
++      *anchor, bubble_widget, weak_factory_.GetWeakPtr());
++#endif
+ 
+   action_item_->SetIsShowingBubble(true);
+ 
+@@ -898,7 +880,6 @@
+   immersive_revealed_lock_.reset();
+   bubble_delegate_ = nullptr;
+   bubble_contents_ = nullptr;
+-  uses_native_popover_ = false;
+   bubble_closer_.reset();
+   UpdateIconDormant();
+   action_item_->SetIsShowingBubble(false);
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -245,7 +245,6 @@
+   // Set when a bubble is going to be created, i.e. `bubble_delegate_`
+   // will likely be non-null soon if this is true.
+   bool pending_bubble_ = false;
+-  bool uses_native_popover_ = false;
+ 
+   // Security page content to show when the bubble finishes being created.
+   std::optional<offline_items_collection::ContentId> pending_security_content_;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3141,7 +3141,19 @@
+             const gfx::Rect&) override {
+     NSView* anchor = anchor_;
+     NSView* positioning_view = anchor_rect_ ? anchor : anchor.superview;
+-    if (!positioning_view.window || anchor.hiddenOrHasHiddenAncestor) {
++    NSWindow* positioning_window = positioning_view.window;
++    if (!positioning_window || anchor.hiddenOrHasHiddenAncestor ||
++        (anchor_rect_ && anchor_rect_->IsEmpty())) {
++      GetWidget()->Close();
++      return;
++    }
++    // The main window can temporarily be off the active Space while leaving
++    // fullscreen. Let AppKit position deferred downloads during that transition.
++    if (show_state == ui::mojom::WindowShowState::kInactive &&
++        (!NSApp.isActive || !positioning_window.isVisible ||
++         positioning_window.isMiniaturized ||
++         (!positioning_window.isMainWindow &&
++          !positioning_window.onActiveSpace))) {
+       GetWidget()->Close();
+       return;
+     }
+@@ -3438,13 +3450,8 @@
+     gfx::NativeView browser_view,
+     const gfx::Rect& anchor_rect,
+     bool reveal_top) {
+-  NSView* positioning_view = browser_view.GetNativeNSView();
+-  if (!positioning_view.window || positioning_view.hiddenOrHasHiddenAncestor ||
+-      anchor_rect.IsEmpty()) {
+-    return nullptr;
+-  }
+   return new ToolbarPopoverWidget(
+-      widget, positioning_view, anchor_rect, reveal_top,
++      widget, browser_view.GetNativeNSView(), anchor_rect, reveal_top,
+       base::BindRepeating(ConfigureTransparentPopoverText));
+ }
+ 
