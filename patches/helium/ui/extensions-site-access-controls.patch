@@ -1,0 +1,1203 @@
+--- src.orig/chrome/browser/extensions/extension_context_menu_model.cc
++++ src/chrome/browser/extensions/extension_context_menu_model.cc
+@@ -1013,22 +1013,12 @@
+     }
+   }
+ 
++#if !BUILDFLAG(IS_MAC)
+   if (can_show_icon_in_toolbar &&
+       source_ == ContextMenuSource::kToolbarAction) {
+-    int visibility_string_id =
+-        GetVisibilityStringId(profile_, extension, is_pinned_);
+-    CHECK_NE(-1, visibility_string_id, base::NotFatalUntil::M161);
+-    AddItemWithStringId(TOGGLE_VISIBILITY, visibility_string_id);
+-    if (IsExtensionForcePinned(*extension, profile_)) {
+-      size_t toggle_visibility_index =
+-          GetIndexOfCommandId(TOGGLE_VISIBILITY).value();
+-      SetIcon(toggle_visibility_index, ui::ImageModel::FromVectorIcon(
+-                                           features::IsRoundedIconsEnabled()
+-                                               ? vector_icons::kDomainIcon
+-                                               : vector_icons::kBusinessOldIcon,
+-                                           ui::kColorIcon, 16));
+-    }
++    AddPinItem(*extension);
+   }
++#endif
+ 
+   AddSidePanelEntryIfPresent(*extension);
+ 
+@@ -1044,6 +1034,28 @@
+     AddSeparator(ui::NORMAL_SEPARATOR);
+     AddItemWithStringId(INSPECT_POPUP, IDS_EXTENSION_ACTION_INSPECT_POPUP);
+   }
++
++#if BUILDFLAG(IS_MAC)
++  if (can_show_icon_in_toolbar) {
++    AddSeparator(ui::NORMAL_SEPARATOR);
++    AddPinItem(*extension);
++  }
++#endif
++}
++
++void ExtensionContextMenuModel::AddPinItem(const Extension& extension) {
++  int visibility_string_id =
++      GetVisibilityStringId(profile_, &extension, is_pinned_);
++  CHECK_NE(-1, visibility_string_id, base::NotFatalUntil::M161);
++  AddItemWithStringId(TOGGLE_VISIBILITY, visibility_string_id);
++  if (IsExtensionForcePinned(extension, profile_)) {
++    size_t index = GetIndexOfCommandId(TOGGLE_VISIBILITY).value();
++    SetIcon(index,
++            ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
++                                               ? vector_icons::kDomainIcon
++                                               : vector_icons::kBusinessOldIcon,
++                                           ui::kColorIcon, 16));
++  }
+ }
+ 
+ void ExtensionContextMenuModel::AddSidePanelEntryIfPresent(
+@@ -1101,6 +1113,15 @@
+                                          true);  // is_action_menu
+ }
+ 
++// static
++bool ExtensionContextMenuModel::CanConfigurePageAccess(
++    const Extension& extension,
++    const GURL& url,
++    Profile* profile) {
++  return PermissionsManager::Get(profile)->CanUserSelectSiteAccess(
++      extension, url, PermissionsManager::UserSiteAccess::kOnClick);
++}
++
+ void ExtensionContextMenuModel::CreatePageAccessItems(
+     const Extension* extension,
+     content::WebContents* web_contents) {
+@@ -1109,12 +1130,9 @@
+         base::NotFatalUntil::M161);
+ 
+   const GURL& url = web_contents->GetLastCommittedURL();
+-  auto* permissions_manager = PermissionsManager::Get(profile_);
+-
+   // The extension wants site access but can't run on the page if it does
+   // not have at least "on click" access.
+-  if (!permissions_manager->CanUserSelectSiteAccess(
+-          *extension, url, PermissionsManager::UserSiteAccess::kOnClick)) {
++  if (!CanConfigurePageAccess(*extension, url, profile_)) {
+     AddItemWithStringId(PAGE_ACCESS_CANT_ACCESS,
+                         IDS_EXTENSIONS_CONTEXT_MENU_CANT_ACCESS_PAGE);
+     return;
+--- src.orig/chrome/browser/extensions/extension_context_menu_model.h
++++ src/chrome/browser/extensions/extension_context_menu_model.h
+@@ -145,6 +145,11 @@
+ 
+   ~ExtensionContextMenuModel() override;
+ 
++  // Whether the page-access submenu can offer settings for this site.
++  static bool CanConfigurePageAccess(const Extension& extension,
++                                     const GURL& url,
++                                     Profile* profile);
++
+   // SimpleMenuModel::Delegate:
+   bool IsCommandIdChecked(int command_id) const override;
+   bool IsCommandIdVisible(int command_id) const override;
+@@ -162,6 +167,8 @@
+ 
+   void InitMenu(const Extension* extension, bool can_show_icon_in_toolbar);
+ 
++  void AddPinItem(const Extension& extension);
++
+   // Constructs the menu when `kExtensionsMenuAccessControl` is enabled.
+   void InitMenuWithFeature(const Extension* extension,
+                            bool can_show_icon_in_toolbar);
+--- src.orig/chrome/browser/ui/views/extensions/BUILD.gn
++++ src/chrome/browser/ui/views/extensions/BUILD.gn
+@@ -210,6 +210,13 @@
+     "//ui/gfx",
+     "//ui/strings:ui_strings",
+   ]
++  if (is_mac) {
++    deps += [
++      "//chrome/browser/ui/views/helium:native_frame_materials",
++      "//content/public/browser",
++      "//extensions/browser",
++    ]
++  }
+ }
+ 
+ source_set("test_support") {
+@@ -702,6 +709,9 @@
+     "//ui/color:color_headers",
+     "//ui/gfx/geometry",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/helium:native_frame_materials" ]
++  }
+ }
+ 
+ source_set("extension_action_delegate_desktop") {
+--- src.orig/chrome/browser/ui/views/extensions/extension_context_menu_controller.cc
++++ src/chrome/browser/ui/views/extensions/extension_context_menu_controller.cc
+@@ -10,6 +10,7 @@
+ #include "chrome/browser/extensions/extension_context_menu_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "ui/base/models/menu_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom-forward.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/menu_button_controller.h"
+@@ -35,6 +36,10 @@
+     views::View* source,
+     const gfx::Point& point,
+     ui::mojom::MenuSourceType source_type) {
++  if (IsMenuRunning()) {
++    return;
++  }
++
+   ui::MenuModel* menu_model =
+       action_model_->GetContextMenu(context_menu_source_);
+ 
+@@ -43,22 +48,12 @@
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  RunNativeMenu(menu_model, source, point, source_type, /*fixed_anchor=*/false);
++#else
+   int run_types =
+       views::MenuRunner::HAS_MNEMONICS | views::MenuRunner::CONTEXT_MENU;
+-
+   views::Widget* const parent = source->GetWidget();
+-
+-#if BUILDFLAG(IS_MAC)
+-  // A model-backed context menu uses AppKit's NSMenu runner on macOS.
+-  menu_runner_ = std::make_unique<views::MenuRunner>(
+-      menu_model, run_types,
+-      base::BindRepeating(&ExtensionContextMenuController::OnMenuClosed,
+-                          base::Unretained(this)));
+-  chrome_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(parent);
+-  observer_->OnContextMenuShown();
+-  menu_runner_->RunMenuAt(parent, nullptr, gfx::Rect(point, gfx::Size(1, 1)),
+-                          views::MenuAnchorPosition::kTopLeft, source_type);
+-#else
+   // Unretained() is safe here as ToolbarActionView will always outlive the
+   // menu. Any action that would lead to the deletion of |this| first triggers
+   // the closing of the menu through lost capture.
+@@ -82,6 +77,53 @@
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void ExtensionContextMenuController::ShowSiteAccessMenu(
++    views::View* source,
++    ui::mojom::MenuSourceType source_type) {
++  if (IsMenuRunning()) {
++    return;
++  }
++
++  ui::MenuModel* menu_model =
++      action_model_->GetContextMenu(context_menu_source_);
++  size_t index = 0;
++  if (!menu_model ||
++      !ui::MenuModel::GetModelAndIndexForCommandId(
++          extensions::ExtensionContextMenuModel::PAGE_ACCESS_SUBMENU,
++          &menu_model, &index)) {
++    return;
++  }
++
++  RunNativeMenu(menu_model->GetSubmenuModelAt(index), source,
++                source->GetBoundsInScreen().bottom_left(), source_type,
++                /*fixed_anchor=*/true);
++}
++
++void ExtensionContextMenuController::RunNativeMenu(
++    ui::MenuModel* menu_model,
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type,
++    bool fixed_anchor) {
++  // CONTEXT_MENU selects AppKit for a model-backed menu.
++  int run_types =
++      views::MenuRunner::HAS_MNEMONICS | views::MenuRunner::CONTEXT_MENU;
++  if (fixed_anchor) {
++    run_types |= views::MenuRunner::FIXED_ANCHOR;
++  }
++  auto* parent = source->GetWidget();
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model, run_types,
++      base::BindRepeating(&ExtensionContextMenuController::OnMenuClosed,
++                          base::Unretained(this)));
++  chrome_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(parent);
++  observer_->OnContextMenuShown();
++  menu_runner_->RunMenuAt(parent, nullptr, gfx::Rect(point, gfx::Size(1, 1)),
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++}
++#endif
++
+ bool ExtensionContextMenuController::IsMenuRunning() const {
+   return menu_runner_ && menu_runner_->IsRunning();
+ }
+--- src.orig/chrome/browser/ui/views/extensions/extension_context_menu_controller.h
++++ src/chrome/browser/ui/views/extensions/extension_context_menu_controller.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "chrome/browser/extensions/extension_context_menu_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom-forward.h"
+ #include "ui/views/context_menu_controller.h"
+@@ -53,9 +54,22 @@
+       const gfx::Point& point,
+       ui::mojom::MenuSourceType source_type) override;
+ 
++#if BUILDFLAG(IS_MAC)
++  void ShowSiteAccessMenu(views::View* source,
++                          ui::mojom::MenuSourceType source_type);
++#endif
++
+   bool IsMenuRunning() const;
+ 
+  private:
++#if BUILDFLAG(IS_MAC)
++  void RunNativeMenu(ui::MenuModel* menu_model,
++                     views::View* source,
++                     const gfx::Point& point,
++                     ui::mojom::MenuSourceType source_type,
++                     bool fixed_anchor);
++#endif
++
+   // Callback for MenuModelAdapter.
+   void OnMenuClosed();
+ 
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_item_browsertest.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_item_browsertest.cc
+@@ -11,8 +11,10 @@
+ #include "chrome/browser/ui/views/extensions/extensions_menu_item_view.h"
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_browsertest.h"
+ #include "chrome/browser/ui/views/native_widget_factory.h"
++#include "chrome/grit/generated_resources.h"
+ #include "content/public/test/browser_test.h"
+ #include "extensions/common/extension_features.h"
++#include "ui/base/l10n/l10n_util.h"
+ 
+ class ExtensionMenuItemViewBrowserTest : public ExtensionsToolbarBrowserTest {
+  public:
+@@ -73,7 +75,7 @@
+ 
+   primary_button_ = menu_item->primary_action_button_for_testing();
+   pin_button_ = menu_item->pin_button_for_testing();
+-  context_menu_button_ = menu_item->context_menu_button_for_testing();
++  context_menu_button_ = menu_item->trailing_button_for_testing();
+ 
+   widget_->SetContentsView(std::move(menu_item));
+ }
+@@ -144,6 +146,15 @@
+   EXPECT_EQ(1, user_action_tester.GetActionCount(kPinButtonUserAction));
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++IN_PROC_BROWSER_TEST_F(ExtensionMenuItemViewBrowserTest,
++                       UnavailableSiteAccessHasTooltip) {
++  EXPECT_FALSE(context_menu_button()->GetEnabled());
++  EXPECT_EQ(
++      l10n_util::GetStringUTF16(IDS_EXTENSIONS_CONTEXT_MENU_CANT_ACCESS_PAGE),
++      context_menu_button()->GetTooltipText());
++}
++#else
+ IN_PROC_BROWSER_TEST_F(ExtensionMenuItemViewBrowserTest,
+                        ContextMenuButtonUserAction) {
+   base::UserActionTester user_action_tester;
+@@ -155,3 +166,4 @@
+ 
+   EXPECT_EQ(1, user_action_tester.GetActionCount(kContextMenuButtonUserAction));
+ }
++#endif
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
+@@ -28,6 +28,7 @@
+ #include "extensions/common/extension_features.h"
+ #include "ui/accessibility/platform/ax_platform.h"
+ #include "ui/base/l10n/l10n_util.h"
++#include "ui/base/menu_source_utils.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+@@ -47,9 +48,13 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/extension_registry.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/image/image_skia_operations.h"
++#include "ui/views/animation/ink_drop.h"
++#include "ui/views/animation/ink_drop_host.h"
+ #include "ui/views/background.h"
+ #endif
+ 
+@@ -63,7 +68,7 @@
+ 
+ namespace {
+ 
+-constexpr int EXTENSION_CONTEXT_MENU = 13;
++constexpr int EXTENSION_TRAILING_BUTTON = 13;
+ constexpr int EXTENSION_PINNING = 14;
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -160,13 +165,42 @@
+   CHECK(!base::FeatureList::IsEnabled(
+       extensions_features::kExtensionsMenuAccessControl));
+ 
++#if !BUILDFLAG(IS_MAC)
+   const int icon_size = ChromeLayoutProvider::Get()->GetDistanceMetric(
+       DISTANCE_EXTENSIONS_MENU_BUTTON_ICON_SIZE);
++#endif
++
++  auto trailing_button =
++      views::Builder<HoverButton>(
++          std::make_unique<ExtensionsMenuHoverButton>(
++              views::Button::PressedCallback(), std::u16string()))
++          .CopyAddressTo(&trailing_button_)
++          .SetID(EXTENSION_TRAILING_BUTTON)
++          .SetBorder(views::CreateEmptyBorder(
++              ChromeLayoutProvider::Get()->GetDistanceMetric(
++                  DISTANCE_EXTENSIONS_MENU_BUTTON_MARGIN)));
++#if !BUILDFLAG(IS_MAC)
++  const auto& menu_icon = features::IsRoundedIconsEnabled()
++                              ? kMoreVertIcon
++                              : kBrowserToolsChromeRefreshOldIcon;
++  trailing_button
++      .SetTooltipText(
++          l10n_util::GetStringUTF16(IDS_EXTENSIONS_MENU_CONTEXT_MENU_TOOLTIP))
++      .SetAccessibleName(l10n_util::GetStringFUTF16(
++          IDS_EXTENSIONS_MENU_CONTEXT_MENU_TOOLTIP_ACCESSIBLE_NAME,
++          view_model_->GetActionName()))
++      .SetImageModel(views::Button::STATE_NORMAL,
++                     ui::ImageModel::FromVectorIcon(
++                         menu_icon, kColorExtensionMenuIcon, icon_size))
++      .SetImageModel(
++          views::Button::STATE_DISABLED,
++          ui::ImageModel::FromVectorIcon(
++              menu_icon, kColorExtensionMenuIconDisabled, icon_size));
++#endif
+ 
+   auto builder =
+       views::Builder<ExtensionMenuItemView>(this)
+-          // Set so the extension button receives enter/exit on children to
+-          // retain hover status when hovering child views.
++          // Retain row hover status when the pointer moves over a child.
+           .SetNotifyEnterExitOnChild(true)
+           .SetOrientation(views::LayoutOrientation::kHorizontal)
+           .SetIgnoreDefaultMainAxisMargins(true)
+@@ -180,36 +214,11 @@
+                                    views::LayoutOrientation::kHorizontal,
+                                    views::MinimumFlexSizeRule::kScaleToZero,
+                                    views::MaximumFlexSizeRule::kUnbounded)),
+-              views::Builder<HoverButton>(
+-                  std::make_unique<ExtensionsMenuHoverButton>(
+-                      views::Button::PressedCallback(), std::u16string()))
+-                  .CopyAddressTo(&context_menu_button_)
+-                  .SetID(EXTENSION_CONTEXT_MENU)
+-                  .SetBorder(views::CreateEmptyBorder(
+-                      ChromeLayoutProvider::Get()->GetDistanceMetric(
+-                          DISTANCE_EXTENSIONS_MENU_BUTTON_MARGIN)))
+-                  .SetTooltipText(l10n_util::GetStringUTF16(
+-                      IDS_EXTENSIONS_MENU_CONTEXT_MENU_TOOLTIP))
+-                  .SetAccessibleName(l10n_util::GetStringFUTF16(
+-                      IDS_EXTENSIONS_MENU_CONTEXT_MENU_TOOLTIP_ACCESSIBLE_NAME,
+-                      view_model_->GetActionName()))
+-                  .SetImageModel(views::Button::STATE_NORMAL,
+-                                 ui::ImageModel::FromVectorIcon(
+-                                     features::IsRoundedIconsEnabled()
+-                                         ? kMoreVertIcon
+-                                         : kBrowserToolsChromeRefreshOldIcon,
+-                                     kColorExtensionMenuIcon, icon_size))
+-                  .SetImageModel(
+-                      views::Button::STATE_DISABLED,
+-                      ui::ImageModel::FromVectorIcon(
+-                          features::IsRoundedIconsEnabled()
+-                              ? kMoreVertIcon
+-                              : kBrowserToolsChromeRefreshOldIcon,
+-                          kColorExtensionMenuIconDisabled, icon_size)));
++              std::move(trailing_button));
+ 
+   if (allow_pinning) {
+     // Pin button should be in between `primary_action_button_` and
+-    // `context_menu_button_`.
++    // `trailing_button_`.
+     int index = 1;
+     builder.AddChildAt(
+         views::Builder<HoverButton>(
+@@ -240,9 +249,8 @@
+ 
+   std::move(builder).BuildChildren();
+ 
+-  SetupContextMenuButton();
++  SetupMenus();
+ #if BUILDFLAG(IS_MAC)
+-  SetSymbol(context_menu_button_, "ellipsis", kColorExtensionMenuIconDisabled);
+   SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
+   SetMinimumCrossAxisSize(helium::popover_row::kSingleLineHeight);
+   SetBorder(views::CreateEmptyBorder(
+@@ -255,7 +263,6 @@
+     button->SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON);
+     child->set_context_menu_controller(context_menu_controller_.get());
+     if (child != primary_action_button_) {
+-      // Keep keyboard navigation and layout stable while the artwork is hidden.
+       button->SetBorder(nullptr);
+       const int size = helium::kNativeDownloadButtonSize;
+       // FlexLayout clamps negative margins. Reserve the non-overlapping width
+@@ -263,25 +270,33 @@
+       using helium::popover_row::SharedEdge;
+       SharedEdge edge = SharedEdge::kNone;
+       if (pin_button_) {
+-        edge = button == context_menu_button_ ? SharedEdge::kLeading
+-                                              : SharedEdge::kTrailing;
++        edge = button == trailing_button_ ? SharedEdge::kLeading
++                                          : SharedEdge::kTrailing;
+       }
+-      const auto margins = static_cast<ExtensionsMenuHoverButton*>(button)->target.SetEdge(edge);
+-      button->SetPreferredSize(gfx::Size(size + std::min(0, margins.left()) +
+-                                         std::min(0, margins.right()), size));
+-      button->SetProperty(views::kMarginsKey,
+-                          gfx::Insets::TLBR(0, std::max(0, margins.left()), 0, 0));
++      const auto margins =
++          static_cast<ExtensionsMenuHoverButton*>(button)->target.SetEdge(edge);
++      button->SetPreferredSize(gfx::Size(
++          size + std::min(0, margins.left()) + std::min(0, margins.right()),
++          size));
++      button->SetProperty(
++          views::kMarginsKey,
++          gfx::Insets::TLBR(0, std::max(0, margins.left()), 0, 0));
+       button->SetAnimateOnStateChange(false);
+-      static_cast<HoverButton*>(button)->SetHorizontalAlignment(gfx::ALIGN_CENTER);
+-      helium::ConfigureNativePopoverHighlight(*child, /*is_icon_button=*/true);
++      static_cast<HoverButton*>(button)->SetHorizontalAlignment(
++          gfx::ALIGN_CENTER);
+       child->SetPaintToLayer();
+       child->layer()->SetFillsBoundsOpaquely(false);
+-      child->layer()->SetOpacity(0);
++      if (child == pin_button_) {
++        helium::ConfigureNativePopoverHighlight(*child, /*is_icon_button=*/true);
++        child->layer()->SetOpacity(0);
++      }
+       action_subscriptions_.push_back(button->AddStateChangedCallback(
+           base::BindRepeating(&ExtensionMenuItemView::OnActionStateChanged,
+                               base::Unretained(this))));
+     }
+   }
++  UpdateSiteAccess(nullptr,
++                   extensions::SitePermissionsHelper::SiteInteraction::kNone);
+ #endif
+ }
+ 
+@@ -296,8 +311,9 @@
+   const int size = helium::kNativeDownloadButtonSize;
+   const int overlap = 2 * helium::popover_row::kSharedActionEdge;
+   const int end = GetContentsBounds().right();
+-  context_menu_button_->SetBounds(end - size, context_menu_button_->y(), size, size);
+-  pin_button_->SetBounds(end - 2 * size + overlap, pin_button_->y(), size, size);
++  trailing_button_->SetBounds(end - size, trailing_button_->y(), size, size);
++  pin_button_->SetBounds(end - 2 * size + overlap, pin_button_->y(), size,
++                         size);
+ }
+ 
+ void ExtensionMenuItemView::AddedToWidget() {
+@@ -330,14 +346,17 @@
+   }
+ }
+ 
+-void ExtensionMenuItemView::UpdateHighlight(bool hovered, views::View* focused) {
+-  const bool show_actions = hovered || Contains(focused);
++void ExtensionMenuItemView::UpdateHighlight(bool hovered,
++                                            views::View* focused) {
++  if (pin_button_) {
++    pin_button_->layer()->SetOpacity(hovered || Contains(focused) ? 1 : 0);
++  }
++  UpdateSiteAccessVisibility(hovered);
+   bool action_highlighted = false;
+-  for (auto* button : {pin_button_.get(), context_menu_button_.get()}) {
+-    if (!button) {
++  for (auto* button : {pin_button_.get(), trailing_button_.get()}) {
++    if (!button || !button->GetEnabled()) {
+       continue;
+     }
+-    button->layer()->SetOpacity(show_actions ? 1 : 0);
+     action_highlighted |= button == focused ||
+                           button->GetState() == views::Button::STATE_HOVERED ||
+                           button->GetState() == views::Button::STATE_PRESSED;
+@@ -354,6 +373,59 @@
+                               : nullptr);
+   }
+ }
++
++void ExtensionMenuItemView::UpdateSiteAccessVisibility(bool hovered) {
++  trailing_button_->layer()->SetOpacity(
++      !site_access_hover_only_ || hovered ? 1.0f : 0.0f);
++}
++
++void ExtensionMenuItemView::UpdateSiteAccess(
++    content::WebContents* web_contents,
++    extensions::SitePermissionsHelper::SiteInteraction interaction) {
++  using SiteInteraction = extensions::SitePermissionsHelper::SiteInteraction;
++  const bool has_access = interaction == SiteInteraction::kGranted;
++  auto* profile = browser_->GetProfile();
++  const auto* extension = web_contents
++                              ? extensions::ExtensionRegistry::Get(profile)
++                                    ->enabled_extensions()
++                                    .GetByID(view_model_->GetId())
++                              : nullptr;
++  const bool can_configure =
++      extension &&
++      extensions::ExtensionContextMenuModel::CanConfigurePageAccess(
++          *extension, web_contents->GetLastCommittedURL(), profile);
++
++  int tooltip_id = IDS_EXTENSIONS_CONTEXT_MENU_CANT_ACCESS_PAGE;
++  if (has_access) {
++    tooltip_id = IDS_EXTENSIONS_CONTEXT_MENU_PAGE_ACCESS;
++  } else if (can_configure) {
++    tooltip_id = IDS_EXTENSIONS_MENU_WANTS_TO_ACCESS_SITE_DATA_SHORT;
++  }
++  const auto tooltip = l10n_util::GetStringUTF16(tooltip_id);
++  if (trailing_button_->GetTooltipText() != tooltip) {
++    trailing_button_->SetTooltipText(tooltip);
++    trailing_button_->GetViewAccessibility().SetName(tooltip);
++    SetSymbol(trailing_button_, has_access ? "eye" : "eye.slash",
++              kColorExtensionMenuIconDisabled);
++  }
++
++  trailing_button_->SetEnabled(can_configure);
++  using InkDropMode = views::InkDropHost::InkDropMode;
++  auto* ink_drop = views::InkDrop::Get(trailing_button_);
++  const auto mode = can_configure ? InkDropMode::ON_NO_ANIMATE : InkDropMode::OFF;
++  if (ink_drop->GetMode() != mode) {
++    if (can_configure) {
++      helium::ConfigureNativePopoverHighlight(*trailing_button_,
++                                             /*is_icon_button=*/true);
++    } else {
++      ink_drop->SetMode(InkDropMode::OFF);
++    }
++  }
++  trailing_button_->GetViewAccessibility().SetHasPopup(
++      can_configure ? ax::mojom::HasPopup::kMenu : ax::mojom::HasPopup::kNone);
++  site_access_hover_only_ = !has_access && !can_configure;
++  UpdateSiteAccessVisibility(IsMouseHovered());
++}
+ #endif
+ 
+ void ExtensionMenuItemView::UpdatePrimaryAction() {
+@@ -399,35 +471,39 @@
+ #endif
+ }
+ 
+-void ExtensionMenuItemView::SetupContextMenuButton() {
++void ExtensionMenuItemView::SetupMenus() {
+   // Add a controller to the context menu
+   context_menu_controller_ = std::make_unique<ExtensionContextMenuController>(
+       view_model_.get(), this,
+       extensions::ExtensionContextMenuModel::ContextMenuSource::kMenuItem);
+ 
+-  context_menu_button_->SetButtonController(
++  trailing_button_->SetButtonController(
+       std::make_unique<views::MenuButtonController>(
+-          context_menu_button_.get(),
+-          base::BindRepeating(&ExtensionMenuItemView::OnContextMenuPressed,
++          trailing_button_.get(),
++          base::BindRepeating(&ExtensionMenuItemView::OnTrailingButtonPressed,
+                               base::Unretained(this)),
+           std::make_unique<views::Button::DefaultButtonControllerDelegate>(
+-              context_menu_button_.get())));
++              trailing_button_.get())));
+ 
+   // By default, the button's accessible description is set to the button's
+   // tooltip text. This is the accepted workaround to ensure only accessible
+   // name is announced by a screenreader rather than tooltip text and
+   // accessible name.
+-  context_menu_button_->GetViewAccessibility().SetDescription(
++  trailing_button_->GetViewAccessibility().SetDescription(
+       std::u16string(), ax::mojom::DescriptionFrom::kAttributeExplicitlyEmpty);
+ }
+ 
+-void ExtensionMenuItemView::OnContextMenuPressed() {
++void ExtensionMenuItemView::OnTrailingButtonPressed(const ui::Event& event) {
++#if BUILDFLAG(IS_MAC)
++  context_menu_controller_->ShowSiteAccessMenu(
++      trailing_button_, ui::GetMenuSourceTypeForEvent(event));
++#else
+   base::RecordAction(base::UserMetricsAction(
+       "Extensions.Toolbar.MoreActionsButtonPressedFromMenu"));
+-  // TODO(crbug.com/41478477): Cleanup the menu source type.
+   context_menu_controller_->ShowContextMenuForViewImpl(
+-      context_menu_button_, context_menu_button_->GetMenuPosition(),
+-      ui::mojom::MenuSourceType::kMouse);
++      trailing_button_, trailing_button_->GetMenuPosition(),
++      ui::GetMenuSourceTypeForEvent(event));
++#endif
+ }
+ 
+ void ExtensionMenuItemView::OnPinButtonPressed() {
+@@ -450,8 +526,8 @@
+   return primary_action_button_;
+ }
+ 
+-HoverButton* ExtensionMenuItemView::context_menu_button_for_testing() {
+-  return context_menu_button_;
++HoverButton* ExtensionMenuItemView::trailing_button_for_testing() {
++  return trailing_button_;
+ }
+ 
+ HoverButton* ExtensionMenuItemView::pin_button_for_testing() {
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
++++ src/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
+@@ -27,7 +27,7 @@
+ 
+ // Single row inside the extensions menu for every installed extension. Includes
+ // information about the extension, a button to pin the extension to the toolbar
+-// and a button for accessing the associated context menu.
++// and a trailing control for the associated context menu or site access.
+ class ExtensionMenuItemView : public views::FlexLayoutView,
+ #if BUILDFLAG(IS_MAC)
+                               public views::FocusChangeListener,
+@@ -45,6 +45,12 @@
+ 
+   void UpdatePrimaryAction();
+ 
++#if BUILDFLAG(IS_MAC)
++  void UpdateSiteAccess(
++      content::WebContents* web_contents,
++      extensions::SitePermissionsHelper::SiteInteraction interaction);
++#endif
++
+   // Updates the pin button.
+   void UpdatePinButton(bool is_force_pinned, bool is_pinned);
+ 
+@@ -53,7 +59,7 @@
+ 
+   bool IsContextMenuRunningForTesting() const;
+   ExtensionsMenuButton* primary_action_button_for_testing();
+-  HoverButton* context_menu_button_for_testing();
++  HoverButton* trailing_button_for_testing();
+   HoverButton* pin_button_for_testing();
+ 
+  private:
+@@ -66,19 +72,17 @@
+   void OnDidChangeFocus(views::View* before, views::View* now) override;
+   void OnActionStateChanged();
+   void UpdateHighlight(bool hovered, views::View* focused);
++  void UpdateSiteAccessVisibility(bool hovered);
+ #endif
+ 
+   // ExtensionContextMenuController::Observer:
+   void OnContextMenuShown() override;
+   void OnContextMenuClosed() override;
+ 
+-  // Sets ups the context menu button controllers. Must be called by the
+-  // constructor.
+-  void SetupContextMenuButton();
+-
+-  // Handles the context menu button press. This is passed as a callback to
+-  // `context_menu_button_`.
+-  void OnContextMenuPressed();
++  // Sets up the row and trailing control menus.
++  void SetupMenus();
++
++  void OnTrailingButtonPressed(const ui::Event& event);
+ 
+   // Handles the pin button press. This is passed as a callback to
+   // `pin_button_`.
+@@ -97,11 +101,12 @@
+ 
+   raw_ptr<HoverButton> pin_button_ = nullptr;
+ 
+-  raw_ptr<HoverButton> context_menu_button_ = nullptr;
++  raw_ptr<HoverButton> trailing_button_ = nullptr;
+   // Controller responsible for showing the context menu for an extension.
+   std::unique_ptr<ExtensionContextMenuController> context_menu_controller_;
+ #if BUILDFLAG(IS_MAC)
+   std::vector<base::CallbackListSubscription> action_subscriptions_;
++  bool site_access_hover_only_ = false;
+ #endif
+ };
+ 
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_view.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_view.cc
+@@ -76,6 +76,15 @@
+   return static_cast<ExtensionMenuItemView*>(view);
+ }
+ 
++std::vector<ExtensionMenuItemView*> GetMenuItems(views::View* container) {
++  std::vector<ExtensionMenuItemView*> items;
++  items.reserve(container->children().size());
++  for (views::View* view : container->children()) {
++    items.push_back(GetAsMenuItemView(view));
++  }
++  return items;
++}
++
+ }  // namespace
+ 
+ ExtensionsMenuView::ExtensionsMenuView(
+@@ -91,18 +100,19 @@
+       extensions_container_(CHECK_DEREF(extensions_container)),
+       extensions_container_views_(extensions_container_views),
+       toolbar_model_(ToolbarActionsModel::Get(browser_->GetProfile())),
++#if BUILDFLAG(IS_MAC)
++      extension_buttons_(nullptr) {
++#else
++      has_access_{nullptr, nullptr,
++                  IDS_EXTENSIONS_MENU_ACCESSING_SITE_DATA_SHORT,
++                  IDS_EXTENSIONS_MENU_ACCESSING_SITE_DATA},
++      wants_access_{nullptr, nullptr,
++                    IDS_EXTENSIONS_MENU_WANTS_TO_ACCESS_SITE_DATA_SHORT,
++                    IDS_EXTENSIONS_MENU_WANTS_TO_ACCESS_SITE_DATA},
+       cant_access_{nullptr, nullptr,
+                    IDS_EXTENSIONS_MENU_CANT_ACCESS_SITE_DATA_SHORT,
+-                   IDS_EXTENSIONS_MENU_CANT_ACCESS_SITE_DATA,
+-                   extensions::SitePermissionsHelper::SiteInteraction::kNone},
+-      wants_access_{
+-          nullptr, nullptr, IDS_EXTENSIONS_MENU_WANTS_TO_ACCESS_SITE_DATA_SHORT,
+-          IDS_EXTENSIONS_MENU_WANTS_TO_ACCESS_SITE_DATA,
+-          extensions::SitePermissionsHelper::SiteInteraction::kWithheld},
+-      has_access_{
+-          nullptr, nullptr, IDS_EXTENSIONS_MENU_ACCESSING_SITE_DATA_SHORT,
+-          IDS_EXTENSIONS_MENU_ACCESSING_SITE_DATA,
+-          extensions::SitePermissionsHelper::SiteInteraction::kGranted} {
++                   IDS_EXTENSIONS_MENU_CANT_ACCESS_SITE_DATA} {
++#endif
+   toolbar_model_observation_.Observe(toolbar_model_.get());
+   if (!extensions_container_->GetActiveWebContents()) {
+     browser_->GetTabStripModel()->AddObserver(this);
+@@ -238,7 +248,9 @@
+   }
+ 
+   SortMenuItemsByName();
++#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
++#endif
+ 
+   SanityCheck();
+ }
+@@ -259,10 +271,10 @@
+ #if BUILDFLAG(IS_MAC)
+   extension_buttons->SetBorder(views::CreateEmptyBorder(
+       gfx::Insets::VH(0, helium::popover_row::kPanelInset)));
++  extension_buttons_ = extension_buttons.get();
+ #else
+   extension_buttons->SetBorder(
+       views::CreateEmptyBorder(gfx::Insets::VH(0, dialog_insets.left())));
+-#endif
+ 
+   auto create_section = [&extension_buttons](Section* section) {
+     auto container = std::make_unique<views::View>();
+@@ -270,24 +282,17 @@
+     container->SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+ 
+-    // Add an emphasized short header explaining the section.
+     auto header = std::make_unique<views::Label>(
+         l10n_util::GetStringUTF16(section->header_string_id),
+         ChromeTextContext::CONTEXT_DIALOG_BODY_TEXT_SMALL,
+         views::style::STYLE_EMPHASIZED);
+     header->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-#if BUILDFLAG(IS_MAC)
+-    constexpr int kHeadingInset = helium::popover_row::kLeadingInset +
+-                                  (helium::popover_row::kIconSlot - 16) / 2;
+-    header->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, kHeadingInset)));
+-#else
+     header->SetBorder(views::CreateEmptyBorder(
+         gfx::Insets::TLBR(ChromeLayoutProvider::Get()->GetDistanceMetric(
+                               views::DISTANCE_CONTROL_LIST_VERTICAL),
+                           0, 0, 0)));
+-#endif
+     container->AddChildView(std::move(header));
+-#if !BUILDFLAG(IS_MAC)
++
+     // Add longer text that explains the section in more detail.
+     auto description = std::make_unique<views::Label>(
+         l10n_util::GetStringUTF16(section->description_string_id),
+@@ -296,7 +301,6 @@
+     description->SetMultiLine(true);
+     description->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     container->AddChildView(std::move(description));
+-#endif
+ 
+     // Add a (currently empty) section for the menu items of the section.
+     auto menu_items = std::make_unique<views::View>();
+@@ -312,13 +316,15 @@
+     extension_buttons->AddChildView(std::move(container));
+   };
+ 
+-  create_section(&has_access_);
+-  create_section(&wants_access_);
+-  create_section(&cant_access_);
++  for (Section* section : GetSections()) {
++    create_section(section);
++  }
++#endif
+ 
+   return extension_buttons;
+ }
+ 
++#if !BUILDFLAG(IS_MAC)
+ ExtensionsMenuView::Section* ExtensionsMenuView::GetSectionForSiteInteraction(
+     extensions::SitePermissionsHelper::SiteInteraction site_interaction) {
+   Section* section = nullptr;
+@@ -337,28 +343,24 @@
+   CHECK(section, base::NotFatalUntil::M162);
+   return section;
+ }
++#endif
+ 
+ void ExtensionsMenuView::SortMenuItemsByName() {
+-  auto sort_section = [](Section* section) {
+-    if (section->menu_items->children().empty()) {
+-      return;
+-    }
+-
+-    std::vector<ExtensionMenuItemView*> menu_item_views;
+-    for (views::View* view : section->menu_items->children()) {
+-      menu_item_views.push_back(GetAsMenuItemView(view));
+-    }
+-
+-    std::sort(menu_item_views.begin(), menu_item_views.end(),
+-              &CompareExtensionMenuItemViews);
+-    for (size_t i = 0; i < menu_item_views.size(); ++i) {
+-      section->menu_items->ReorderChildView(menu_item_views[i], i);
++  auto sort_items = [](views::View* container) {
++    auto items = GetMenuItems(container);
++    std::ranges::stable_sort(items, &CompareExtensionMenuItemViews);
++    for (size_t i = 0; i < items.size(); ++i) {
++      container->ReorderChildView(items[i], i);
+     }
+   };
+ 
+-  sort_section(&has_access_);
+-  sort_section(&wants_access_);
+-  sort_section(&cant_access_);
++#if BUILDFLAG(IS_MAC)
++  sort_items(extension_buttons_);
++#else
++  for (Section* section : GetSections()) {
++    sort_items(section->menu_items);
++  }
++#endif
+ }
+ 
+ void ExtensionsMenuView::CreateAndInsertNewItem(
+@@ -382,17 +384,23 @@
+ }
+ 
+ void ExtensionsMenuView::InsertMenuItem(ExtensionMenuItemView* menu_item) {
+-  DCHECK(!Contains(menu_item))
+-      << "Trying to insert a menu item that is already added in a section!";
++  DCHECK(!Contains(menu_item));
++  auto* web_contents = GetActiveWebContents();
+   auto site_interaction =
+-      menu_item->view_model()->GetSiteInteraction(GetActiveWebContents());
++      menu_item->view_model()->GetSiteInteraction(web_contents);
++#if BUILDFLAG(IS_MAC)
++  menu_item->UpdateSiteAccess(web_contents, site_interaction);
++  extension_buttons_->AddChildViewRaw(menu_item);
++#else
+   Section* const section = GetSectionForSiteInteraction(site_interaction);
+   // Add the view at the end. Note that this *doesn't* insert the item at the
+   // correct spot or ensure the view is visible; it's assumed that any callers
+   // will handle those separately.
+   section->menu_items->AddChildViewRaw(menu_item);
++#endif
+ }
+ 
++#if !BUILDFLAG(IS_MAC)
+ void ExtensionsMenuView::UpdateSectionVisibility() {
+   auto update_section = [](Section* section) {
+     bool should_be_visible = !section->menu_items->children().empty();
+@@ -401,68 +409,61 @@
+     }
+   };
+ 
+-  update_section(&has_access_);
+-  update_section(&wants_access_);
+-  update_section(&cant_access_);
++  for (Section* section : GetSections()) {
++    update_section(section);
++  }
+ }
++#endif
+ 
+ void ExtensionsMenuView::Update() {
++#if BUILDFLAG(IS_MAC)
++  if (!extension_buttons_) {
++    return;
++  }
++#endif
+   content::WebContents* const web_contents = GetActiveWebContents();
+-  auto move_children_between_sections_if_necessary =
+-      [this, web_contents](Section* section) {
+-        // Note: Collect the views to move separately, so that we don't change
+-        // the children of the view during iteration.
+-        std::vector<ExtensionMenuItemView*> views_to_move;
+-        for (views::View* view : section->menu_items->children()) {
+-          auto* menu_item = GetAsMenuItemView(view);
+-          auto site_interaction =
+-              menu_item->view_model()->GetSiteInteraction(web_contents);
+-          if (site_interaction == section->site_interaction) {
+-            continue;
+-          }
+-          views_to_move.push_back(menu_item);
+-        }
+-
+-        for (ExtensionMenuItemView* menu_item : views_to_move) {
+-          section->menu_items->RemoveChildView(menu_item);
+-          InsertMenuItem(menu_item);
+-        }
+-      };
+-
+-  move_children_between_sections_if_necessary(&has_access_);
+-  move_children_between_sections_if_necessary(&wants_access_);
+-  move_children_between_sections_if_necessary(&cant_access_);
++  for (ExtensionMenuItemView* item : extensions_menu_items_) {
++    auto site_interaction =
++        item->view_model()->GetSiteInteraction(web_contents);
++#if BUILDFLAG(IS_MAC)
++    item->UpdateSiteAccess(web_contents, site_interaction);
++#else
++    views::View* destination =
++        GetSectionForSiteInteraction(site_interaction)->menu_items;
++    if (item->parent() != destination) {
++      destination->AddChildViewRaw(item);
++    }
++#endif
++  }
+ 
+   SortMenuItemsByName();
++#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
++#endif
+ 
+   SanityCheck();
+ }
+ 
+ void ExtensionsMenuView::SanityCheck() {
+ #if DCHECK_IS_ON()
++#if BUILDFLAG(IS_MAC)
++  CHECK(std::ranges::is_sorted(GetMenuItems(extension_buttons_),
++                               &CompareExtensionMenuItemViews),
++        base::NotFatalUntil::M162);
++#else
+   content::WebContents* web_contents = GetActiveWebContents();
+-
+-  // Sanity checks: verify that all extensions are properly sorted and in the
+-  // correct section.
+-  auto check_section = [this, web_contents](Section* section) {
+-    std::vector<ExtensionMenuItemView*> menu_items;
+-    for (views::View* view : section->menu_items->children()) {
+-      auto* menu_item = GetAsMenuItemView(view);
+-      auto site_interaction =
+-          menu_item->view_model()->GetSiteInteraction(web_contents);
+-      CHECK_EQ(section, GetSectionForSiteInteraction(site_interaction),
++  for (Section* section : GetSections()) {
++    auto items = GetMenuItems(section->menu_items);
++    for (auto* item : items) {
++      CHECK_EQ(section,
++               GetSectionForSiteInteraction(
++                   item->view_model()->GetSiteInteraction(web_contents)),
+                base::NotFatalUntil::M162);
+-      menu_items.push_back(menu_item);
+     }
+-    CHECK(std::is_sorted(menu_items.begin(), menu_items.end(),
+-                         CompareExtensionMenuItemViews),
++    CHECK(std::ranges::is_sorted(items, &CompareExtensionMenuItemViews),
+           base::NotFatalUntil::M162);
+-  };
+-
+-  check_section(&has_access_);
+-  check_section(&wants_access_);
+-  check_section(&cant_access_);
++  }
++#endif
+ 
+   const base::flat_set<std::string>& action_ids = toolbar_model_->action_ids();
+   CHECK_EQ(action_ids.size(), extensions_menu_items_.size(),
+@@ -501,7 +502,9 @@
+     const ToolbarActionsModel::ActionId& item) {
+   CreateAndInsertNewItem(item);
+   SortMenuItemsByName();
++#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
++#endif
+ 
+   SanityCheck();
+ }
+@@ -518,7 +521,9 @@
+   view->parent()->RemoveChildViewT(view);
+   extensions_menu_items_.erase(iter);
+ 
++#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
++#endif
+ 
+   SanityCheck();
+ }
+@@ -615,14 +620,19 @@
+ std::vector<ExtensionMenuItemView*>
+ ExtensionsMenuView::GetSortedItemsForSectionForTesting(
+     extensions::SitePermissionsHelper::SiteInteraction site_interaction) {
+-  const ExtensionsMenuView::Section* section =
+-      GetExtensionsMenuViewForTesting()->GetSectionForSiteInteraction(
+-          site_interaction);
+-  std::vector<ExtensionMenuItemView*> menu_item_views;
+-  for (views::View* view : section->menu_items->children()) {
+-    menu_item_views.push_back(GetAsMenuItemView(view));
+-  }
+-  return menu_item_views;
++  auto* menu = GetExtensionsMenuViewForTesting();
++#if BUILDFLAG(IS_MAC)
++  auto items = GetMenuItems(menu->extension_buttons_);
++  auto* web_contents = menu->GetActiveWebContents();
++  std::erase_if(items, [web_contents, site_interaction](const auto* item) {
++    return item->view_model()->GetSiteInteraction(web_contents) !=
++           site_interaction;
++  });
++  return items;
++#else
++  return GetMenuItems(menu->GetSectionForSiteInteraction(site_interaction)
++                          ->menu_items);
++#endif
+ }
+ 
+ BEGIN_METADATA(ExtensionsMenuView)
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_view.h
++++ src/chrome/browser/ui/views/extensions/extensions_menu_view.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_EXTENSIONS_EXTENSIONS_MENU_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_EXTENSIONS_EXTENSIONS_MENU_VIEW_H_
+ 
++#include <array>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -71,7 +72,8 @@
+   // Returns the currently-showing ExtensionsMenuView, if any exists.
+   static ExtensionsMenuView* GetExtensionsMenuViewForTesting();
+ 
+-  // Returns the children of a section for the given `site_interaction`.
++  // Returns sorted items for the given site interaction. On platforms with
++  // sections, this returns the corresponding section's rows.
+   static std::vector<ExtensionMenuItemView*> GetSortedItemsForSectionForTesting(
+       extensions::SitePermissionsHelper::SiteInteraction site_interaction);
+ 
+@@ -114,6 +116,7 @@
+   static base::AutoReset<bool> AllowInstancesForTesting();
+ 
+  private:
++#if !BUILDFLAG(IS_MAC)
+   // A "section" within the menu, based on the extension's current access to
+   // the page.
+   struct Section {
+@@ -126,40 +129,36 @@
+     // The children are guaranteed to only be ExtensionMenuItemViews.
+     raw_ptr<views::View> menu_items;
+ 
+-    // The id of the string to use for the section heading.
++    // The id of the section heading.
+     const int header_string_id;
+ 
+     // The id of the string to use for the longer description of the section.
+     const int description_string_id;
+-
+-    // The site interaction that this section is handling.
+-    const extensions::SitePermissionsHelper::SiteInteraction site_interaction;
+   };
+ 
+-  // Initially populates the menu by creating sections with menu items for all
+-  // extensions.
+-  void Populate();
+-
+-  std::unique_ptr<views::View> CreateExtensionButtonsContainer();
+-
+   // Returns the appropriate section for the given `site_interaction`.
+   Section* GetSectionForSiteInteraction(
+       extensions::SitePermissionsHelper::SiteInteraction site_interaction);
+ 
+-  // Sorts the views within all sections by the name of the action.
++  auto GetSections() {
++    return std::array{&has_access_, &wants_access_, &cant_access_};
++  }
++
++  void UpdateSectionVisibility();
++#endif
++
++  void Populate();
++  std::unique_ptr<views::View> CreateExtensionButtonsContainer();
++
++  // Sorts rows by the name of the action.
+   void SortMenuItemsByName();
+ 
+-  // Inserts the menu item into the appropriate section (but not necessarily at
+-  // the right spot).
++  // Appends the item to its list. The caller sorts the list after insertion.
+   void InsertMenuItem(ExtensionMenuItemView* menu_item);
+ 
+   // Adds a menu item for a newly-added extension.
+   void CreateAndInsertNewItem(const ToolbarActionsModel::ActionId& id);
+ 
+-  // Updates the visibility of the menu sections. A given section should be
+-  // visible if there are any extensions displayed in it.
+-  void UpdateSectionVisibility();
+-
+   // Updates the menu.
+   void Update();
+ 
+@@ -176,17 +175,19 @@
+   base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
+       toolbar_model_observation_{this};
+ 
+-  // A collection of all menu item views in the menu. Note that this is
+-  // *unordered*, since the menu puts extensions into different sections.
++  // An unordered collection of all menu item views.
+   base::flat_set<raw_ptr<ExtensionMenuItemView, CtnExperimental>>
+       extensions_menu_items_;
+ 
+   raw_ptr<views::LabelButton> manage_extensions_button_ = nullptr;
+ 
+-  // The different sections in the menu.
+-  Section cant_access_;
+-  Section wants_access_;
++#if BUILDFLAG(IS_MAC)
++  raw_ptr<views::View> extension_buttons_;
++#else
+   Section has_access_;
++  Section wants_access_;
++  Section cant_access_;
++#endif
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_EXTENSIONS_EXTENSIONS_MENU_VIEW_H_
+--- src.orig/chrome/browser/ui/views/extensions/extensions_menu_view_interactive_uitest.cc
++++ src/chrome/browser/ui/views/extensions/extensions_menu_view_interactive_uitest.cc
+@@ -534,6 +534,7 @@
+       browser()->GetTabStripModel()->GetActiveWebContents()->GetVisibleURL());
+ }
+ 
++#if !BUILDFLAG(IS_MAC)
+ #if BUILDFLAG(IS_LINUX)
+ // TODO(crbug.com/40792869): Flaky on Linux (CFI)
+ #define MAYBE_ClickingContextMenuButton DISABLED_ClickingContextMenuButton
+@@ -553,8 +554,7 @@
+   ExtensionMenuItemView* const item_view = *menu_items.begin();
+   EXPECT_FALSE(item_view->IsContextMenuRunningForTesting());
+ 
+-  HoverButton* context_menu_button =
+-      item_view->context_menu_button_for_testing();
++  HoverButton* context_menu_button = item_view->trailing_button_for_testing();
+   ui::MouseEvent press_event(ui::EventType::kMousePressed, gfx::Point(),
+                              gfx::Point(), base::TimeTicks(),
+                              ui::EF_LEFT_MOUSE_BUTTON, 0);
+@@ -566,6 +566,7 @@
+ 
+   EXPECT_TRUE(item_view->IsContextMenuRunningForTesting());
+ }
++#endif
+ 
+ IN_PROC_BROWSER_TEST_F(ExtensionsMenuViewInteractiveUITest,
+                        InvocationSourceMetrics) {
