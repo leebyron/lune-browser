@@ -1,0 +1,91 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -831,7 +831,10 @@ namespace {
+ constexpr CGFloat kToolbarHoverDiameter = 30;
+ constexpr NSTimeInterval kToolbarSymbolHoverDuration = .10;
+ 
+-NSRect ToolbarHighlightRect(NSRect slot) {
++NSRect ToolbarHighlightRect(NSRect slot, bool standalone) {
++  if (standalone) {
++    return slot;
++  }
+   const CGFloat inset =
+       std::max(CGFloat(0), (NSHeight(slot) - kToolbarHoverDiameter) / 2);
+   return NSInsetRect(slot, inset, inset);
+@@ -930,8 +933,9 @@ bool WindowReceivesToolbarPointer(NSWind
+     const NSRect slot =
+         NSMakeRect(bounds.x(), NSHeight(_controls.bounds) - bounds.bottom(),
+                    bounds.width(), bounds.height());
+-    const NSRect frame = _buttons.size() == 1
+-        ? _controls.bounds : ToolbarHighlightRect(slot);
++    const bool standalone = _buttons.size() == 1;
++    const NSRect frame = ToolbarHighlightRect(
++        standalone ? _controls.bounds : slot, standalone);
+     if (!_highlight) {
+       _highlight = [[HeliumToolbarHighlight alloc] initWithFrame:frame];
+       _highlight.wantsLayer = YES;
+@@ -947,7 +951,6 @@ bool WindowReceivesToolbarPointer(NSWind
+ @end
+ 
+ @interface HeliumGlassToolbarButton : NSButton
+-@property(nonatomic) BOOL fillsGlassOnHover;
+ @property(nonatomic, readonly) CGFloat hoverAmount;
+ @property(nonatomic, readonly) BOOL showsHoverOrFocus;
+ @property(nonatomic, copy) void (^onHoverOrFocusChanged)(void);
+@@ -963,7 +966,6 @@ bool WindowReceivesToolbarPointer(NSWind
+   CGFloat _hoverFadeFrom;
+   NSTimeInterval _hoverFadeStart;
+ }
+-@synthesize fillsGlassOnHover = _fillsGlassOnHover;
+ @synthesize hoverAmount = _hoverAmount;
+ @synthesize onHoverOrFocusChanged = _onHoverOrFocusChanged;
+ - (void)dealloc {
+@@ -1088,9 +1090,12 @@ bool WindowReceivesToolbarPointer(NSWind
+                        (NSEvent.pressedMouseButtons & 1);
+   if (!self.bordered && self.enabled &&
+       (pressed || [self isPointerOverButton])) {
+-    const NSRect frame = self.fillsGlassOnHover
+-        ? self.bounds : ToolbarHighlightRect(self.bounds);
+-    DrawToolbarHighlight(frame, pressed);
++    // A button only fills the hover circle if it owns the entire glass
++    // content area. Navigation, sidebar, and close all share this rule.
++    NSView* pill = self.superview;
++    const bool standalone = [pill isKindOfClass:HeliumGlassContent.class] &&
++        NSEqualRects(self.frame, pill.bounds);
++    DrawToolbarHighlight(ToolbarHighlightRect(self.bounds, standalone), pressed);
+   }
+   [super drawRect:dirtyRect];
+ }
+@@ -1279,7 +1284,6 @@ int SidebarPillWidth(bool show_search, b
+                target:self
+                action:@selector(toggle:)];
+   _button.bordered = NO;
+-  _button.fillsGlassOnHover = YES;
+   _button.toolTip = view->IsZenModeSideChromePinned()
+                         ? @"Unpin sidebar" : @"Pin sidebar";
+   _button.accessibilityLabel = _button.toolTip;
+@@ -1296,7 +1300,6 @@ int SidebarPillWidth(bool show_search, b
+   _searchButton.identifier =
+       @(HeliumCommandBarController::kTabSearchButtonIdentifier);
+   _searchButton.bordered = NO;
+-  _searchButton.fillsGlassOnHover = YES;
+   _searchButton.toolTip = l10n_util::GetNSString(IDS_TOOLTIP_TAB_SEARCH);
+   _searchButton.accessibilityLabel = l10n_util::GetNSString(IDS_ACCNAME_TAB_SEARCH);
+   [_controls addSubview:_searchButton];
+@@ -1376,7 +1379,6 @@ int SidebarPillWidth(bool show_search, b
+     button.bordered = NO;
+     button.frame = NSMakeRect(0, 0, 36, 36);
+     button.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+-    button.fillsGlassOnHover = YES;
+     button.accessibilityLabel = base::SysUTF16ToNSString(
+         l10n_util::GetStringUTF16(IDS_ACCNAME_SIDE_PANEL_CLOSE));
+     button.toolTip = button.accessibilityLabel;
+@@ -2310,8 +2312,6 @@ void ConfigureNativeToolbarMenu(HeliumHe
+     const bool forward = prefs->GetBoolean(prefs::kShowForwardButton);
+     _back.hidden = !back;
+     _forward.hidden = !forward;
+-    _back.fillsGlassOnHover = !forward;
+-    _forward.fillsGlassOnHover = !back;
+     _forward.frame = NSMakeRect(back ? 36 : 0, 0, 36, 36);
+   }
+   const bool has_contents = _browserView && _browserView->GetActiveWebContents();
