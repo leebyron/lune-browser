@@ -1,0 +1,1414 @@
+--- a/chrome/browser/resources/side_panel/bookmarks/BUILD.gn
++++ b/chrome/browser/resources/side_panel/bookmarks/BUILD.gn
+@@ -19,7 +19,6 @@
+   if (is_mac) {
+     static_files += [
+       "images/symbols/bag.png",
+-      "images/symbols/chevron.left.png",
+       "images/symbols/chevron.right.png",
+       "images/symbols/folder.png",
+     ]
+@@ -31,12 +30,8 @@
+     "commerce/shopping_list.ts",
+     "keyboard_arrow_navigation_service.ts",
+     "power_bookmarks_metrics.ts",
+-    "power_bookmarks_add_folder_button.html.ts",
+-    "power_bookmarks_add_folder_button.ts",
+     "power_bookmarks_app.html.ts",
+     "power_bookmarks_app.ts",
+-    "power_bookmarks_list_header.html.ts",
+-    "power_bookmarks_list_header.ts",
+     "power_bookmarks_list.html.ts",
+     "power_bookmarks_list.ts",
+     "power_bookmark_row.html.ts",
+@@ -55,14 +50,25 @@
+   css_files = [
+     "power_bookmark_row.css",
+     "power_bookmark_row_item.css",
+-    "power_bookmarks_add_folder_button.css",
+     "power_bookmarks_app.css",
+-    "power_bookmarks_list_header.css",
+     "power_bookmarks_list.css",
+     "power_bookmarks_context_menu.css",
+     "commerce/shopping_list.css",
+   ]
+ 
++  if (!is_mac) {
++    ts_files += [
++      "power_bookmarks_add_folder_button.html.ts",
++      "power_bookmarks_add_folder_button.ts",
++      "power_bookmarks_list_header.html.ts",
++      "power_bookmarks_list_header.ts",
++    ]
++    css_files += [
++      "power_bookmarks_add_folder_button.css",
++      "power_bookmarks_list_header.css",
++    ]
++  }
++
+   icons_html_files = [
+     "commerce/icons.html",
+     "icons.html",
+--- a/chrome/browser/resources/side_panel/bookmarks/bookmarks_api_proxy.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/bookmarks_api_proxy.ts
+@@ -22,7 +22,6 @@
+   isActiveTabInSplit(): Promise<boolean>;
+ 
+   setNativeToolbarState(canAdd: boolean, canCreateFolder: boolean): void;
+-  clearNativeBookmarkSearch(): void;
+   showNativeBookmarkBackgroundMenu(x: number, y: number): void;
+   startNativeBookmarkDrag(id: string, row: DOMRect, x: number, y: number):
+       Promise<{started: boolean}>;
+@@ -87,10 +86,6 @@
+     this.handler.setNativeToolbarState(canAdd, canCreateFolder);
+   }
+ 
+-  clearNativeBookmarkSearch() {
+-    this.handler.clearNativeBookmarkSearch();
+-  }
+-
+   showNativeBookmarkBackgroundMenu(x: number, y: number) {
+     this.handler.showNativeBookmarkBackgroundMenu(
+         {x: Math.round(x), y: Math.round(y)});
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row.html.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row.html.ts
+@@ -8,11 +8,13 @@
+ 
+ export function getHtml(this: PowerBookmarkRowElement) {
+   return html`<!--_html_template_start_-->
++<if expr="not is_macosx">
+ ${this.rowHeading ? html`
+   <sp-heading hide-back-button>
+     <h1 slot="heading">${this.rowHeading}</h1>
+   </sp-heading>
+ ` : ''}
++</if>
+ <power-bookmark-row-item id="listItem" class="${this.getListItemCssClass_()}"
+     .isExpandable="${this.canExpand_()}" .expanded="${this.isExpanded_()}"
+     @expanded-changed="${this.onExpandedChanged_}" .bookmark="${this.bookmark}"
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row.ts
+@@ -3,7 +3,9 @@
+ // found in the LICENSE file.
+ 
+ import './power_bookmark_row_item.js';
++// <if expr="not is_macosx">
+ import '//bookmarks-side-panel.top-chrome/shared/sp_heading.js';
++// </if>
+ 
+ import type {BrowserProxy as PriceTrackingBrowserProxy} from '//resources/cr_components/commerce/price_tracking.mojom-webui.js';
+ import {browserProxyFactory as priceTrackingBrowserProxyFactory} from '//resources/cr_components/commerce/price_tracking.mojom-webui.js';
+@@ -63,10 +65,10 @@
+       updatedElementIds: {type: Array},
+       canDrag: {type: Boolean},
+       hasActiveDrag: {type: Boolean},
+-      activeFolderPath: {type: Array},
+       hasFolders: {type: Boolean, reflect: true},
+-      activeSortIndex: {type: Number},
++      // <if expr="not is_macosx">
+       rowHeading: {type: String},
++      // </if>
+     };
+   }
+ 
+@@ -97,11 +99,11 @@
+   accessor isPriceTracked: boolean = false;
+   accessor canDrag: boolean = true;
+   accessor hasActiveDrag: boolean = false;
+-  accessor activeFolderPath: BookmarksTreeNode[] = [];
+   accessor hasFolders: boolean = false;
+-  accessor activeSortIndex: number = 0;
+   accessor listItemSize: CrUrlListItemSize = CrUrlListItemSize.COMPACT;
++  // <if expr="not is_macosx">
+   accessor rowHeading: string = '';
++  // </if>
+ 
+   private bookmarksService_: PowerBookmarksService =
+       PowerBookmarksService.getInstance();
+@@ -223,24 +225,14 @@
+                 target.matches('input, .disclosure, .row-actions button'))) {
+       return;
+     }
+-    if (this.isFolder_() && !this.hasCheckbox) {
+-      if (e.key === ' ') {
+-        e.preventDefault();
+-        e.stopPropagation();
+-        if (this.isFolderWithChildren_()) {
+-          this.setExpanded_(!this.toggleExpand);
+-        }
+-        return;
+-      }
+-      if (e.key === 'Enter') {
+-        e.preventDefault();
+-        e.stopPropagation();
+-        this.fire('row-clicked', {
+-          bookmark: this.bookmark,
+-          event: new MouseEvent('click', {detail: 2}),
+-        });
+-        return;
++    if (this.isFolder_() && !this.hasCheckbox &&
++        (e.key === ' ' || e.key === 'Enter')) {
++      e.preventDefault();
++      e.stopPropagation();
++      if (this.isFolderWithChildren_()) {
++        this.setExpanded_(!this.toggleExpand);
+       }
++      return;
+     }
+     // </if>
+     const forwardKey = isRtl ? 'ArrowLeft' : 'ArrowRight';
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row_item.css
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row_item.css
+@@ -65,7 +65,7 @@
+       var(--base-margin));
+ }
+ 
+-/* Line up icons across folders and URLs, including beneath a folder heading. */
++/* Line up icons across folders and URLs. */
+ :host-context(.lune-bookmarks) cr-url-list-item[size=compact] {
+   --cr-url-list-item-height: var(--lune-bookmark-row-height);
+   --cr-hover-background-color: var(--color-tab-background-inactive-hover-frame-active);
+@@ -78,8 +78,6 @@
+ }
+ 
+ :host-context(.lune-bookmarks):host([has-folders])
+-    cr-url-list-item:not(:has(.disclosure, cr-expand-button)),
+-:host-context(.lune-bookmark-list[folder-open])
+     cr-url-list-item:not(:has(.disclosure, cr-expand-button)) {
+   padding-inline-start: calc(var(--depth) * 14px +
+       var(--lune-bookmark-disclosure-column-width));
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row_item.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmark_row_item.ts
+@@ -203,8 +203,8 @@
+     }
+     // </if>
+     // <if expr="is_macosx">
+-    if (!this.bookmark.url && event.detail < 2) {
+-      if (event.button === 0) {
++    if (!this.bookmark.url) {
++      if (event.button === 0 && event.detail <= 1) {
+         this.focus();
+         this.toggleFolder_();
+       }
+@@ -454,6 +454,11 @@
+           this.bookmark.title);
+     }
+ 
++    // <if expr="is_macosx">
++    if (!this.bookmark.url) {
++      return this.bookmark.title;
++    }
++    // </if>
+     return loadTimeData.getStringF(
+         this.bookmark.url ? 'openBookmarkLabel' : 'openFolderLabel',
+         this.bookmark.title);
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_app.html.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_app.html.ts
+@@ -33,8 +33,11 @@
+ 
+   <power-bookmarks-list id="bookmarksList"
+       ?hidden="${!!this.sectionVisibility_.topLevelEmptyState}"
++<if expr="not is_macosx">
+       .activeFolderPath="${this.activeFolderPath_}"
+       @active-folder-path-changed="${this.onActiveFolderPathChanged_}"
++      @clear-search="${this.onClearSearch_}"
++</if>
+       @has-shown-bookmarks-changed="${this.onHasShownBookmarksChanged_}"
+       .labels="${this.labels_}"
+       .contextMenuBookmark="${this.contextMenuBookmark_}"
+@@ -48,7 +51,6 @@
+       @row-selected-change="${this.onRowSelectedChange_}"
+       @bulk-edit="${this.onBookmarksListBulkEdit_}"
+ </if>
+-      @clear-search="${this.onClearSearch_}"
+       @show-context-menu="${this.onShowContextMenu_}"
+       @disabled-feature="${this.onDisabledFeature_}"
+ <if expr="is_macosx">
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_app.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_app.ts
+@@ -99,7 +99,9 @@
+   static override get properties() {
+     return {
+       contextMenuBookmark_: {type: Object},
++      // <if expr="not is_macosx">
+       activeFolderPath_: {type: Array},
++      // </if>
+       currentUrl_: {type: String},
+       labels_: {type: Array},
+       editing_: {type: Boolean},
+@@ -137,7 +139,9 @@
+       {[key: string]: BookmarkProductInfo} = {};
+   private availableProductInfos_ = new Map<string, BookmarkProductInfo>();
+   private bookmarksService_: PowerBookmarksService;
++  // <if expr="not is_macosx">
+   protected accessor activeFolderPath_: BookmarksTreeNode[] = [];
++  // </if>
+   protected accessor canAddCurrentUrl_: boolean = false;
+   protected accessor labels_: Label[] = [];
+   protected accessor searchQuery_: string = '';
+@@ -235,8 +239,11 @@
+     const changedPrivateProperties =
+         changedProperties as Map<PropertyKey, unknown>;
+ 
+-    if (changedPrivateProperties.has('currentUrl_') ||
+-        changedPrivateProperties.has('activeFolderPath_')) {
++    if (
++        // <if expr="not is_macosx">
++        changedPrivateProperties.has('activeFolderPath_') ||
++        // </if>
++        changedPrivateProperties.has('currentUrl_')) {
+       this.updateCanAddCurrentUrl_();
+     }
+ 
+@@ -256,7 +263,9 @@
+     }
+ 
+     if (changedPrivateProperties.has('hasLoadedData_') ||
++        // <if expr="not is_macosx">
+         changedPrivateProperties.has('activeFolderPath_') ||
++        // </if>
+         changedPrivateProperties.has('hasShownBookmarks_') ||
+         changedPrivateProperties.has('labels_') ||
+         changedPrivateProperties.has('searchQuery_') ||
+@@ -353,12 +362,14 @@
+     this.trackedProductInfos_ = newTrackedProductInfos;
+   }
+ 
++  // <if expr="not is_macosx">
+   private getActiveFolder_(): BookmarksTreeNode|undefined {
+     if (this.activeFolderPath_.length) {
+       return this.activeFolderPath_[this.activeFolderPath_.length - 1];
+     }
+     return undefined;
+   }
++  // </if>
+ 
+   setImageUrl(bookmark: BookmarksTreeNode, url: string): void {
+     this.$.bookmarksList.setImageUrl(bookmark, url);
+@@ -387,8 +398,14 @@
+   }
+ 
+   private updateCanAddCurrentUrl_() {
+-    this.canAddCurrentUrl_ = this.bookmarksService_.canAddUrl(
+-        this.currentUrl_, this.getActiveFolder_());
++    // <if expr="is_macosx">
++    const folder = undefined;
++    // </if>
++    // <if expr="not is_macosx">
++    const folder = this.getActiveFolder_();
++    // </if>
++    this.canAddCurrentUrl_ =
++        this.bookmarksService_.canAddUrl(this.currentUrl_, folder);
+   }
+ 
+   protected getSelectedDescription_() {
+@@ -550,15 +567,11 @@
+     }
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onClearSearch_() {
+-    // <if expr="is_macosx">
+-    this.searchQuery_ = '';
+-    this.bookmarksApi_.clearNativeBookmarkSearch();
+-    // </if>
+-    // <if expr="not is_macosx">
+     this.$.searchField.setValue('');
+-    // </if>
+   }
++  // </if>
+ 
+   private countDescendants_(node: BookmarksTreeNode): number {
+     let count = 0;
+@@ -706,7 +719,12 @@
+       return {search: true, footer: true};
+     }
+ 
++    // <if expr="is_macosx">
++    const hasActiveFolder = false;
++    // </if>
++    // <if expr="not is_macosx">
+     const hasActiveFolder = this.activeFolderPath_.length > 0;
++    // </if>
+     const hasShownBookmarks = this.hasShownBookmarks_;
+     const hasSomeActiveFilter = this.hasSomeActiveFilter_;
+ 
+@@ -736,10 +754,12 @@
+     this.hasShownBookmarks_ = e.detail.value;
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onActiveFolderPathChanged_(
+       e: CustomEvent<{value: BookmarksTreeNode[]}>) {
+     this.activeFolderPath_ = e.detail.value;
+   }
++  // </if>
+ 
+ 
+ }
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list.html.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list.html.ts
+@@ -18,25 +18,19 @@
+   return html`<!--_html_template_start_-->
+ <div id="scroller" class="sp-scroller" scrollable role="list">
+   <if expr="is_macosx">
+-  <div class="lune-bookmark-list" ?folder-open="${!!this.getActiveFolder()}">
++  <div class="lune-bookmark-list">
+   </if>
+   <if expr="not is_macosx">
+   <div class="sp-card">
+-  </if>
+     <power-bookmarks-list-header id="heading"
+-  <if expr="is_macosx">
+-        ?hidden="${!this.getActiveFolder()}"
+-  </if>
+-  <if expr="not is_macosx">
+         ?hidden="${!this.sectionVisibility_.heading}"
+-  </if>
+         .activeFolder="${this.getActiveFolder()}" .compact="${this.compact_}"
+         .disableEdit="${!this.hasShownBookmarks}" .editing="${this.editing}"
+         @sort-changed="${this.onSortChanged_}"
+         @back-clicked="${this.onBackClicked_}"
+         @view-toggled="${this.onViewToggled_}">
+     </power-bookmarks-list-header>
+-
++  </if>
+ 
+     <div id="bookmarks" class="bookmarks" role="${this.getBookmarksListRole_()}"
+         aria-multiselectable="${this.editing}" scrollable>
+@@ -54,21 +48,26 @@
+ <if expr="not is_macosx">
+         <div id="listWrapperA" class="${this.getListClass_('a')}">
+ </if>
++<if expr="not is_macosx">
+           <sp-empty-state id="folderEmptyStateA"
+               ?hidden="${!this.isFolderEmptyStateVisible_('a')}"
+-<if expr="not is_macosx">
+               image-path="./images/bookmarks_empty.svg"
+               dark-image-path="./images/bookmarks_empty_dark.svg"
+-</if>
+               heading="$i18n{emptyTitleFolder}" body="$i18n{emptyBodyFolder}">
+           </sp-empty-state>
++</if>
+           <cr-lazy-list id="listA" .items="${this.displayListA_}"
+               .scrollTarget="${this.scrollTarget_}"
+ <if expr="is_macosx">
+               .itemKey="${this.bookmarkKey_}"
+ </if>
+               .itemSize="${this.getItemSize_()}" role="tree"
++<if expr="is_macosx">
++              .template="${(item: DisplayItem) => html`
++</if>
++<if expr="not is_macosx">
+               .template="${(item: DisplayItem, index: number) => html`
++</if>
+                 <power-bookmark-row id="bookmark-${item.bookmark.id}"
+ <if expr="is_macosx">
+                     ?dragging-source="${item.bookmark.id === this.liftedBookmarkId_}"
+@@ -82,7 +81,6 @@
+                     .updatedElementIds="${this.updatedElementIds_}"
+                     trailing-icon-tooltip="$i18n{tooltipMore}"
+                     .hasCheckbox="${this.editing}"
+-                    .activeSortIndex="${this.activeSortIndex}"
+                     .selectedBookmarks="${this.getSelectedBookmarksList_()}"
+                     .renamingId="${this.renamingId}"
+                     @row-clicked="${this.onRowClicked_}"
+@@ -100,9 +98,10 @@
+                     .contextMenuBookmark="${this.contextMenuBookmark}"
+                     draggable="${this.canDrag_}" .canDrag="${this.canDrag_}"
+                     .hasActiveDrag="${this.hasActiveDrag_}"
+-                    .activeFolderPath="${this.activeFolderPath}"
+                     .hasFolders="${this.hasFoldersA_}"
++<if expr="not is_macosx">
+                     .rowHeading="${this.getRowHeading_(index, 'a')}"
++</if>
+                     .toggleExpand="${
+                         this.expandedFolderIds_.has(item.bookmark.id)}">
+                 </power-bookmark-row>
+@@ -129,7 +128,6 @@
+                     .updatedElementIds="${this.updatedElementIds_}"
+                     trailing-icon-tooltip="$i18n{tooltipMore}"
+                     .hasCheckbox="${this.editing}"
+-                    .activeSortIndex="${this.activeSortIndex}"
+                     .selectedBookmarks="${this.getSelectedBookmarksList_()}"
+                     .renamingId="${this.renamingId}"
+                     @row-clicked="${this.onRowClicked_}"
+@@ -147,7 +145,6 @@
+                     .contextMenuBookmark="${this.contextMenuBookmark}"
+                     draggable="${this.canDrag_}" .canDrag="${this.canDrag_}"
+                     .hasActiveDrag="${this.hasActiveDrag_}"
+-                    .activeFolderPath="${this.activeFolderPath}"
+                     .hasFolders="${this.hasFoldersB_}"
+                     .rowHeading="${this.getRowHeading_(index, 'b')}"
+                     .toggleExpand="${
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list.ts
+@@ -5,16 +5,17 @@
+ import '/strings.m.js';
+ import './icons.html.js';
+ import './power_bookmark_row.js';
+-import '//bookmarks-side-panel.top-chrome/shared/sp_empty_state.js';
+-import '//bookmarks-side-panel.top-chrome/shared/sp_heading.js';
+ import '//bookmarks-side-panel.top-chrome/shared/sp_icons.html.js';
+ import '//resources/cr_elements/cr_button/cr_button.js';
+ import '//resources/cr_elements/cr_icon/cr_icon.js';
+ import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
+ import '//resources/cr_elements/cr_lazy_list/cr_lazy_list.js';
+ import '//resources/cr_elements/icons.html.js';
++// <if expr="not is_macosx">
++import '//bookmarks-side-panel.top-chrome/shared/sp_empty_state.js';
+ import './power_bookmarks_add_folder_button.js';
+ import './power_bookmarks_list_header.js';
++// </if>
+ 
+ import type {BrowserProxy as PriceTrackingBrowserProxy} from '//resources/cr_components/commerce/price_tracking.mojom-webui.js';
+ import {browserProxyFactory as priceTrackingBrowserProxyFactory} from '//resources/cr_components/commerce/price_tracking.mojom-webui.js';
+@@ -25,8 +26,15 @@
+ import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+ import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
+ 
+-import {ActionSource, ViewType} from './bookmarks.mojom-webui.js';
+-import type {BookmarksTreeNode, SortOrder} from './bookmarks.mojom-webui.js';
++import {ActionSource} from './bookmarks.mojom-webui.js';
++import type {BookmarksTreeNode} from './bookmarks.mojom-webui.js';
++// <if expr="is_macosx">
++import {SortOrder} from './bookmarks.mojom-webui.js';
++// </if>
++// <if expr="not is_macosx">
++import {ViewType} from './bookmarks.mojom-webui.js';
++import type {SortOrder} from './bookmarks.mojom-webui.js';
++// </if>
+ import type {BookmarksApiProxy} from './bookmarks_api_proxy.js';
+ import {BookmarksApiProxyImpl} from './bookmarks_api_proxy.js';
+ import {KeyArrowNavigationService} from './keyboard_arrow_navigation_service.js';
+@@ -36,7 +44,9 @@
+ import {PowerBookmarksDragManager} from './power_bookmarks_drag_manager.js';
+ import {getCss} from './power_bookmarks_list.css.js';
+ import {getHtml} from './power_bookmarks_list.html.js';
++// <if expr="not is_macosx">
+ import type {PowerBookmarksListHeaderElement} from './power_bookmarks_list_header.js';
++// </if>
+ import type {Label} from './power_bookmarks_service.js';
+ import {editingDisabledByPolicy, PowerBookmarksService} from './power_bookmarks_service.js';
+ // <if expr="not is_macosx">
+@@ -62,16 +72,17 @@
+   return bookmark.title || bookmark.url || '';
+ }
+ 
+-import {SearchAction, recordFolderAdded, recordSearchCTR, recordViewType, recordBookmarksShown} from './power_bookmarks_metrics.js';
++import {SearchAction, recordBookmarksShown, recordFolderAdded, recordSearchCTR, recordViewType} from './power_bookmarks_metrics.js';
++// <if expr="is_macosx">
++import {recordSortType} from './power_bookmarks_metrics.js';
++// </if>
+ 
+ export interface PowerBookmarksListElement {
+   $: {
+     bookmarks: HTMLElement,
+-    folderEmptyStateA: HTMLElement,
+     // <if expr="not is_macosx">
+-    folderEmptyStateB: HTMLElement,
+-    // </if>
+     heading: PowerBookmarksListHeaderElement,
++    // </if>
+     listA: CrLazyListElement<DisplayItem>,
+     // <if expr="not is_macosx">
+     listB: CrLazyListElement<DisplayItem>,
+@@ -83,6 +94,7 @@
+   };
+ }
+ 
++// <if expr="not is_macosx">
+ interface ListSectionVisibility {
+   heading?: boolean;
+   filterHeadings?: boolean;
+@@ -90,6 +102,7 @@
+   newFolderButton?: boolean;
+   bookmarksList?: boolean;
+ }
++// </if>
+ 
+ export class PowerBookmarksListElement extends CrLitElement implements
+     PowerBookmarksDragDelegate {
+@@ -166,10 +179,12 @@
+ 
+       contextMenuBookmark: {type: Object},
+ 
++      // <if expr="not is_macosx">
+       activeFolderPath: {
+         type: Array,
+         notify: true,
+       },
++      // </if>
+ 
+       imageUrls_: {
+         type: Object,
+@@ -179,7 +194,9 @@
+         type: Array,
+       },
+ 
++      // <if expr="not is_macosx">
+       sortOrder: {type: Number},
++      // </if>
+ 
+       activeSortIndex: {type: Number},
+ 
+@@ -224,9 +241,11 @@
+         type: Boolean,
+       },
+ 
++      // <if expr="not is_macosx">
+       sectionVisibility_: {
+         type: Object,
+       },
++      // </if>
+ 
+       hasFoldersA_: {
+         type: Boolean,
+@@ -238,11 +257,10 @@
+       },
+       // </if>
+ 
++      // <if expr="not is_macosx">
+       firstSecondaryIndexA_: {
+         type: Number,
+       },
+-
+-      // <if expr="not is_macosx">
+       firstSecondaryIndexB_: {
+         type: Number,
+       },
+@@ -277,9 +295,15 @@
+   protected expandedFolderIds_: Set<string> = new Set();
+   protected bookmarkKey_ = (item: DisplayItem) => item.bookmark.id;
+ 
++  // <if expr="is_macosx">
++  private accessor activeSortIndex: SortOrder =
++      loadTimeData.getInteger('sortOrder');
++  // </if>
++  // <if expr="not is_macosx">
+   accessor activeFolderPath: BookmarksTreeNode[] = [];
+-  protected accessor activeSortIndex: number = 0;
++  private accessor activeSortIndex: number = 0;
+   private accessor sortOrder: SortOrder = 0;
++  // </if>
+   accessor contextMenuBookmark: BookmarksTreeNode|undefined;
+   accessor editing: boolean = false;
+   accessor hasSomeActiveFilter: boolean = false;
+@@ -317,7 +341,9 @@
+   private accessor hasLoadedData_: boolean = false;
+   protected accessor canDrag_: boolean = true;
+   protected accessor hasActiveDrag_: boolean = false;
++  // <if expr="not is_macosx">
+   protected accessor sectionVisibility_: ListSectionVisibility = {};
++  // </if>
+   protected accessor hasFoldersA_: boolean = false;
+   // <if expr="not is_macosx">
+   protected accessor hasFoldersB_: boolean = false;
+@@ -325,8 +351,8 @@
+   protected accessor scrollTarget_: HTMLElement = document.documentElement;
+   protected accessor shoppingCollectionFolderId_: string = '';
+   protected accessor updatedElementIds_: string[] = [];
+-  private accessor firstSecondaryIndexA_: number = -1;
+   // <if expr="not is_macosx">
++  private accessor firstSecondaryIndexA_: number = -1;
+   private accessor firstSecondaryIndexB_: number = -1;
+   private accessor activeFolderA_: BookmarksTreeNode|undefined = undefined;
+   private accessor activeFolderB_: BookmarksTreeNode|undefined = undefined;
+@@ -346,6 +372,7 @@
+     super.connectedCallback();
+     // <if expr="is_macosx">
+     this.classList.add('lune-bookmarks');
++    recordSortType(this.activeSortIndex);
+     for (const [name, key] of [
+       ['height', 'luneRowHeight'], ['radius', 'luneRowRadius'],
+       ['font-size', 'luneRowFontSize'], ['inset', 'luneRowInset'],
+@@ -408,15 +435,20 @@
+       this.onSearchChanged_();
+     }
+ 
+-    let displayListChanged = false;
+-    if (changedProperties.has('activeFolderPath') ||
+-        changedProperties.has('labels') ||
++    const displayListChanged =
++        // <if expr="is_macosx">
++        changedPrivateProperties.has('activeSortIndex') ||
++        // </if>
++        // <if expr="not is_macosx">
++        changedProperties.has('activeFolderPath') ||
+         changedPrivateProperties.has('sortOrder') ||
++        changedPrivateProperties.has('compact_') ||
++        // </if>
++        changedProperties.has('labels') ||
+         changedProperties.has('searchQuery') ||
+-        changedProperties.has('hasSomeActiveFilter') ||
+-        changedPrivateProperties.has('compact_')) {
++        changedProperties.has('hasSomeActiveFilter');
++    if (displayListChanged) {
+       this.updateDisplayList_();
+-      displayListChanged = true;
+     }
+ 
+     if (changedProperties.has('editing') ||
+@@ -425,9 +457,11 @@
+       this.canDrag_ = this.computeCanDrag_();
+     }
+ 
++    // <if expr="not is_macosx">
+     if (changedPrivateProperties.has('hasLoadedData_') || displayListChanged) {
+       this.sectionVisibility_ = this.computeSectionVisibility_();
+     }
++    // </if>
+   }
+ 
+   override firstUpdated(changedProperties: PropertyValues<this>) {
+@@ -554,19 +588,11 @@
+ 
+   /** PowerBookmarksDragDelegate */
+   getFallbackBookmark(): BookmarksTreeNode {
+-    // <if expr="is_macosx">
+-    const folder = this.getActiveFolder();
+-    if (folder) {
+-      return folder;
+-    }
+-    // </if>
+-    // Returning other bookmarks folder allows moving bookmarks to the root
+-    // folder
++    // <if expr="not is_macosx">
+     if (this.compact_) {
+-      return this.bookmarksService_.findBookmarkWithId(
+-          loadTimeData.getString('otherBookmarksId'))!;
++      return this.getRootFolder_();
+     }
+-
++    // </if>
+     return this.getParentFolder();
+   }
+ 
+@@ -661,34 +687,48 @@
+    * Returns true if children of the given folder are currently shown.
+    */
+   private visibleParent_(parent: BookmarksTreeNode): boolean {
++    const isTopLevel = parent.parentId ===
++        loadTimeData.getString('rootBookmarkId') &&
++        !this.bookmarkIsShowing_(parent);
+     // <if expr="is_macosx">
+-    if (this.expandedFolderIds_.has(parent.id) &&
+-        this.bookmarkIsShowing_(parent)) {
+-      return true;
+-    }
++    return isTopLevel || this.isExpandedFolderVisible_(parent);
+     // </if>
++    // <if expr="not is_macosx">
+     const activeFolder = this.getActiveFolder();
+-    return (!activeFolder &&
+-            parent.parentId === loadTimeData.getString('rootBookmarkId') &&
+-            !this.bookmarkIsShowing_(parent)) ||
+-        parent === activeFolder;
++    return (!activeFolder && isTopLevel) || parent === activeFolder;
++    // </if>
++  }
++
++  // <if expr="is_macosx">
++  private isExpandedFolderVisible_(folder: BookmarksTreeNode): boolean {
++    return this.expandedFolderIds_.has(folder.id) &&
++        this.bookmarkIsShowing_(folder);
+   }
++  // </if>
+ 
+   private bookmarkShouldShow_(bookmark: BookmarksTreeNode): boolean {
++    const parent =
++        this.bookmarksService_.findBookmarkWithId(bookmark.parentId)!;
+     if (this.hasSomeActiveFilter) {
++      // <if expr="is_macosx">
++      if (this.isExpandedFolderVisible_(parent)) {
++        return true;
++      }
++      // </if>
+       return this.bookmarksService_.bookmarkMatchesSearchQueryAndLabels(
+           bookmark, this.labels, this.searchQuery);
+     }
+-    return this.visibleParent_(
+-        this.bookmarksService_.findBookmarkWithId(bookmark.parentId)!);
++    return this.visibleParent_(parent);
+   }
+ 
++  // <if expr="not is_macosx">
+   getActiveFolder(): BookmarksTreeNode|undefined {
+     if (this.activeFolderPath.length) {
+       return this.activeFolderPath[this.activeFolderPath.length - 1];
+     }
+     return undefined;
+   }
++  // </if>
+ 
+   getBookmarkRowElement(id: string): PowerBookmarkRowElement|null {
+     return this.shadowRoot.querySelector<PowerBookmarkRowElement>(
+@@ -733,6 +773,27 @@
+     }
+   }
+ 
++  // <if expr="is_macosx">
++  private getTopLevelSearchResults_(matches: BookmarksTreeNode[]):
++      BookmarksTreeNode[] {
++    // A match shown inside an expanded folder needs no separate result row.
++    const nestedIds = new Set<string>();
++    const collectExpandedChildren = (folder: BookmarksTreeNode) => {
++      if (!this.expandedFolderIds_.has(folder.id)) {
++        return;
++      }
++      for (const child of folder.children ?? []) {
++        if (!nestedIds.has(child.id)) {
++          nestedIds.add(child.id);
++          collectExpandedChildren(child);
++        }
++      }
++    };
++    matches.forEach(collectExpandedChildren);
++    return matches.filter(node => !nestedIds.has(node.id));
++  }
++  // </if>
++
+   // <if expr="not is_macosx">
+   // The length of the active folder path from the last update. Used to
+   // determine navigation direction (forward vs. backward) for animations.
+@@ -740,12 +801,17 @@
+   // </if>
+ 
+   /**
+-   * Updates the lists of bookmarks and folders displayed to the user.
+-   * If folder navigation has occurred, it populates the inactive list buffer
+-   * and initiates a transition animation. Otherwise, it updates the active
+-   * list buffer directly.
++   * Updates the displayed bookmarks and folders.
+    */
+   private updateDisplayList_(noMetrics: boolean = false) {
++    // <if expr="is_macosx">
++    const matches = this.bookmarksService_.filterBookmarks(
++        undefined, this.activeSortIndex, this.searchQuery, this.labels);
++    const primaryList = this.hasSomeActiveFilter ?
++        this.getTopLevelSearchResults_(matches) : matches;
++    this.bookmarksService_.refreshDataForBookmarks(matches);
++    // </if>
++    // <if expr="not is_macosx">
+     const activeFolder = this.getActiveFolder();
+     const primaryList = this.bookmarksService_.filterBookmarks(
+         activeFolder, this.sortOrder, this.searchQuery, this.labels);
+@@ -759,6 +825,8 @@
+       this.bookmarksService_.refreshDataForBookmarks(secondaryList);
+     }
+ 
++    // </if>
++
+     const displayList: DisplayItem[] = [];
+     for (const node of primaryList) {
+       displayList.push({bookmark: node, depth: 0});
+@@ -767,6 +835,7 @@
+       }
+     }
+ 
++    // <if expr="not is_macosx">
+     const firstSecondaryIndex = displayList.length;
+ 
+     for (const node of secondaryList) {
+@@ -777,8 +846,6 @@
+     }
+ 
+ 
+-
+-    // <if expr="not is_macosx">
+     // If an animation is already in progress, finalize it immediately to
+     // prevent overlaps.
+     const wasTransitioning = this.transitioningList_ !== '';
+@@ -890,8 +957,6 @@
+           !!displayList && displayList.some(item => !item.bookmark.url);
+       // <if expr="is_macosx">
+       this.displayListA_ = displayList;
+-      this.firstSecondaryIndexA_ =
+-          secondaryList.length > 0 ? firstSecondaryIndex : -1;
+       this.hasFoldersA_ = hasFolders;
+       // </if>
+       // <if expr="not is_macosx">
+@@ -983,9 +1048,16 @@
+     this.style.setProperty('--lune-bookmark-row-inset', `${inset}px`);
+   }
+ 
++  // <if expr="is_macosx">
+   setNativeSortOrder(order: SortOrder) {
+-    this.$.heading.setNativeSortOrder(order);
++    if (order < SortOrder.kNewest || order >= SortOrder.kCount) {
++      return;
++    }
++    this.activeSortIndex = order;
++    this.bookmarksApi_.setSortOrder(order);
++    recordSortType(order);
+   }
++  // </if>
+ 
+   private getRowHeight_(): number {
+     // <if expr="is_macosx">
+@@ -1006,21 +1078,14 @@
+     const itemsCount = displayList ? displayList.length : 0;
+     return itemsCount * this.getRowHeight_();
+   }
+-  // </if>
+ 
+-  protected isFolderEmptyStateVisible_(_listId: string): boolean {
++  protected isFolderEmptyStateVisible_(listId: string): boolean {
+     if (!this.hasLoadedData_) {
+       return false;
+     }
+-    // <if expr="is_macosx">
+-    const displayList = this.displayListA_;
+-    const activeFolder = this.getActiveFolder();
+-    // </if>
+-    // <if expr="not is_macosx">
+-    const displayList = this.getDisplayList_(_listId);
++    const displayList = this.getDisplayList_(listId);
+     const activeFolder =
+-        _listId === 'a' ? this.activeFolderA_ : this.activeFolderB_;
+-    // </if>
++        listId === 'a' ? this.activeFolderA_ : this.activeFolderB_;
+     const hasShownBookmarks = !!displayList && displayList.length > 0;
+     const hasActiveFolder = !!activeFolder;
+     const hasSomeActiveFilter = this.hasSomeActiveFilter;
+@@ -1028,7 +1093,6 @@
+     return !hasShownBookmarks && !hasSomeActiveFilter && hasActiveFolder;
+   }
+ 
+-  // <if expr="not is_macosx">
+   private resetListBuffer_(listId: string) {
+     if (listId === 'a') {
+       this.displayListA_ = [];
+@@ -1208,12 +1272,11 @@
+     }
+   }
+ 
++  // <if expr="not is_macosx">
+   private openFolder_(bookmark: BookmarksTreeNode) {
+-    // <if expr="not is_macosx">
+     if (this.transitioningList_) {
+       return;
+     }
+-    // </if>
+     if (this.editing) {
+       return;
+     }
+@@ -1228,11 +1291,10 @@
+       }
+     });
+   }
++  // </if>
+ 
+   /**
+-   * Invoked when the user clicks a power bookmarks row. This will either
+-   * display children in the case of a folder row, or open the URL in the case
+-   * of a bookmark row.
++   * Activates a bookmark row.
+    */
+   protected onRowClicked_(
+       event: CustomEvent<{bookmark: BookmarksTreeNode, event: MouseEvent}>) {
+@@ -1244,11 +1306,21 @@
+     }
+     // </if>
+     if (!this.editing) {
+-      if (event.detail.bookmark.children) {
+-        this.openFolder_(event.detail.bookmark);
++      const {bookmark} = event.detail;
++      // <if expr="is_macosx">
++      const folderDepth = 0;
++      // </if>
++      // <if expr="not is_macosx">
++      const folderDepth = this.activeFolderPath.length;
++      if (bookmark.children) {
++        this.openFolder_(bookmark);
+       } else {
++      // </if>
++      // <if expr="is_macosx">
++      if (bookmark.url) {
++      // </if>
+         this.bookmarksApi_.openBookmark(
+-            event.detail.bookmark.id, this.activeFolderPath.length, {
++            bookmark.id, folderDepth, {
+               middleButton: event.detail.event.button === 1,
+               altKey: event.detail.event.altKey,
+               ctrlKey: event.detail.event.ctrlKey,
+@@ -1292,33 +1364,24 @@
+     this.renamingId = '';
+   }
+ 
+-  protected getRowHeading_(index: number, _listId: 'a'|'b'): string {
+-    const showHeadings =
+-        this.sectionVisibility_ && this.sectionVisibility_.filterHeadings;
+-    if (!showHeadings) {
++  // <if expr="not is_macosx">
++  protected getRowHeading_(index: number, listId: 'a'|'b'): string {
++    if (!this.sectionVisibility_.filterHeadings) {
+       return '';
+     }
+ 
+-    // <if expr="is_macosx">
+-    const firstSecondaryIndex = this.firstSecondaryIndexA_;
+-    // </if>
+-    // <if expr="not is_macosx">
+-    const firstSecondaryIndex = _listId === 'a' ? this.firstSecondaryIndexA_ :
++    const firstSecondaryIndex = listId === 'a' ? this.firstSecondaryIndexA_ :
+                                                  this.firstSecondaryIndexB_;
+-    // </if>
+     if (index === firstSecondaryIndex) {
+       return loadTimeData.getString('secondaryFilterHeading');
+     }
+-
+-    // <if expr="not is_macosx">
+     if (index === 0) {
+       return loadTimeData.getStringF(
+-          'primaryFilterHeading', this.getActiveFolderLabel_(_listId));
++          'primaryFilterHeading', this.getActiveFolderLabel_(listId));
+     }
+-    // </if>
+-
+     return '';
+   }
++  // </if>
+ 
+   protected notifyBookmarksListResize_() {
+     this.getActiveList_().fillCurrentViewport();
+@@ -1337,9 +1400,7 @@
+   }
+ 
+ 
+-  /**
+-   * Toggles the given label between active and inactive.
+-   */
++  // <if expr="not is_macosx">
+   /**
+    * Moves the displayed folders up one level when the back button is clicked.
+    */
+@@ -1352,6 +1413,7 @@
+   private dispatchActiveFolderPathChanged_() {
+     this.fire('active-folder-path-changed', {value: this.activeFolderPath});
+   }
++  // </if>
+ 
+   protected onShowContextMenu_(
+       event: CustomEvent<{bookmark: BookmarksTreeNode, event: MouseEvent}>) {
+@@ -1364,16 +1426,26 @@
+   }
+ 
+   getParentFolder(): BookmarksTreeNode {
+-    return this.getActiveFolder() ||
+-        this.bookmarksService_.findBookmarkWithId(
+-            loadTimeData.getString('otherBookmarksId'))!;
++    // <if expr="not is_macosx">
++    return this.getActiveFolder() || this.getRootFolder_();
++    // </if>
++    // <if expr="is_macosx">
++    return this.getRootFolder_();
++    // </if>
++  }
++
++  private getRootFolder_(): BookmarksTreeNode {
++    return this.bookmarksService_.findBookmarkWithId(
++        loadTimeData.getString('otherBookmarksId'))!;
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onAddNewFolderClick_(event: MouseEvent) {
+     event.preventDefault();
+     event.stopPropagation();
+     this.addFolderFromMenu();
+   }
++  // </if>
+ 
+   addFolderFromMenu(newParent = this.getParentFolder()) {
+     if (editingDisabledByPolicy([newParent])) {
+@@ -1393,6 +1465,7 @@
+         });
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onViewToggled_() {
+     this.compact_ = !this.compact_;
+     this.notifyBookmarksListResize_();
+@@ -1419,6 +1492,7 @@
+       bookmarksList: hasShownBookmarks,
+     };
+   }
++  // </if>
+ 
+   private onShownBookmarksResize_() {
+     // <if expr="is_macosx">
+@@ -1438,11 +1512,13 @@
+         this.$.scroller.scrollHeight > this.$.scroller.offsetHeight);
+   }
+ 
++  // <if expr="not is_macosx">
+   protected onSortChanged_(
+       e: CustomEvent<{index: number, sortOrder: SortOrder}>) {
+     this.activeSortIndex = e.detail.index;
+     this.sortOrder = e.detail.sortOrder;
+   }
++  // </if>
+ }
+ 
+ declare global {
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.css
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.css
+@@ -248,59 +248,3 @@
+     opacity: 1;
+   }
+ }
+-
+-.lune-folder-heading {
+-  align-items: center;
+-  display: grid;
+-  grid-template-columns: calc(var(--lune-bookmark-row-inline-padding) +
+-      var(--lune-bookmark-disclosure-column-width)) minmax(0, 1fr);
+-  height: var(--lune-bookmark-row-height);
+-  padding-inline-end: var(--lune-bookmark-row-inline-padding);
+-  user-select: none;
+-}
+-
+-.lune-folder-heading h1 {
+-  color: var(--cr-primary-text-color);
+-  font-size: var(--lune-bookmark-row-font-size);
+-  font-weight: 600;
+-  margin: 0;
+-  margin-inline-start: 1px;
+-  overflow: hidden;
+-  mask-image: linear-gradient(to right, black calc(100% - 14px), transparent);
+-  text-overflow: clip;
+-  white-space: nowrap;
+-}
+-
+-:host-context([dir=rtl]) .lune-folder-heading h1 {
+-  mask-image: linear-gradient(to left, black calc(100% - 14px), transparent);
+-}
+-
+-.lune-folder-back {
+-  align-items: center;
+-  appearance: none;
+-  aspect-ratio: 1;
+-  background: transparent;
+-  border: 0;
+-  border-radius: 50%;
+-  color: var(--cr-secondary-text-color);
+-  cursor: default;
+-  display: flex;
+-  justify-content: center;
+-  padding: 0;
+-  width: 100%;
+-}
+-
+-.lune-folder-back:hover {
+-  background: var(--cr-hover-background-color);
+-}
+-
+-.lune-folder-back span {
+-  background: currentColor;
+-  height: 16px;
+-  mask: url('images/symbols/chevron.left.png') center / contain no-repeat;
+-  width: 16px;
+-}
+-
+-:host-context([dir=rtl]) .lune-folder-back span {
+-  transform: scaleX(-1);
+-}
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.html.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.html.ts
+@@ -8,17 +8,6 @@
+ 
+ export function getHtml(this: PowerBookmarksListHeaderElement) {
+   return html`<!--_html_template_start_-->
+-<if expr="is_macosx">
+-<div class="lune-folder-heading">
+-  <button class="lune-folder-back" type="button"
+-      title="$i18n{tooltipBack}" aria-label="${this.getBackButtonLabel_()}"
+-      ?disabled="${this.disableBackButton_()}" @click="${this.onBackButtonClick_}">
+-    <span aria-hidden="true"></span>
+-  </button>
+-  <h1>${this.getActiveFolderLabel_()}</h1>
+-</div>
+-</if>
+-<if expr="not is_macosx">
+ <div id="header-container">
+   <div id="navigation-container" class="${this.getTitleContainerClass_()}">
+     <div id="root-header" class="${this.getRootHeaderClass_()}">
+@@ -78,6 +67,5 @@
+     </button>
+   `)}
+ </cr-action-menu>
+-</if>
+ <!--_html_template_end_-->`;
+ }
+--- a/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.ts
++++ b/chrome/browser/resources/side_panel/bookmarks/power_bookmarks_list_header.ts
+@@ -11,10 +11,8 @@
+ import '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
+ import '//resources/cr_elements/icons.html.js';
+ 
+-// <if expr="not is_macosx">
+ import type {CrActionMenuElement} from '//resources/cr_elements/cr_action_menu/cr_action_menu.js';
+ import type {CrIconButtonElement} from '//resources/cr_elements/cr_icon_button/cr_icon_button.js';
+-// </if>
+ import {loadTimeData} from '//resources/js/load_time_data.js';
+ import type {PropertyValues} from '//resources/lit/v3_0/lit.rollup.js';
+ import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+@@ -35,7 +33,6 @@
+   lowerLabel: string;
+ }
+ 
+-// <if expr="not is_macosx">
+ export interface PowerBookmarksListHeaderElement {
+   $: {
+     editButton: CrIconButtonElement,
+@@ -44,7 +41,6 @@
+   };
+ }
+ 
+-// </if>
+ export class PowerBookmarksListHeaderElement extends CrLitElement {
+   static get is() {
+     return 'power-bookmarks-list-header';
+@@ -68,14 +64,12 @@
+       editing: {type: Boolean},
+       sortTypes_: {type: Array},
+       webuiRoundedIconsEnabled_: {type: Boolean},
+-      // <if expr="not is_macosx">
+-      titleA_: {type: String},
++            titleA_: {type: String},
+       titleB_: {type: String},
+       activeTitle_: {type: String},
+       transitioningTitle_: {type: String},
+       transitionDirection_: {type: String},
+-      // </if>
+-    };
++          };
+   }
+ 
+   private bookmarksApi_: BookmarksApiProxy =
+@@ -84,16 +78,14 @@
+   accessor compact: boolean = false;
+   accessor disableEdit: boolean = false;
+   accessor editing: boolean = false;
+-  // <if expr="not is_macosx">
+-  protected accessor titleA_: string = '';
++    protected accessor titleA_: string = '';
+   protected accessor titleB_: string = '';
+   private accessor activeTitle_: 'a'|'b' = 'a';
+   private accessor transitioningTitle_: 'a'|'b'|'' = '';
+   private accessor transitionDirection_: 'forward'|'backward'|'' = '';
+   private rootTransitioning_: boolean = false;
+   private titleTransitionTimer_: number|null = null;
+-  // </if>
+-  protected accessor activeSortType_: SortOption;
++    protected accessor activeSortType_: SortOption;
+   private accessor activeSortIndex_: number =
+       loadTimeData.getInteger('sortOrder');
+   protected accessor sortTypes_: SortOption[] = [
+@@ -136,19 +128,15 @@
+   override connectedCallback() {
+     super.connectedCallback();
+     recordSortType(this.sortTypes_[this.activeSortIndex_]!.sortOrder);
+-    // <if expr="not is_macosx">
+-    this.titleA_ = getFolderLabel(this.activeFolder);
+-    // </if>
+-  }
++        this.titleA_ = getFolderLabel(this.activeFolder);
++      }
+ 
+-  // <if expr="not is_macosx">
+-  override disconnectedCallback() {
++    override disconnectedCallback() {
+     super.disconnectedCallback();
+     if (this.titleTransitionTimer_) {
+       clearTimeout(this.titleTransitionTimer_);
+     }
+   }
+-  // </if>
+ 
+   override willUpdate(changedProperties: PropertyValues<this>) {
+     super.willUpdate(changedProperties);
+@@ -159,8 +147,7 @@
+       this.onActiveSortIndexChanged_();
+     }
+ 
+-    // <if expr="not is_macosx">
+-    if (changedProperties.has('activeFolder')) {
++        if (changedProperties.has('activeFolder')) {
+       if (this.transitioningTitle_ === '') {
+         const label = getFolderLabel(this.activeFolder);
+         if (this.activeTitle_ === 'a') {
+@@ -170,8 +157,7 @@
+         }
+       }
+     }
+-    // </if>
+-  }
++      }
+ 
+   protected getBackButtonLabel_(): string {
+     const parentFolder = this.bookmarksService_.findBookmarkWithId(
+@@ -180,24 +166,15 @@
+         'backButtonLabel', getFolderLabel(parentFolder));
+   }
+ 
+-  // <if expr="not is_macosx">
+-  protected shouldHideBackButton_(): boolean {
++    protected shouldHideBackButton_(): boolean {
+     return !this.activeFolder;
+   }
+-  // </if>
+ 
+   protected disableBackButton_(): boolean {
+     return !this.activeFolder || this.editing;
+   }
+ 
+-  // <if expr="is_macosx">
+-  protected getActiveFolderLabel_(): string {
+-    return getFolderLabel(this.activeFolder);
+-  }
+-  // </if>
+-
+-  // <if expr="not is_macosx">
+-  protected getViewButtonIcon_() {
++    protected getViewButtonIcon_() {
+     return this.compact ? (loadTimeData.getBoolean('webuiRoundedIconsEnabled') ?
+                                'bookmarks:view-list' :
+                                'bookmarks:compact-view-old') :
+@@ -216,13 +193,11 @@
+                           loadTimeData.getString('switchToCompactView');
+   }
+ 
+-  // </if>
+-  protected onBackButtonClick_() {
++    protected onBackButtonClick_() {
+     this.fire('back-clicked');
+   }
+ 
+-  // <if expr="not is_macosx">
+-  protected onShowSortMenuClick_(event: MouseEvent) {
++    protected onShowSortMenuClick_(event: MouseEvent) {
+     event.preventDefault();
+     event.stopPropagation();
+     this.$.sortMenu.showAt(event.target as HTMLElement);
+@@ -260,15 +235,7 @@
+     this.changeSortOrder_(index);
+   }
+ 
+-  // </if>
+-  setNativeSortOrder(order: SortOrder) {
+-    const index = this.sortTypes_.findIndex(option => option.sortOrder === order);
+-    if (index !== -1) {
+-      this.changeSortOrder_(index);
+-    }
+-  }
+-
+-  private changeSortOrder_(index: number) {
++    private changeSortOrder_(index: number) {
+     const sortOption = this.sortTypes_[index]!;
+     this.activeSortIndex_ = index;
+     this.bookmarksApi_.setSortOrder(sortOption.sortOrder);
+@@ -283,8 +250,7 @@
+     });
+   }
+ 
+-  // <if expr="not is_macosx">
+-  protected getTitleContainerClass_(): string {
++    protected getTitleContainerClass_(): string {
+     return this.transitionDirection_ ?
+         `direction-${this.transitionDirection_}` :
+         '';
+@@ -365,8 +331,7 @@
+       this.rootTransitioning_ = false;
+     }, 200);
+   }
+-  // </if>
+-}
++  }
+ 
+ declare global {
+   interface HTMLElementTagNameMap {
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -1389,7 +1389,6 @@
+   views::ViewTracker _closeHost;
+   base::WeakPtr<BookmarksPageHandler> _handler;
+   base::CallbackListSubscription _stateObservation;
+-  base::CallbackListSubscription _searchClearObservation;
+ }
+ 
+ - (instancetype)initWithFrame:(NSRect)frame {
+@@ -1538,7 +1537,6 @@
+     return;
+   }
+   _stateObservation = {};
+-  _searchClearObservation = {};
+   if (_searching) {
+     [self endSearchAndRestoreFocus:NO animate:NO];
+   }
+@@ -1548,10 +1546,6 @@
+     _stateObservation = handler->ObserveNativeToolbar(base::BindRepeating(
+         [](__weak HeliumBookmarksToolbar* target) { [target updateButtons]; },
+         toolbar));
+-    _searchClearObservation = handler->ObserveNativeSearchClear(
+-        base::BindRepeating([](__weak HeliumBookmarksToolbar* target) {
+-          [target endSearchAndRestoreFocus:NO animate:YES];
+-        }, toolbar));
+   }
+   [self updateButtons];
+ }
+--- a/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks.mojom
++++ b/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks.mojom
+@@ -197,7 +197,6 @@
+ 
+   // macOS-only native surface integration.
+   SetNativeToolbarState(bool can_add, bool can_create_folder);
+-  ClearNativeBookmarkSearch();
+   ShowNativeBookmarkBackgroundMenu(gfx.mojom.Point point);
+   StartNativeBookmarkDrag(int64 id, gfx.mojom.Rect row, gfx.mojom.Point pointer)
+       => (bool started);
+--- a/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks_page_handler.cc
++++ b/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks_page_handler.cc
+@@ -806,15 +806,6 @@
+   return native_toolbar_observers_.Add(std::move(callback));
+ }
+ 
+-base::CallbackListSubscription BookmarksPageHandler::ObserveNativeSearchClear(
+-    base::RepeatingClosure callback) {
+-  return native_search_clear_observers_.Add(std::move(callback));
+-}
+-
+-void BookmarksPageHandler::ClearNativeBookmarkSearch() {
+-  native_search_clear_observers_.Notify();
+-}
+-
+ void BookmarksPageHandler::SetNativeSearch(const std::string& query) {
+   page_->OnNativeBookmarkSearch(query);
+ }
+--- a/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks_page_handler.h
++++ b/chrome/browser/ui/webui/side_panel/bookmarks/bookmarks_page_handler.h
+@@ -96,7 +96,6 @@
+   void GetAllBookmarks(GetAllBookmarksCallback callback) override;
+ 
+   void SetNativeToolbarState(bool can_add, bool can_create_folder) override;
+-  void ClearNativeBookmarkSearch() override;
+   void ShowNativeBookmarkBackgroundMenu(const gfx::Point& point) override;
+   void StartNativeBookmarkDrag(int64_t id, const gfx::Rect& row,
+                                const gfx::Point& pointer,
+@@ -121,8 +120,6 @@
+   base::WeakPtr<BookmarksPageHandler> GetWeakPtr();
+   base::CallbackListSubscription ObserveNativeToolbar(
+       base::RepeatingClosure callback);
+-  base::CallbackListSubscription ObserveNativeSearchClear(
+-      base::RepeatingClosure callback);
+   void SetNativeSearch(const std::string& query);
+   void UpdateNativeRowInset(int inset);
+   void AddFromNativeToolbar();
+@@ -186,7 +183,6 @@
+   bool can_add_ = false;
+   bool can_create_folder_ = false;
+   base::RepeatingClosureList native_toolbar_observers_;
+-  base::RepeatingClosureList native_search_clear_observers_;
+ 
+   base::WeakPtrFactory<BookmarksPageHandler> weak_ptr_factory_{this};
+ };
