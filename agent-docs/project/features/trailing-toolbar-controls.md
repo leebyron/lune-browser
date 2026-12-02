@@ -48,13 +48,27 @@ shares the title baseline area while the title stays centered in the panel.
 Use the native popover components for titles, footer dividers, footer actions
 and adjacent action hit targets. Popover rules use the AppKit separator color.
 
-Extensions groups actions under the existing site-access headings. Each 40 pt
-row reveals Pin and More options on hover or keyboard focus. Right-clicking an
-extension in the toolbar or popover opens the same AppKit menu as More options.
-The bundled uBlock action uses its toolbar artwork in the popover. Manage
-Extensions uses `gearshape`. Its icon slot, label spacing and hover geometry
-are shared with Show All Downloads.
+Show all extensions in one alphabetical list. Permission changes update the
+site-access button in place. Keep each row 40 pt tall and reveal Pin on hover
+or keyboard focus. Use the standard instant circular hover highlight for
+the site-access button.
 
+Use `eye` for granted access and `eye.slash` otherwise. Use the localized
+context-menu labels for granted and unavailable access. Use **Access requested**
+when the crossed-eye button can change site access. Use the same text for the
+tooltip and accessible name. A disabled crossed eye appears on row hover and
+keeps its layout space and accessible label at rest.
+
+Open the existing site access submenu as a native menu below the access button.
+Right-clicking a row and right-clicking a pinned extension use the same menu
+model. Both end with the existing Pin or Unpin command when the toolbar allows
+pinning. Preserve incognito and administrator pinning restrictions.
+
+The bundled uBlock action uses its toolbar artwork in the popover. Manage
+Extensions uses `gearshape` and shares its icon slot, label spacing and hover
+geometry with Show All Downloads.
+
+[Site access validation](../builds/2026-12-02-extensions-site-access.json)
 [Paired build and popover checks](../builds/2026-11-28-native-toolbar-popovers.json)
 
 ## Site Information popover
