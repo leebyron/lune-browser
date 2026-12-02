@@ -1,0 +1,130 @@
+--- a/chrome/browser/ui/actions/chrome_actions.cc
++++ b/chrome/browser/ui/actions/chrome_actions.cc
+@@ -27,7 +27,7 @@ void InitializeActionIdStringMapping() {
+   actions::ActionIdMap::AddActionIdToStringMappings(
+       base::flat_map<actions::ActionId, std::string>(
+           std::vector<std::pair<actions::ActionId, std::string>>{
+-              TOOLBAR_PINNABLE_ACTION_IDS}));
++              TOOLBAR_PINNABLE_ACTION_IDS E(kActionAppMenuRoot)}));
+ 
+ #include "ui/actions/action_id_macros.inc"
+ #undef MAP_ACTION_IDS_TO_STRINGS
+@@ -43,7 +43,7 @@ void InitializeActionIdStringMapping() {
+   actions::ActionIdMap::AddStringToActionIdMappings(
+       base::flat_map<std::string, actions::ActionId>(
+           std::vector<std::pair<std::string, actions::ActionId>>{
+-              TOOLBAR_PINNABLE_ACTION_IDS}));
++              TOOLBAR_PINNABLE_ACTION_IDS E(kActionAppMenuRoot)}));
+ 
+ #include "ui/actions/action_id_macros.inc"
+ #undef MAP_STRING_TO_ACTION_IDS
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
+@@ -47,19 +47,22 @@ namespace {
+ // the PinnedToolbarActionsModel.
+ bool IsPinStateManagedByPrefs(actions::ActionId action_id) {
+   return action_id == kActionSplitTab || action_id == kActionForward ||
+-         action_id == kActionHome || action_id == kActionExtensions;
++         action_id == kActionHome || action_id == kActionExtensions ||
++         action_id == kActionAvatar || action_id == kActionAppMenuRoot;
+ }
+ 
+ // Helper function to get the pref name for a given action id.
+ // Only valid for actions that have their pin state managed by prefs.
+ std::string_view GetPrefForActionId(actions::ActionId action_id) {
+-  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 4>
++  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 6>
+       action_id_to_pref =
+           base::MakeFixedFlatMap<actions::ActionId, std::string_view>(
+               {{kActionSplitTab, prefs::kPinSplitTabButton},
+                {kActionForward, prefs::kShowForwardButton},
+                {kActionHome, prefs::kShowHomeButton},
+-               {kActionExtensions, prefs::kShowExtensionsButton}});
++               {kActionExtensions, prefs::kShowExtensionsButton},
++               {kActionAvatar, prefs::kShowAvatarButton},
++               {kActionAppMenuRoot, prefs::kShowMenuButton}});
+ 
+   return action_id_to_pref.at(action_id);
+ }
+@@ -196,6 +199,9 @@ bool PinnedActionToolbarButtonMenuModel:
+     // abstract-base-class is removed and should be used to update the
+     // ActionItem's enabled property.
+     tabs::TabInterface* tab = browser_->GetTabStripModel()->GetActiveTab();
++    if (!tab) {
++      return false;
++    }
+     customize_chrome::SidePanelController* side_panel_controller =
+         customize_chrome::SidePanelController::Get(
+             tab->GetUnownedUserDataHost());
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -694,6 +694,14 @@ void ToolbarButton::ShowDropDownMenu(ui:
+   ShowMenuForModel(source_type, model_.get());
+ }
+ 
++void ToolbarButton::SetNativeContextMenuModel(
++    std::unique_ptr<ui::MenuModel> model) {
++  DCHECK(!model_);
++  model_ = std::move(model);
++  trigger_menu_on_long_press_ = false;
++  UseNativeContextMenu();
++}
++
+ void ToolbarButton::UseNativeContextMenu() {
+   SetProperty(kUseNativeContextMenu, true);
+ }
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.h
+@@ -179,6 +179,9 @@ class ToolbarButton : public views::Labe
+ 
+   ui::MenuModel* menu_model() { return model_.get(); }
+ 
++  // Installs an AppKit context menu without changing primary click or hold.
++  void SetNativeContextMenuModel(std::unique_ptr<ui::MenuModel> model);
++
+   void set_menu_identifier(ui::ElementIdentifier menu_identifier) {
+     menu_identifier_ = menu_identifier;
+   }
+@@ -357,7 +360,7 @@ class ToolbarButton : public views::Labe
+ 
+   // Whether the menu should be shown when there is a long mouse press or a drag
+   // event.
+-  const bool trigger_menu_on_long_press_;
++  bool trigger_menu_on_long_press_;
+ 
+   // Determines whether to highlight the button for in-product help.
+   // TODO(crbug.com/40258442): Remove this member after issue is addressed.
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -115,6 +115,7 @@
+ #include "chrome/browser/ui/views/toolbar/chrome_labs/chrome_labs_coordinator.h"
+ #include "chrome/browser/ui/views/toolbar/home_button.h"
+ #include "chrome/browser/ui/views/toolbar/overflow_menu.h"
++#include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.h"
+ #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h"
+ #include "chrome/browser/ui/views/toolbar/reload_button.h"
+ #include "chrome/browser/ui/views/toolbar/split_tabs_button.h"
+@@ -779,6 +780,11 @@ void ToolbarView::Init() {
+ 
+   if (!features::IsWebUIAvatarButtonEnabled()) {
+     avatar_ = AddChildView(std::make_unique<AvatarToolbarButton>(browser_));
++#if BUILDFLAG(IS_MAC)
++    avatar_->SetNativeContextMenuModel(
++        std::make_unique<PinnedActionToolbarButtonMenuModel>(
++            browser_, kActionAvatar, /*use_native_style=*/true));
++#endif
+     bool show_avatar_toolbar_button =
+         AvatarToolbarButtonInterface::CanShowForProfile(browser_->GetProfile());
+ 
+@@ -807,6 +813,11 @@ void ToolbarView::Init() {
+   // properties here, and the control is added as part of the WebUI toolbar.
+   if (!features::IsWebUIAppMenuButtonEnabled()) {
+     auto app_menu_button = std::make_unique<BrowserAppMenuButton>(this);
++#if BUILDFLAG(IS_MAC)
++    app_menu_button->SetNativeContextMenuModel(
++        std::make_unique<PinnedActionToolbarButtonMenuModel>(
++            browser_, kActionAppMenuRoot, /*use_native_style=*/true));
++#endif
+     app_menu_button->SetFlipCanvasOnPaintForRTLUI(true);
+     app_menu_button->GetViewAccessibility().SetName(
+         l10n_util::GetStringUTF16(IDS_ACCNAME_APP));
