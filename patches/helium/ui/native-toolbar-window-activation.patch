@@ -1,0 +1,446 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -917,6 +917,7 @@ bool WindowReceivesToolbarPointer(NSWind
+   auto* widget =
+       views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
+   if (_buttons.empty() || (widget && widget->dragged_view()) ||
++      !helium::IsNativeToolbarWindowActive(self.window) ||
+       !WindowReceivesToolbarPointer(window, NSEvent.mouseLocation)) {
+     _highlight.hidden = YES;
+     return;
+@@ -955,6 +956,7 @@ bool WindowReceivesToolbarPointer(NSWind
+ @property(nonatomic, readonly) BOOL showsHoverOrFocus;
+ @property(nonatomic, copy) void (^onHoverOrFocusChanged)(void);
+ - (BOOL)isPointerOverButton;
++- (NSColor*)activeToolbarTint;
+ @end
+ 
+ @implementation HeliumGlassToolbarButton {
+@@ -965,6 +967,7 @@ bool WindowReceivesToolbarPointer(NSWind
+   CGFloat _hoverAmount;
+   CGFloat _hoverFadeFrom;
+   NSTimeInterval _hoverFadeStart;
++  HeliumToolbarWindowActivation* _activation;
+ }
+ @synthesize hoverAmount = _hoverAmount;
+ @synthesize onHoverOrFocusChanged = _onHoverOrFocusChanged;
+@@ -973,13 +976,19 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ - (void)viewDidMoveToWindow {
+   [super viewDidMoveToWindow];
+-  if (!self.window) {
++  _activation = nil;
++  if (self.window) {
++    __weak HeliumGlassToolbarButton* weakSelf = self;
++    _activation = [[HeliumToolbarWindowActivation alloc]
++        initWithChangeHandler:^{ weakSelf.needsDisplay = YES; }];
++  } else {
+     [_hoverTimer invalidate];
+     _hoverTimer = nil;
+     _hovered = NO;
+     _focused = NO;
+     _hoverAmount = 0;
+   }
++  self.needsDisplay = YES;
+ }
+ - (BOOL)showsHoverOrFocus {
+   return self.enabled && !self.hidden &&
+@@ -1085,10 +1094,20 @@ bool WindowReceivesToolbarPointer(NSWind
+ - (void)mouseExited:(NSEvent*)event {
+   [self setHovered:NO];
+ }
++- (NSColor*)activeToolbarTint {
++  return nil;
++}
+ - (void)drawRect:(NSRect)dirtyRect {
+-  const BOOL pressed = self.cell.isHighlighted &&
++  const bool active = helium::IsNativeToolbarWindowActive(self.window);
++  NSColor* tint = active && self.enabled
++                      ? [self activeToolbarTint]
++                      : NSColor.disabledControlTextColor;
++  if (self.contentTintColor != tint && ![self.contentTintColor isEqual:tint]) {
++    self.contentTintColor = tint;
++  }
++  const BOOL pressed = active && self.cell.isHighlighted &&
+                        (NSEvent.pressedMouseButtons & 1);
+-  if (!self.bordered && self.enabled &&
++  if (active && !self.bordered && self.enabled &&
+       (pressed || [self isPointerOverButton])) {
+     // A button only fills the hover circle if it owns the entire glass
+     // content area. Navigation, sidebar, and close all share this rule.
+@@ -1138,20 +1157,15 @@ bool WindowReceivesToolbarPointer(NSWind
+   }
+   return YES;
+ }
+-- (void)drawRect:(NSRect)dirtyRect {
++- (NSColor*)activeToolbarTint {
+   NSColor* tint = NSColor.secondaryLabelColor;
+-  if (!self.enabled) {
+-    tint = NSColor.disabledControlTextColor;
+-  } else if (self.cell.isHighlighted) {
++  if (self.cell.isHighlighted) {
+     tint = [tint colorWithSystemEffect:NSColorSystemEffectPressed];
+   } else if (!self.decorative) {
+     NSColor* hover = [tint colorWithSystemEffect:NSColorSystemEffectRollover];
+     tint = [tint blendedColorWithFraction:self.hoverAmount ofColor:hover];
+   }
+-  if (![self.contentTintColor isEqual:tint]) {
+-    self.contentTintColor = tint;
+-  }
+-  [super drawRect:dirtyRect];
++  return tint;
+ }
+ @end
+ 
+@@ -1192,60 +1206,6 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ @end
+ 
+-// Borderless symbol buttons do not receive the native traffic lights' inactive
+-// window treatment. Keep the sidebar action enabled while matching that state.
+-@interface HeliumSidebarPinButton : HeliumGlassToolbarButton
+-@end
+-@implementation HeliumSidebarPinButton {
+-  NSMutableArray<id>* _activationObservers;
+-}
+-- (void)stopObservingActivation {
+-  for (id observer in _activationObservers) {
+-    [NSNotificationCenter.defaultCenter removeObserver:observer];
+-  }
+-  [_activationObservers removeAllObjects];
+-}
+-- (void)dealloc {
+-  [self stopObservingActivation];
+-}
+-- (void)updateActivationTint {
+-  NSWindow* window = self.window;
+-  NSWindow* key = NSApp.keyWindow;
+-  const BOOL palette_has_focus = key.parentWindow == window &&
+-      [key.identifier isEqualToString:
+-          @(HeliumCommandBarController::kPaletteWindowIdentifier)];
+-  const BOOL active =
+-      NSApp.active && window && (window.isKeyWindow || palette_has_focus);
+-  // A command palette takes AppKit key status on behalf of its browser.
+-  self.contentTintColor = active ? nil : NSColor.disabledControlTextColor;
+-}
+-- (void)viewDidMoveToWindow {
+-  [super viewDidMoveToWindow];
+-  [self stopObservingActivation];
+-  if (self.window) {
+-    _activationObservers = [NSMutableArray array];
+-    __weak HeliumSidebarPinButton* weakSelf = self;
+-    for (NSNotificationName name in @[
+-           NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+-           NSApplicationDidBecomeActiveNotification,
+-           NSApplicationDidResignActiveNotification
+-         ]) {
+-      const BOOL window_notification =
+-          [name isEqualToString:NSWindowDidBecomeKeyNotification] ||
+-          [name isEqualToString:NSWindowDidResignKeyNotification];
+-      id observer = [NSNotificationCenter.defaultCenter
+-          addObserverForName:name
+-                      object:window_notification ? nil : NSApp
+-                       queue:nil
+-                  usingBlock:^(NSNotification* notification) {
+-                    [weakSelf updateActivationTint];
+-                  }];
+-      [_activationObservers addObject:observer];
+-    }
+-  }
+-  [self updateActivationTint];
+-}
+-@end
+ 
+ namespace {
+ bool ShowsNativeTabSearch(BrowserView* view) {
+@@ -1277,7 +1237,7 @@ int SidebarPillWidth(bool show_search, b
+   }
+   _browser = view->GetAsWeakPtr();
+   _host.SetView(host);
+-  _button = [HeliumSidebarPinButton
++  _button = [HeliumGlassToolbarButton
+       buttonWithImage:[NSImage imageWithSystemSymbolName:
+                                    @(helium::command_symbols::kSidebarLeft)
+                                 accessibilityDescription:nil]
+@@ -3622,6 +3582,31 @@ CABasicAnimation* AddressFocusAnimation(
+   NSImage* _defaultPageSymbol;
+   NSImage* _searchSymbol;
+   HeliumHeaderSymbolButton* _reload;
++  HeliumToolbarWindowActivation* _activation;
++}
++
++- (void)viewDidMoveToWindow {
++  [super viewDidMoveToWindow];
++  _activation = nil;
++  if (self.window) {
++    __weak HeliumFloatingAddressBar* weakSelf = self;
++    _activation = [[HeliumToolbarWindowActivation alloc]
++        initWithChangeHandler:^{ [weakSelf updateWindowForeground]; }];
++  }
++  [self updateWindowForeground];
++}
++
++- (void)updateWindowForeground {
++  // Keep the address editor readable while AppKit preserves its focus
++  // across a window or application deactivation.
++  const bool use_active_color =
++      _editing || helium::IsNativeToolbarWindowActive(self.window);
++  NSColor* color = use_active_color ? NSColor.controlTextColor
++                                    : NSColor.disabledControlTextColor;
++  if (![_address.textColor isEqual:color]) {
++    _address.textColor = color;
++    _address.currentEditor.textColor = color;
++  }
+ }
+ 
+ - (void)resetCursorRects {
+@@ -4057,6 +4042,7 @@ CABasicAnimation* AddressFocusAnimation(
+   const CGFloat previousTextOrigin = [self presentedAddressTextOriginInWindow];
+   _editing = YES;
+   _address.userEditing = YES;
++  [self updateWindowForeground];
+   _address.frame = HeliumAddressEditingFrame(_addressContainer.bounds);
+   _address.alignment = NSTextAlignmentLeft;
+   // Match the normal omnibox's editing text, including an empty new-tab
+@@ -4197,6 +4183,7 @@ CABasicAnimation* AddressFocusAnimation(
+   _scopePill.hidden = YES;
+   _address.frame = _addressContainer.bounds;
+   _address.userEditing = NO;
++  [self updateWindowForeground];
+   [self.window invalidateCursorRectsForView:self];
+   _autocomplete->Stop(AutocompleteStopReason::kClobbered);
+   _results.clear();
+@@ -5849,6 +5836,7 @@ int BrowserFrameViewMac::FloatingToolbar
+         BrowserView::kBrowserViewKey, GetBrowserView());
+     auto root = std::make_unique<views::View>();
+     root->SetLayoutManager(std::make_unique<FloatingToolbarLayout>());
++    helium::TrackNativeToolbarArtworkActivation(*root);
+     floating_toolbar_widget_->SetContentsView(std::move(root));
+     auto* material_host = GetBrowserView()->AddChildView(
+         std::make_unique<views::NativeViewHost>());
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -126,6 +126,8 @@ std::optional<int> NativeNoticeToolbarBo
+ 
+ SkColor NativeTabCaptureColor(const views::View* view);
+ inline constexpr int kNativePopoverRowCornerRadius = 11;
++// Apply AppKit's inactive artwork contrast to a Views icon or icon group.
++void TrackNativeToolbarArtworkActivation(views::View& view);
+ inline constexpr int kNativeToolbarArtworkSize = 16;
+ inline constexpr int kNativeDownloadButtonSize = 36;
+ inline constexpr int kNativeDownloadSymbolPointSize = 13;
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.h
+@@ -10,6 +10,11 @@
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/color/color_provider_key.h"
+ 
++// Observes AppKit key-window and application changes for a chrome window.
++@interface HeliumToolbarWindowActivation : NSObject
++- (instancetype)initWithChangeHandler:(void (^)(void))handler;
++@end
++
+ class BrowserView;
+ 
+ namespace views {
+@@ -18,6 +23,9 @@ class Widget;
+ 
+ namespace helium {
+ 
++// Panel and palette descendants retain activation for the owning browser.
++bool IsNativeToolbarWindowActive(NSWindow* window);
++
+ CGFloat NativeWindowControlOffset(NSWindow* window, NSUInteger index);
+ CGFloat NativeWindowControlsWidth(NSWindow* window);
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -67,6 +67,36 @@
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
++@implementation HeliumToolbarWindowActivation {
++  void (^_handler)(void);
++}
++- (instancetype)initWithChangeHandler:(void (^)(void))handler {
++  self = [super init];
++  if (self) {
++    _handler = [handler copy];
++    for (NSNotificationName name in @[
++           NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
++           NSWindowDidBecomeMainNotification, NSWindowDidResignMainNotification,
++           NSApplicationDidBecomeActiveNotification,
++           NSApplicationDidResignActiveNotification,
++           NSMenuDidEndTrackingNotification,
++         ]) {
++      [NSNotificationCenter.defaultCenter addObserver:self
++                                              selector:@selector(activationChanged:)
++                                                  name:name
++                                                object:nil];
++    }
++  }
++  return self;
++}
++- (void)dealloc {
++  [NSNotificationCenter.defaultCenter removeObserver:self];
++}
++- (void)activationChanged:(NSNotification*)notification {
++  _handler();
++}
++@end
++
+ // Draw above fallback content without adding an input region or layout inset.
+ @interface HeliumFallbackSurfaceEdge : NSView
+ @property(nonatomic) CGFloat cornerRadius;
+@@ -1357,6 +1387,127 @@ std::optional<SkColor> NativeGlassColor(
+   return result;
+ }
+ 
++bool IsNativeToolbarWindowActive(NSWindow* window) {
++  if (!window || !NSApp.active) {
++    return false;
++  }
++
++  auto top_level_window = [](NSWindow* child) {
++    while (NSWindow* parent = child.sheetParent ?: child.parentWindow) {
++      child = parent;
++    }
++    return child;
++  };
++  NSWindow* key = NSApp.keyWindow;
++  NSWindow* owner = top_level_window(key);
++  // AppKit can temporarily give key status to its menu window or clear it
++  // altogether. The active document window still owns toolbar appearance.
++  if (!owner || !owner.canBecomeMainWindow ||
++      owner.level == NSPopUpMenuWindowLevel) {
++    owner = top_level_window(NSApp.mainWindow);
++  }
++  return owner == top_level_window(window);
++}
++
++namespace {
++
++CGFloat NativeToolbarArtworkOpacity(NSWindow* window,
++                                  NSAppearance* appearance) {
++  if (IsNativeToolbarWindowActive(window)) {
++    return 1;
++  }
++  // Keep artwork and badges in their original colors. Match the alpha of
++  // AppKit's disabled glyph relative to the toolbar's secondary label.
++  __block CGFloat opacity = 1;
++  [appearance performAsCurrentDrawingAppearance:^{
++    NSColorSpace* space = NSColorSpace.sRGBColorSpace;
++    const CGFloat active_alpha =
++        [NSColor.secondaryLabelColor colorUsingColorSpace:space].alphaComponent;
++    const CGFloat inactive_alpha =
++        [NSColor.disabledControlTextColor colorUsingColorSpace:space].alphaComponent;
++    if (active_alpha > 0) {
++      opacity = std::clamp(inactive_alpha / active_alpha, 0.0, 1.0);
++    }
++  }];
++  return opacity;
++}
++
++}  // namespace
++
++class NativeToolbarArtworkActivation : public views::ViewObserver {
++ public:
++  explicit NativeToolbarArtworkActivation(views::View& view) {
++    if (!view.layer()) {
++      view.SetPaintToLayer();
++      view.layer()->SetFillsBoundsOpaquely(false);
++    }
++    observation_.Observe(&view);
++    Attach();
++  }
++
++  void OnViewAddedToWidget(views::View*) override { Attach(); }
++
++  void OnViewRemovedFromWidget(views::View*) override {
++    activation_ = nil;
++    if (auto* layer = observation_.GetSource()->layer()) {
++      layer->SetOpacity(1);
++    }
++  }
++
++  void OnViewThemeChanged(views::View*) override { Refresh(); }
++
++  void OnViewIsDeleting(views::View*) override {
++    activation_ = nil;
++    observation_.Reset();
++  }
++
++ private:
++  void Attach() {
++    if (observation_.GetSource()->GetWidget()) {
++      activation_ = [[HeliumToolbarWindowActivation alloc]
++          initWithChangeHandler:^{ Refresh(); }];
++      Refresh();
++    }
++  }
++
++  void Refresh() {
++    auto* view = observation_.GetSource();
++    if (!view || !view->GetWidget() || !view->layer()) {
++      return;
++    }
++
++    auto* widget = view->GetWidget();
++    NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
++    if (auto* owner =
++            BrowserView::GetBrowserViewForNativeWindow(widget->GetNativeWindow())) {
++      window = owner->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++    }
++    NSAppearance* appearance =
++        widget->GetNativeView().GetNativeNSView().effectiveAppearance;
++    view->layer()->SetOpacity(NativeToolbarArtworkOpacity(window, appearance));
++  }
++
++  base::ScopedObservation<views::View, views::ViewObserver> observation_{this};
++  HeliumToolbarWindowActivation* __strong activation_ = nil;
++};
++
++}  // namespace helium
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(helium::NativeToolbarArtworkActivation*)
++
++namespace helium {
++namespace {
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(NativeToolbarArtworkActivation,
++                                   kNativeToolbarArtworkActivationKey)
++}
++
++void TrackNativeToolbarArtworkActivation(views::View& view) {
++  if (!view.GetProperty(kNativeToolbarArtworkActivationKey)) {
++    view.SetProperty(kNativeToolbarArtworkActivationKey,
++                     std::make_unique<NativeToolbarArtworkActivation>(view));
++  }
++}
++
+ // Preserve AppKit's relative button positions while anchoring the first
+ // center to the rounded corner. The 36-point row leaves 18 points on either
+ // side of the first/last centers, so its hit region follows the compact group.
+--- a/chrome/browser/ui/views/side_panel/side_panel_header.cc
++++ b/chrome/browser/ui/views/side_panel/side_panel_header.cc
+@@ -9,6 +9,7 @@
+ #include "build/build_config.h"
+ 
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/side_panel/side_panel_header_controller.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/layer.h"
+@@ -101,6 +102,13 @@ SidePanelHeader::SidePanelHeader(
+       views::kFlexBehaviorKey,
+       views::FlexSpecification().WithAlignment(views::LayoutAlignment::kEnd));
+   AddChildView(std::move(close_button));
++#if BUILDFLAG(IS_MAC)
++  for (views::View* child : children()) {
++    if (child != panel_title_) {
++      helium::TrackNativeToolbarArtworkActivation(*child);
++    }
++  }
++#endif
+ }
+ 
+ SidePanelHeader::~SidePanelHeader() {
