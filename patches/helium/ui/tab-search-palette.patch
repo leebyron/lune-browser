@@ -1,0 +1,1459 @@
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -2585,6 +2585,12 @@ void FindInPage(BrowserWindowInterface*
+ }
+ 
+ void ShowTabSearch(BrowserWindowInterface* browser) {
++#if BUILDFLAG(IS_MAC)
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++      view && view->ToggleNativeTabSearch()) {
++    return;
++  }
++#endif
+   if (organizer_panel::IsOrganizerPanelFeatureEnabled()) {
+     auto* controller = OrganizerPanelController::From(browser);
+     CHECK(controller);
+@@ -2595,6 +2601,12 @@ void ShowTabSearch(BrowserWindowInterfac
+ }
+ 
+ void CloseTabSearch(BrowserWindowInterface* browser) {
++#if BUILDFLAG(IS_MAC)
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++      view && view->CloseNativeTabSearch()) {
++    return;
++  }
++#endif
+   if (organizer_panel::IsOrganizerPanelFeatureEnabled()) {
+     auto* controller = OrganizerPanelController::From(browser);
+     if (controller && controller->IsOrganizerPanelVisible()) {
+--- a/chrome/browser/ui/helium/BUILD.gn
++++ b/chrome/browser/ui/helium/BUILD.gn
+@@ -88,6 +88,12 @@ source_set("helium_command_bar") {
+     deps += [
+       ":native_result_row",
+       ":native_word_navigation",
++      "//chrome/browser/sessions",
++      "//chrome/browser/ui:browser_live_tab_context",
++      "//chrome/browser/ui/tabs:tab_group",
++      "//chrome/browser/ui/tabs/alert:tab_alert",
++      "//components/sessions",
++      "//components/tabs:public",
+     ]
+     frameworks = [
+       "AppKit.framework",
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -5,8 +5,12 @@
+ #include "chrome/browser/ui/helium/helium_command_bar_controller.h"
+ 
+ #include <algorithm>
++#include <iterator>
+ 
+ #include "base/functional/bind.h"
++#include "base/i18n/string_search.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -15,12 +19,17 @@
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_commands.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_suggestions.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_view.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -32,8 +41,14 @@
+ #include "components/prefs/pref_service.h"
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/tabs/public/tab_group.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/accelerators/accelerator_manager.h"
++#include "ui/base/base_window.h"
++#include "ui/base/l10n/time_format.h"
++#include "ui/base/mojom/window_open_disposition.mojom.h"
+ #include "ui/base/page_transition_types.h"
+ #include "ui/base/window_open_disposition.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+@@ -69,7 +84,8 @@ bool SameItems(const std::vector<HeliumC
+         a[i].media_request_id != b[i].media_request_id ||
+         a[i].site_keyword != b[i].site_keyword ||
+         a[i].site_query != b[i].site_query || a[i].command != b[i].command ||
+-        a[i].tab_index != b[i].tab_index) {
++        a[i].tab_index != b[i].tab_index ||
++        a[i].tab_search_id != b[i].tab_search_id) {
+       return false;
+     }
+   }
+@@ -83,6 +99,166 @@ bool IsNewTabUrl(const GURL& url) {
+          (url.host() == "newtab" || url.host() == "new-tab-page");
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++bool IsTabSearchWindow(BrowserWindowInterface* window, Profile* profile) {
++  return window && window->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         window->GetProfile() == profile;
++}
++
++sessions::TabRestoreService* GetTabRestoreService(Profile* profile) {
++  return profile->IsOffTheRecord()
++             ? nullptr
++             : TabRestoreServiceFactory::GetForProfile(profile);
++}
++
++tabs::TabInterface* FindOpenSearchTab(int32_t handle, Profile* profile) {
++  auto* tab = tabs::TabHandle(handle).Get();
++  return tab && IsTabSearchWindow(tab->GetBrowserWindowInterface(), profile)
++             ? tab
++             : nullptr;
++}
++
++class TabTextSearch {
++ public:
++  explicit TabTextSearch(const std::u16string& query)
++      : query_(base::ToLowerASCII(query)) {
++    for (auto term : base::SplitStringPiece(query, base::kWhitespaceUTF16,
++                                           base::TRIM_WHITESPACE,
++                                           base::SPLIT_WANT_NONEMPTY)) {
++      terms_.push_back(std::make_unique<Term>(std::u16string(term)));
++    }
++  }
++
++  bool empty() const { return terms_.empty(); }
++
++  bool Matches(const HeliumCommandBarItem& item,
++               const std::u16string& group) const {
++    const auto url = base::UTF8ToUTF16(item.url_spec);
++    return std::ranges::all_of(terms_, [&](const auto& term) {
++      return term->Search(item.title, nullptr, nullptr) ||
++             term->Search(url, nullptr, nullptr) ||
++             term->Search(group, nullptr, nullptr);
++    });
++  }
++
++  int Score(const HeliumCommandBarItem& item,
++            const std::u16string& group) const {
++    using helium_command_bar_model::ScoreText;
++    return std::max({
++        ScoreText(base::ToLowerASCII(item.title), query_),
++        ScoreText(base::ToLowerASCII(base::UTF8ToUTF16(item.url_spec)), query_),
++        ScoreText(base::ToLowerASCII(group), query_),
++    });
++  }
++
++ private:
++  using Term = base::i18n::FixedPatternStringSearchIgnoringCaseAndAccents;
++  std::u16string query_;
++  std::vector<std::unique_ptr<Term>> terms_;
++};
++
++void AppendTabDetails(HeliumCommandBarItem& item,
++                      const std::u16string& details) {
++  if (!details.empty()) {
++    if (item.description.empty()) {
++      item.description = base::UTF8ToUTF16(item.url_spec);
++    }
++    item.description += u" · " + details;
++  }
++}
++
++void PopulateTabResult(HeliumCommandBarItem& item,
++                       const GURL& url,
++                       std::u16string title,
++                       const std::u16string& group) {
++  item.url = url;
++  item.url_spec = url.spec();
++  item.title = title.empty() ? base::UTF8ToUTF16(item.url_spec)
++                            : std::move(title);
++  AppendTabDetails(item, group);
++}
++
++std::vector<HeliumCommandBarItem> RecentlyClosedTabsForQuery(
++    Profile* profile,
++    const TabTextSearch& query) {
++  auto* restore = GetTabRestoreService(profile);
++  if (!restore) {
++    return {};
++  }
++
++  namespace closed = sessions::tab_restore;
++  std::vector<HeliumCommandBarItem> items;
++  const auto now = base::Time::Now();
++  auto add_tab = [&](const closed::Tab& tab, base::Time closed_at) {
++    if (tab.navigations.empty()) {
++      return;
++    }
++    const auto& navigation =
++        tab.navigations[tab.normalized_navigation_index()];
++    const std::u16string group =
++        tab.group_visual_data ? tab.group_visual_data->title() : std::u16string();
++    HeliumCommandBarItem item;
++    item.type = HeliumCommandBarItem::Type::kRecentlyClosedTab;
++    item.tab_search_id = tab.id.id();
++    PopulateTabResult(item, navigation.virtual_url(), navigation.title(), group);
++    if (!query.Matches(item, group)) {
++      return;
++    }
++    item.score = query.Score(item, group);
++    if (!closed_at.is_null()) {
++      AppendTabDetails(item, ui::TimeFormat::Simple(
++                                 ui::TimeFormat::FORMAT_ELAPSED,
++                                 ui::TimeFormat::LENGTH_SHORT, now - closed_at));
++    }
++    items.push_back(std::move(item));
++  };
++  for (const auto& entry : restore->entries()) {
++    const std::vector<std::unique_ptr<closed::Tab>>* tabs = nullptr;
++    switch (entry->type) {
++      case closed::TAB:
++        add_tab(static_cast<const closed::Tab&>(*entry), entry->timestamp);
++        break;
++      case closed::GROUP:
++        tabs = &static_cast<const closed::Group&>(*entry).tabs;
++        break;
++      case closed::SPLIT:
++        tabs = &static_cast<const closed::Split&>(*entry).tabs;
++        break;
++      case closed::WINDOW:
++        tabs = &static_cast<const closed::Window&>(*entry).tabs;
++        break;
++    }
++    if (tabs) {
++      for (const auto& tab : *tabs) {
++        add_tab(*tab, entry->timestamp);
++      }
++    }
++  }
++  return items;
++}
++
++void AppendRecentlyClosedTabs(std::vector<HeliumCommandBarItem>& items,
++                              BrowserWindowInterface* browser,
++                              const std::u16string& query) {
++  if (!IsTabSearchWindow(browser, browser->GetProfile())) {
++    return;
++  }
++  auto closed = RecentlyClosedTabsForQuery(browser->GetProfile(),
++                                           TabTextSearch(query));
++  // A matching restore entry is preferable to reopening the same URL from
++  // browsing history, which would discard the tab's session.
++  std::erase_if(items, [&](const auto& item) {
++    return item.type == HeliumCommandBarItem::Type::kHistory &&
++           std::ranges::any_of(closed, [&](const auto& tab) {
++             return tab.url == item.url;
++           });
++  });
++  items.insert(items.end(), std::make_move_iterator(closed.begin()),
++               std::make_move_iterator(closed.end()));
++}
++
++#endif
++
+ }  // namespace
+ 
+ // static
+@@ -131,11 +307,17 @@ void HeliumCommandBarController::Toggle(
+ void HeliumCommandBarController::Show(gfx::NativeView parent,
+                                       const std::u16string& initial_query,
+                                       bool commands_only) {
++  ShowWithMode(parent, initial_query,
++               commands_only ? Mode::kCommands : Mode::kNavigation);
++}
++
++void HeliumCommandBarController::ShowWithMode(
++    gfx::NativeView parent, const std::u16string& initial_query, Mode mode) {
+   if (widget_) {
+     widget_->Activate();
+     return;
+   }
+-  commands_only_ = commands_only;
++  mode_ = mode;
+   HeliumCommandBarView* view = HeliumCommandBarView::Show(
+       parent, initial_query,
+       base::BindOnce(&HeliumCommandBarController::OnWidgetClosed,
+@@ -154,11 +336,20 @@ void HeliumCommandBarController::Show(gf
+   // the same query. Watch catalogue loading and search-engine preference
+   // changes.
+   items_.clear();
+-  if (auto* service =
+-          TemplateURLServiceFactory::GetForProfile(browser_->GetProfile())) {
+-    template_observation_.Observe(service);
+-    service->Load();
++  if (mode_ != Mode::kTabSearch) {
++    if (auto* service =
++            TemplateURLServiceFactory::GetForProfile(browser_->GetProfile())) {
++      template_observation_.Observe(service);
++      service->Load();
++    }
+   }
++#if BUILDFLAG(IS_MAC)
++  if (mode_ != Mode::kCommands) {
++    if (auto* restore = GetTabRestoreService(browser_->GetProfile())) {
++      restore->LoadTabsFromLastSession();
++    }
++  }
++#endif
+   command_pending_ = false;
+   ++invocation_;
+   command_state_timer_.Start(FROM_HERE, base::Milliseconds(500), this,
+@@ -167,6 +358,66 @@ void HeliumCommandBarController::Show(gf
+   OnQueryChanged(initial_query);
+ }
+ 
++void HeliumCommandBarController::SetMode(Mode mode) {
++  StopSuggestions();
++  history_tracker_.TryCancelAll();
++  favicon_tracker_.TryCancelAll();
++  ++history_seq_;
++  ++items_seq_;
++  ++invocation_;
++  mode_ = mode;
++  command_pending_ = false;
++  scope_keyword_.clear();
++  scope_keyword_was_typed_ = false;
++  last_history_rows_ = history::QueryResults();
++#if BUILDFLAG(IS_MAC)
++  if (mode != Mode::kCommands) {
++    if (auto* restore = GetTabRestoreService(browser_->GetProfile())) {
++      restore->LoadTabsFromLastSession();
++    }
++  }
++#endif
++  if (mode == Mode::kTabSearch) {
++    template_observation_.Reset();
++  } else if (!template_observation_.IsObserving()) {
++    if (auto* service =
++            TemplateURLServiceFactory::GetForProfile(browser_->GetProfile())) {
++      template_observation_.Observe(service);
++      service->Load();
++    }
++  }
++  view_->SetInputText({});
++  OnQueryChanged({});
++}
++
++#if BUILDFLAG(IS_MAC)
++bool HeliumCommandBarController::ToggleTabSearch() {
++  if (!IsTabSearchWindow(browser_, browser_->GetProfile())) {
++    return false;
++  }
++  if (IsTabSearchShowing()) {
++    HideSoon();
++    return true;
++  }
++  if (IsShowing()) {
++    SetMode(Mode::kTabSearch);
++    widget_->Activate();
++    return true;
++  }
++  auto* tab_strip = browser_->GetTabStripModel();
++  auto* contents = tab_strip ? tab_strip->GetActiveWebContents() : nullptr;
++  if (!contents) {
++    return false;
++  }
++  ShowWithMode(contents->GetNativeView(), {}, Mode::kTabSearch);
++  return true;
++}
++
++bool HeliumCommandBarController::IsTabSearchShowing() const {
++  return IsShowing() && mode_ == Mode::kTabSearch;
++}
++#endif
++
+ void HeliumCommandBarController::OnTemplateURLServiceChanged() {
+   if (view_) {
+     OnSuggestPreferenceChanged();
+@@ -185,7 +436,7 @@ void HeliumCommandBarController::Hide()
+   command_state_timer_.Stop();
+   StopSuggestions();
+   // Scope is per-invocation: never leak it into the next opening.
+-  commands_only_ = false;
++  mode_ = Mode::kNavigation;
+   scope_keyword_.clear();
+   scope_keyword_was_typed_ = false;
+   // Null first: closing runs WindowClosing synchronously, which would
+@@ -272,12 +523,10 @@ bool HeliumCommandBarController::Acceler
+   }
+   // Both command-search shortcuts also switch an existing mixed/engine palette.
+   if (IsShowing()) {
+-    if (commands_only && !commands_only_) {
+-      commands_only_ = true;
+-      scope_keyword_.clear();
+-      scope_keyword_was_typed_ = false;
+-      view_->SetInputText({});
+-      OnQueryChanged({});
++    if (commands_only && mode_ != Mode::kCommands) {
++      SetMode(Mode::kCommands);
++    } else if (navigation_palette && mode_ == Mode::kTabSearch) {
++      SetMode(Mode::kNavigation);
+     }
+     return true;
+   }
+@@ -305,6 +554,12 @@ void HeliumCommandBarController::OnQuery
+   }
+   StopSuggestions();
+   last_query_ = query;
++#if BUILDFLAG(IS_MAC)
++  if (mode_ == Mode::kTabSearch) {
++    RefreshTabSearch();
++    return;
++  }
++#endif
+   if (query.empty()) {
+     last_history_rows_ = history::QueryResults();
+   }
+@@ -360,13 +615,19 @@ void HeliumCommandBarController::OnQuery
+ }
+ 
+ bool HeliumCommandBarController::InCommandMode() const {
+-  return scope_keyword_.empty() &&
+-         (commands_only_ ||
++  return mode_ != Mode::kTabSearch && scope_keyword_.empty() &&
++         (mode_ == Mode::kCommands ||
+           helium_command_bar_model::IsCommandQuery(last_query_));
+ }
+ 
+ void HeliumCommandBarController::RefreshCommandState() {
+-  if (view_ && (!last_query_.empty() || commands_only_) &&
++#if BUILDFLAG(IS_MAC)
++  if (IsTabSearchShowing()) {
++    RefreshTabSearch();
++    return;
++  }
++#endif
++  if (view_ && (!last_query_.empty() || mode_ == Mode::kCommands) &&
+       scope_keyword_.empty() && !command_pending_) {
+     // Rebuild other providers only when command availability or labels change.
+     // In particular, polling must not repeatedly scan a large bang catalogue.
+@@ -378,8 +639,179 @@ void HeliumCommandBarController::Refresh
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void HeliumCommandBarController::RefreshTabSearch() {
++  using Item = HeliumCommandBarItem;
++  const TabTextSearch query(last_query_);
++
++  struct OpenResult {
++    Item item;
++    bool active;
++    base::Time last_active;
++  };
++  Profile* profile = browser_->GetProfile();
++  std::vector<OpenResult> open;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* window) {
++        if (!IsTabSearchWindow(window, profile)) {
++          return true;
++        }
++        auto* strip = window->GetTabStripModel();
++        if (!strip) {
++          return true;
++        }
++        for (int index = 0; index < strip->count(); ++index) {
++          auto* tab = strip->GetTabAtIndex(index);
++          auto* contents = tab->GetContents();
++          std::u16string group;
++          if (auto id = strip->GetTabGroupForTab(index)) {
++            if (const auto* model = strip->group_model()) {
++              if (const auto* tab_group = model->GetTabGroup(*id)) {
++                group = tab_group->visual_data()->title();
++              }
++            }
++          }
++          Item item;
++          item.type = Item::Type::kOpenTab;
++          item.tab_search_id = tab->GetHandle().raw_value();
++          PopulateTabResult(item, contents->GetVisibleURL(), contents->GetTitle(),
++                            group);
++          if (query.Matches(item, group)) {
++            if (const auto* alerts = tabs::TabAlertController::From(tab)) {
++              if (auto alert = alerts->GetAlertToShow()) {
++                AppendTabDetails(
++                    item, tabs::TabAlertController::GetTabAlertStateText(*alert));
++              }
++            }
++            open.push_back({std::move(item),
++                            window == browser_ && index == strip->active_index(),
++                            tab->GetLastActiveTime()});
++          }
++        }
++        return true;
++      });
++  std::ranges::stable_sort(open, [&](const auto& a, const auto& b) {
++    if (query.empty() && a.active != b.active) {
++      return !a.active;
++    }
++    return a.last_active > b.last_active;
++  });
++
++  std::vector<Item> items;
++  std::map<std::pair<std::u16string, std::string>, size_t> duplicates;
++  for (const auto& result : open) {
++    ++duplicates[{result.item.title, result.item.url_spec}];
++  }
++  std::map<std::pair<std::u16string, std::string>, size_t> ordinals;
++  for (auto& result : open) {
++    auto& item = result.item;
++    const auto key = std::pair(item.title, item.url_spec);
++    if (duplicates[key] > 1) {
++      AppendTabDetails(item, base::NumberToString16(++ordinals[key]));
++    }
++    items.push_back(std::move(item));
++  }
++
++  auto recently_closed = RecentlyClosedTabsForQuery(profile, query);
++  // The first five rows include recently closed matches even when open
++  // tabs alone could fill the viewport. The full list remains scrollable.
++  constexpr size_t kOpenTabsBeforeRecents = 3;
++  constexpr size_t kRecentTabsInFirstGroup = 2;
++  const auto first_recent_end =
++      recently_closed.begin() +
++      std::min(kRecentTabsInFirstGroup, recently_closed.size());
++  items.insert(items.begin() + std::min(kOpenTabsBeforeRecents, items.size()),
++               std::make_move_iterator(recently_closed.begin()),
++               std::make_move_iterator(first_recent_end));
++  items.insert(items.end(), std::make_move_iterator(first_recent_end),
++               std::make_move_iterator(recently_closed.end()));
++  PushItems(std::move(items));
++}
++
++void HeliumCommandBarController::ActivateResolvedTab(
++    HeliumCommandBarItem item, int invocation) {
++  if (!IsShowing() || invocation != invocation_) {
++    return;
++  }
++  command_pending_ = false;
++  if (item.type == HeliumCommandBarItem::Type::kOpenTab ||
++      item.type == HeliumCommandBarItem::Type::kTab) {
++    if (auto* tab = FindOpenSearchTab(item.tab_search_id, browser_->GetProfile())) {
++      auto* target = tab->GetBrowserWindowInterface();
++      auto* strip = target->GetTabStripModel();
++      const int index = strip->GetIndexOfTab(tab);
++      if (index != TabStripModel::kNoTab) {
++        Hide();
++        strip->ActivateTabAt(index);
++        target->GetWindow()->Activate();
++        return;
++      }
++    }
++  } else if (item.type == HeliumCommandBarItem::Type::kRecentlyClosedTab) {
++    auto* service = GetTabRestoreService(browser_->GetProfile());
++    auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
++    auto* context =
++        contents ? BrowserLiveTabContext::FindContextForWebContents(contents)
++                 : nullptr;
++    if (service && context) {
++      // Match Reopen Closed Tab: keep the saved window and strip position.
++      auto weak = weak_factory_.GetWeakPtr();
++      const auto restored = service->RestoreEntryById(
++          context, SessionID::FromSerializedValue(item.tab_search_id),
++          ui::mojom::WindowOpenDisposition::kUnknown);
++      if (!weak) {
++        return;
++      }
++      if (restored) {
++        Hide();
++        return;
++      }
++    }
++  }
++  if (IsTabSearchShowing()) {
++    RefreshTabSearch();
++  } else {
++    PushItems(CollectResults(last_query_, &last_history_rows_));
++  }
++}
++#endif
++
++std::vector<HeliumCommandBarItem> HeliumCommandBarController::CollectOpenTabs(
++    const std::u16string& query) {
++  using helium_command_bar_model::TabsForQuery;
++#if BUILDFLAG(IS_MAC)
++  if (IsTabSearchWindow(browser_, browser_->GetProfile())) {
++    std::vector<HeliumCommandBarItem> items;
++    auto append_window = [&](BrowserWindowInterface* window) {
++      if (!IsTabSearchWindow(window, browser_->GetProfile())) {
++        return;
++      }
++      auto* strip = window->GetTabStripModel();
++      auto matches = TabsForQuery(strip, query, /*exclude_active=*/window == browser_);
++      for (auto& item : matches) {
++        auto* tab = strip->GetTabAtIndex(item.tab_index);
++        item.tab_search_id = tab->GetHandle().raw_value();
++        items.push_back(std::move(item));
++      }
++    };
++    // Keep the invoking window first for equally ranked matches.
++    append_window(browser_);
++    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++        [&](BrowserWindowInterface* window) {
++          if (window != browser_) {
++            append_window(window);
++          }
++          return true;
++        });
++    return items;
++  }
++#endif
++  return TabsForQuery(browser_->GetTabStripModel(), query);
++}
++
+ void HeliumCommandBarController::StartSuggestions() {
+-  if (!view_ || InCommandMode() || scope_keyword_.starts_with("!")) {
++  if (!view_ || mode_ == Mode::kTabSearch || InCommandMode() ||
++      scope_keyword_.starts_with("!")) {
+     return;
+   }
+   if (scope_keyword_.empty()) {
+@@ -406,7 +838,7 @@ void HeliumCommandBarController::StopSug
+ }
+ 
+ void HeliumCommandBarController::OnSuggestionsChanged() {
+-  if (view_) {
++  if (view_ && mode_ != Mode::kTabSearch) {
+     PushItems(CollectResults(last_query_, &last_history_rows_));
+   }
+ }
+@@ -450,6 +882,11 @@ void HeliumCommandBarController::PushIte
+     if (!same) {
+       view_->SetResults(items_, scope_hint_index_);
+     }
++#if BUILDFLAG(IS_MAC)
++    if (mode_ == Mode::kTabSearch) {
++      view_->SetTabSearchMode();
++    } else
++#endif
+     if (scope_keyword_.empty()) {
+       view_->ClearScope();
+     } else {
+@@ -457,7 +894,9 @@ void HeliumCommandBarController::PushIte
+           TemplateURLServiceFactory::GetForProfile(browser_->GetProfile()),
+           scope_keyword_));
+     }
+-    view_->SetCommandMode(InCommandMode());
++    if (mode_ != Mode::kTabSearch) {
++      view_->SetCommandMode(InCommandMode());
++    }
+   }
+   if (!same) {
+     FetchFavicons();
+@@ -539,7 +978,7 @@ void HeliumCommandBarController::OnEscap
+     ExitScope();
+     return;
+   }
+-  if (commands_only_) {
++  if (mode_ != Mode::kNavigation) {
+     HideSoon();
+     return;
+   }
+@@ -605,7 +1044,7 @@ std::vector<HeliumCommandBarItem> Helium
+         items.push_back(std::move(*row));
+       }
+     }
+-    auto tabs = TabsForQuery(browser_->GetTabStripModel(), remainder);
++    auto tabs = CollectOpenTabs(remainder);
+     items.insert(items.end(), std::make_move_iterator(tabs.begin()),
+                  std::make_move_iterator(tabs.end()));
+     if (!tabs_only) {
+@@ -622,11 +1061,16 @@ std::vector<HeliumCommandBarItem> Helium
+                      std::make_move_iterator(history_items.end()));
+       }
+     }
++#if BUILDFLAG(IS_MAC)
++    if (tabs_only) {
++      AppendRecentlyClosedTabs(items, browser_, remainder);
++    }
++#endif
+     SortAndCap(items);
+     return items;
+   }
+ 
+-  auto tabs = TabsForQuery(browser_->GetTabStripModel(), query);
++  auto tabs = CollectOpenTabs(query);
+   items.insert(items.end(), std::make_move_iterator(tabs.begin()),
+                std::make_move_iterator(tabs.end()));
+   bookmarks::BookmarkModel* bookmarks =
+@@ -664,6 +1108,11 @@ std::vector<HeliumCommandBarItem> Helium
+       browser_->GetProfile()->GetPrefs(), query);
+   items.insert(items.end(), std::make_move_iterator(bangs.begin()),
+                std::make_move_iterator(bangs.end()));
++#if BUILDFLAG(IS_MAC)
++  if (!base::TrimWhitespace(query, base::TRIM_LEADING).starts_with(u"!")) {
++    AppendRecentlyClosedTabs(items, browser_, query);
++  }
++#endif
+   SortAndCap(items);
+   return items;
+ }
+@@ -703,6 +1152,21 @@ void HeliumCommandBarController::SubmitB
+ }
+ 
+ void HeliumCommandBarController::ActivateItem(size_t index) {
++#if BUILDFLAG(IS_MAC)
++  const bool has_tab_target =
++      index < items_.size() && items_[index].tab_search_id != 0;
++  if (mode_ == Mode::kTabSearch || has_tab_target) {
++    if (index < items_.size() && !command_pending_) {
++      command_pending_ = true;
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&HeliumCommandBarController::ActivateResolvedTab,
++                         weak_factory_.GetWeakPtr(), items_[index],
++                         invocation_));
++    }
++    return;
++  }
++#endif
+   if (index >= items_.size()) {
+     SubmitBangSearch();
+     return;
+@@ -720,7 +1184,9 @@ void HeliumCommandBarController::Activat
+   GURL url;
+   switch (item.type) {
+     case HeliumCommandBarItem::Type::kTab:
+-      break;  // Handled above.
++    case HeliumCommandBarItem::Type::kOpenTab:
++    case HeliumCommandBarItem::Type::kRecentlyClosedTab:
++      return;  // Handled above.
+     case HeliumCommandBarItem::Type::kBang:
+       // A completion always applies its bang and keeps the palette open.
+       // Resolve again because the catalogue/engine can change while visible.
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.h
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.h
+@@ -82,6 +82,12 @@ class HeliumCommandBarController : publi
+             const std::u16string& initial_query = {},
+             bool commands_only = false);
+   void Hide();
++#if BUILDFLAG(IS_MAC)
++  static constexpr char kTabSearchButtonIdentifier[] = "LuneTabSearchButton";
++  static constexpr char kPaletteWindowIdentifier[] = "LuneCommandPalette";
++  bool ToggleTabSearch();
++  bool IsTabSearchShowing() const;
++#endif
+   // Deferred Hide for use inside input/mouse event dispatch, where closing
+   // the widget synchronously would destroy views still on the stack.
+   void HideSoon();
+@@ -115,7 +121,17 @@ class HeliumCommandBarController : publi
+   void OnFocusManagerDestroying(views::FocusManager* focus_manager) override;
+ 
+  private:
++  enum class Mode : uint8_t { kNavigation, kCommands, kTabSearch };
++  void ShowWithMode(gfx::NativeView parent,
++                    const std::u16string& initial_query,
++                    Mode mode);
++  void SetMode(Mode mode);
++#if BUILDFLAG(IS_MAC)
++  void RefreshTabSearch();
++  void ActivateResolvedTab(HeliumCommandBarItem item, int invocation);
++#endif
+   bool InCommandMode() const;
++  std::vector<HeliumCommandBarItem> CollectOpenTabs(const std::u16string& query);
+   void RefreshCommandState();
+   void OnTemplateURLServiceChanged() override;
+   void StartSuggestions();
+@@ -131,7 +147,7 @@ class HeliumCommandBarController : publi
+     view_ = nullptr;
+     // Same per-invocation rule as Hide(): a focus-loss close must not leak
+     // the scope into the next opening either.
+-    commands_only_ = false;
++    mode_ = Mode::kNavigation;
+     scope_keyword_.clear();
+     scope_keyword_was_typed_ = false;
+     template_observation_.Reset();
+@@ -188,7 +204,7 @@ class HeliumCommandBarController : publi
+   // Ignore repeated Enter/clicks until the deferred command has dismissed.
+   bool command_pending_ = false;
+   // Cmd-/ and Cmd-Shift-P open a scope without a visible prefix.
+-  bool commands_only_ = false;
++  Mode mode_ = Mode::kNavigation;
+   int invocation_ = 0;
+   int history_seq_ = 0;
+   // Cancels in-flight history queries on each keystroke and on destruction.
+--- a/chrome/browser/ui/helium/helium_command_bar_model.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_model.cc
+@@ -37,6 +37,8 @@ constexpr int kScorePrefix = 70;
+ constexpr int kScoreWord = 45;
+ constexpr int kScoreSubstring = 20;
+ constexpr int kScoreTabBoost = 10;
++constexpr int kMaxHistoryBoost = 10;
++constexpr int kLocalResultBand = kScoreExact + kMaxHistoryBoost + 1;
+ // Explicit URLs outrank scopes; scopes outrank ordinary typed searches.
+ // All stay above local matches and remote suggestions before the result cap.
+ constexpr int kScoreSearch = 1000;
+@@ -72,7 +74,8 @@ int ScoreText(const std::u16string& text
+ 
+ std::vector<HeliumCommandBarItem> TabsForQuery(
+     TabStripModel* tab_strip,
+-    const std::u16string& query) {
++    const std::u16string& query,
++    bool exclude_active) {
+   std::vector<HeliumCommandBarItem> items;
+   if (!tab_strip) {
+     return items;
+@@ -80,7 +83,7 @@ std::vector<HeliumCommandBarItem> TabsFo
+   const std::u16string q = base::ToLowerASCII(query);
+   const int active = tab_strip->active_index();
+   for (int i = 0; i < tab_strip->count(); ++i) {
+-    if (i == active) {
++    if (exclude_active && i == active) {
+       continue;
+     }
+     content::WebContents* contents = tab_strip->GetWebContentsAt(i);
+@@ -162,7 +165,7 @@ std::vector<HeliumCommandBarItem> Histor
+       continue;
+     }
+     // Slight boost for frequently and recently visited pages.
+-    item.score += std::min(row.visit_count(), 10);
++    item.score += std::min(row.visit_count(), kMaxHistoryBoost);
+     items.push_back(item);
+   }
+   return items;
+@@ -217,7 +220,7 @@ std::optional<HeliumCommandBarItem> UrlO
+ 
+ bool SameItem(const HeliumCommandBarItem& a, const HeliumCommandBarItem& b) {
+   return a.type == b.type && a.url == b.url && a.tab_index == b.tab_index &&
+-         a.command == b.command && a.media_request_id == b.media_request_id &&
++         a.tab_search_id == b.tab_search_id && a.command == b.command && a.media_request_id == b.media_request_id &&
+          a.site_keyword == b.site_keyword && a.site_query == b.site_query;
+ }
+ 
+@@ -236,11 +239,28 @@ void SortAndCap(std::vector<HeliumComman
+              other.url.is_valid() && other.url == item.url;
+     });
+   });
+-  std::ranges::stable_sort(items, [](const HeliumCommandBarItem& a,
+-                                     const HeliumCommandBarItem& b) {
+-    return a.score > b.score;
+-  });
++  // Use provider bands so even a weak open-tab match precedes a
++  // matching restore entry, and a restore entry precedes browsing history.
++  const auto rank = [](const HeliumCommandBarItem& item) {
++    switch (item.type) {
++      case HeliumCommandBarItem::Type::kTab:
++        return item.score + 2 * kLocalResultBand;
++      case HeliumCommandBarItem::Type::kRecentlyClosedTab:
++        return item.score + kLocalResultBand;
++      default:
++        return item.score;
++    }
++  };
++  std::ranges::stable_sort(items, std::ranges::greater(), rank);
+   if (items.size() > kMaxResults) {
++    // Make one restore result reachable when open tabs fill the entire list.
++    const auto first_recent =
++        std::ranges::find(items, HeliumCommandBarItem::Type::kRecentlyClosedTab,
++                          &HeliumCommandBarItem::type);
++    if (first_recent != items.end() &&
++        first_recent >= items.begin() + kMaxResults) {
++      items[kMaxResults - 1] = std::move(*first_recent);
++    }
+     items.resize(kMaxResults);
+   }
+ }
+--- a/chrome/browser/ui/helium/helium_command_bar_model.h
++++ b/chrome/browser/ui/helium/helium_command_bar_model.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_UI_HELIUM_HELIUM_COMMAND_BAR_MODEL_H_
+ 
+ #include <stddef.h>
++#include <stdint.h>
+ 
+ #include <optional>
+ #include <string>
+@@ -38,6 +39,8 @@ struct HeliumCommandBarItem {
+     kBang,
+     kSearchSuggestion,
+     kNavigationSuggestion,
++    kOpenTab,
++    kRecentlyClosedTab,
+   };
+ 
+   Type type;
+@@ -68,6 +71,9 @@ struct HeliumCommandBarItem {
+   GURL icon_url;
+   // Higher ranks first. Tabs keep strip order among equal scores.
+   int score = 0;
++  // TabHandle for an open tab with a stable target, or SessionID for a
++  // recently closed tab.
++  int32_t tab_search_id = 0;
+ };
+ 
+ namespace helium_command_bar_model {
+@@ -81,7 +87,8 @@ int ScoreText(const std::u16string& text
+ 
+ std::vector<HeliumCommandBarItem> TabsForQuery(
+     TabStripModel* tab_strip,
+-    const std::u16string& query);
++    const std::u16string& query,
++    bool exclude_active = true);
+ 
+ std::vector<HeliumCommandBarItem> BookmarksForQuery(
+     bookmarks::BookmarkModel* model,
+--- a/chrome/browser/ui/helium/helium_command_bar_view.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_view.cc
+@@ -48,6 +48,8 @@ constexpr int kTextWidth = kBarWidth - 2
+ 
+ const char* TagForType(HeliumCommandBarItem::Type type) {
+   switch (type) {
++    case HeliumCommandBarItem::Type::kOpenTab:
++    case HeliumCommandBarItem::Type::kRecentlyClosedTab:
+     case HeliumCommandBarItem::Type::kTab:
+       return "Switch";
+     case HeliumCommandBarItem::Type::kBookmark:
+--- a/chrome/browser/ui/helium/helium_command_bar_view.h
++++ b/chrome/browser/ui/helium/helium_command_bar_view.h
+@@ -69,6 +69,9 @@ class HeliumCommandBarView : public view
+   void SetScope(const std::u16string& name);
+   void ClearScope();
+   void SetCommandMode(bool commands_only);
++#if BUILDFLAG(IS_MAC)
++  void SetTabSearchMode();
++#endif
+   // Sets the favicon for a visible row; no-op if the row is gone.
+   void SetItemImage(size_t index, const gfx::Image& image);
+ 
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -12,15 +12,19 @@
+ #include <cmath>
+ #include <cstdint>
+ 
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/ui/helium/native_word_navigation_mac.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/helium/helium_command_bar_controller.h"
+ #include "chrome/browser/ui/helium/native_result_row_mac.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ #include "chrome/browser/ui/views/helium/native_text_field_mac.h"
++#include "chrome/grit/generated_resources.h"
++#include "ui/base/l10n/l10n_util.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/native_theme/native_theme.h"
+@@ -67,6 +71,9 @@ class CommandBarContents : public views:
+ 
+ NSString* TagForItem(const HeliumCommandBarItem& item) {
+   switch (item.type) {
++    case HeliumCommandBarItem::Type::kRecentlyClosedTab:
++      return @"Reopen Tab";
++    case HeliumCommandBarItem::Type::kOpenTab:
+     case HeliumCommandBarItem::Type::kTab:
+       return @"Switch to Tab";
+     case HeliumCommandBarItem::Type::kBookmark:
+@@ -271,6 +278,7 @@ NSVisualEffectView* CreateCommandPopover
+ @property(nonatomic, copy) void (^onQuery)(NSString*);
+ @property(nonatomic, copy) BOOL (^onCommand)(SEL);
+ @property(nonatomic, copy) void (^onActivate)(NSInteger);
++@property(nonatomic) BOOL tabSearch;
+ @end
+ 
+ @implementation HeliumCommandPane
+@@ -278,6 +286,7 @@ NSVisualEffectView* CreateCommandPopover
+             scroll = _scroll, results = _results, rows = _rows,
+             onQuery = _onQuery, onCommand = _onCommand,
+             onActivate = _onActivate;
++@synthesize tabSearch = _tabSearch;
+ - (BOOL)isFlipped {
+   return YES;
+ }
+@@ -371,6 +380,8 @@ HeliumCommandBarView* HeliumCommandBarVi
+   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+   params.activatable = views::Widget::InitParams::Activatable::kYes;
+   widget->Init(std::move(params));
++  widget->GetNativeWindow().GetNativeNSWindow().identifier =
++      @(HeliumCommandBarController::kPaletteWindowIdentifier);
+   auto* parent_widget = views::Widget::GetWidgetForNativeView(parent);
+   const gfx::Rect bounds = parent_widget->GetWindowBoundsInScreen();
+   view->native_->width =
+@@ -450,8 +461,27 @@ HeliumCommandBarView* HeliumCommandBarVi
+           const NSRect content = [pane.window convertRectToScreen:
+               [pane convertRect:pane.bounds toView:nil]];
+           if (!NSPointInRect(screen_point, content)) {
++            // The anchor click toggles Tab Search. Consume its mouse-down
++            // before dismissing so the underlying button cannot reopen it.
++            bool clicked_tab_search = false;
++            if (pane.tabSearch && event.type == NSEventTypeLeftMouseDown &&
++                event.window == pane.window.parentWindow) {
++              NSView* root = event.window.contentView;
++              NSPoint point = [root.superview convertPoint:event.locationInWindow
++                                                  fromView:nil];
++              for (NSView* hit = [root hitTest:point]; hit; hit = hit.superview) {
++                if ([hit.identifier isEqualToString:
++                        @(HeliumCommandBarController::kTabSearchButtonIdentifier)]) {
++                  clicked_tab_search = true;
++                  break;
++                }
++              }
++            }
+             [pane.input cancelFocusRestoration];
+             weak_widget->Close();
++            if (clicked_tab_search) {
++              return nil;
++            }
+           }
+         }
+         return event;
+@@ -664,17 +694,22 @@ void HeliumCommandBarView::SetResults(
+   if (selection_is_explicit_ && selected_ < displayed_items_.size()) {
+     selected = displayed_items_[selected_];
+   }
+-  // An explicitly selected command that disappears must not redirect Enter
+-  // to a different action. Keep no selection until another edit or selection.
+-  const bool missing_command =
++  // A selected command or stable tab target that disappears must not redirect
++  // Enter to a different action.
++  const bool missing_target =
+       selection_is_explicit_ &&
+       (selected_ >= displayed_items_.size() ||
+-       (selected && selected->type == HeliumCommandBarItem::Type::kCommand));
+-  selected_ = missing_command ? items.size() : 0;
+-  selection_is_explicit_ = missing_command;
++       (selected &&
++        (selected->type == HeliumCommandBarItem::Type::kCommand ||
++         selected->tab_search_id != 0)));
++  selected_ = missing_target ? items.size() : 0;
++  selection_is_explicit_ = missing_target;
+   if (selected) {
+     for (size_t i = 0; i < items.size(); ++i) {
+-      if (helium_command_bar_model::SameItem(*selected, items[i])) {
++      if (selected->tab_search_id != 0
++              ? selected->type == items[i].type &&
++                    selected->tab_search_id == items[i].tab_search_id
++              : helium_command_bar_model::SameItem(*selected, items[i])) {
+         selected_ = i;
+         selection_is_explicit_ = true;
+         break;
+@@ -766,6 +801,10 @@ void HeliumCommandBarView::ClearScope()
+   ResizeToContents();
+ }
+ void HeliumCommandBarView::SetCommandMode(bool commands_only) {
++  if (native_->pane.tabSearch) {
++    native_->pane.tabSearch = NO;
++    [native_->pane.scroll setAccessibilityLabel:nil];
++  }
+   if (commands_only || native_->pane.scope.hidden) {
+     native_->pane.input.placeholderString =
+         commands_only ? @"Search commands" : @"Search or type a URL";
+@@ -773,6 +812,21 @@ void HeliumCommandBarView::SetCommandMod
+   native_->pane.input.accessibilityLabel =
+       commands_only ? @"Search commands" : @"Search or type a URL";
+ }
++void HeliumCommandBarView::SetTabSearchMode() {
++  native_->pane.tabSearch = YES;
++  NSString* label = l10n_util::GetNSString(IDS_TAB_SEARCH_SEARCH_TABS);
++  if (![native_->pane.input.accessibilityLabel isEqualToString:label]) {
++    ClearScope();
++    native_->pane.input.placeholderString = label;
++    native_->pane.input.accessibilityLabel = label;
++  }
++  const size_t count = native_->pane.rows.count;
++  [native_->pane.scroll setAccessibilityLabel:l10n_util::GetNSStringF(
++      count == 1 ? IDS_TAB_SEARCH_A11Y_FOUND_TAB
++                 : IDS_TAB_SEARCH_A11Y_FOUND_TABS,
++      base::NumberToString16(count))];
++}
++
+ void HeliumCommandBarView::SetItemImage(size_t index, const gfx::Image& image) {
+   if (index >= native_->pane.rows.count || image.IsEmpty()) {
+     return;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -2032,6 +2032,7 @@ if (is_mac) {
+       "//chrome/browser/ui:fullscreen_util_mac",
+       "//chrome/browser/ui:layout_constants",
+       "//chrome/browser/ui:view_ids",
++      "//chrome/browser/ui/actions:actions_headers",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/ui/color:color_headers",
+@@ -2046,6 +2047,7 @@ if (is_mac) {
+       "//chrome/browser/ui/navigator",
+       "//chrome/browser/ui/tabs",
+       "//chrome/browser/ui/tabs:tab_strip",
++      "//chrome/browser/ui/toolbar/pinned_toolbar",
+       "//chrome/browser/ui/views/bookmarks",
+       "//chrome/browser/ui/views/controls",
+       "//chrome/browser/ui/views/helium:frame_corner_radius",
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -41,7 +41,9 @@
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/cocoa/fullscreen/fullscreen_menubar_tracker.h"
+ #include "chrome/browser/ui/cocoa/fullscreen/fullscreen_toolbar_controller.h"
+@@ -1202,8 +1204,14 @@ bool WindowReceivesToolbarPointer(NSWind
+   [self stopObservingActivation];
+ }
+ - (void)updateActivationTint {
+-  const BOOL active = NSApp.active && self.window.isKeyWindow;
+-  // Let AppKit render the normal symbol; only override the inactive tint.
++  NSWindow* window = self.window;
++  NSWindow* key = NSApp.keyWindow;
++  const BOOL palette_has_focus = key.parentWindow == window &&
++      [key.identifier isEqualToString:
++          @(HeliumCommandBarController::kPaletteWindowIdentifier)];
++  const BOOL active =
++      NSApp.active && window && (window.isKeyWindow || palette_has_focus);
++  // A command palette takes AppKit key status on behalf of its browser.
+   self.contentTintColor = active ? nil : NSColor.disabledControlTextColor;
+ }
+ - (void)viewDidMoveToWindow {
+@@ -1222,7 +1230,7 @@ bool WindowReceivesToolbarPointer(NSWind
+           [name isEqualToString:NSWindowDidResignKeyNotification];
+       id observer = [NSNotificationCenter.defaultCenter
+           addObserverForName:name
+-                      object:window_notification ? self.window : NSApp
++                      object:window_notification ? nil : NSApp
+                        queue:nil
+                   usingBlock:^(NSNotification* notification) {
+                     [weakSelf updateActivationTint];
+@@ -1234,14 +1242,28 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ @end
+ 
++namespace {
++bool ShowsNativeTabSearch(BrowserView* view) {
++  const auto* model = PinnedToolbarActionsModel::Get(view->GetProfile());
++  return view->GetIsNormalType() && model && model->Contains(kActionTabSearch);
++}
++
++int SidebarPillWidth(bool show_search, bool show_toggle) {
++  return (static_cast<int>(show_search) + static_cast<int>(show_toggle)) *
++         helium::kNativeToolbarControlHeight;
++}
++}  // namespace
++
+ @interface HeliumGlassSidebarButton : HeliumGlassSurface
+ - (instancetype)initWithBrowserView:(BrowserView*)view host:(views::View*)host;
+ - (void)refresh;
++- (void)showSearch:(BOOL)showSearch showToggle:(BOOL)showToggle;
+ @end
+ @implementation HeliumGlassSidebarButton {
+   base::WeakPtr<BrowserView> _browser;
+   views::ViewTracker _host;
+   HeliumGlassToolbarButton* _button;
++  HeliumSemanticToolbarButton* _searchButton;
+ }
+ - (instancetype)initWithBrowserView:(BrowserView*)view host:(views::View*)host {
+   self = [super initWithFrame:NSMakeRect(0, 0, 36, 36)];
+@@ -1258,14 +1280,41 @@ bool WindowReceivesToolbarPointer(NSWind
+                action:@selector(toggle:)];
+   _button.bordered = NO;
+   _button.fillsGlassOnHover = YES;
+-  _button.frame = _controls.bounds;
+-  _button.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+   _button.toolTip = view->IsZenModeSideChromePinned()
+                         ? @"Unpin sidebar" : @"Pin sidebar";
+   _button.accessibilityLabel = _button.toolTip;
++  NSImage* search_symbol =
++      [NSImage imageWithSystemSymbolName:
++                   @(helium::NativeToolbarSymbolNameForAction(kActionTabSearch))
++               accessibilityDescription:nil];
++  _searchButton = [HeliumSemanticToolbarButton
++      buttonWithImage:[search_symbol imageWithSymbolConfiguration:
++          [NSImageSymbolConfiguration configurationWithPointSize:16
++                                                         weight:NSFontWeightMedium]]
++      target:self
++      action:@selector(searchTabs:)];
++  _searchButton.identifier =
++      @(HeliumCommandBarController::kTabSearchButtonIdentifier);
++  _searchButton.bordered = NO;
++  _searchButton.fillsGlassOnHover = YES;
++  _searchButton.toolTip = l10n_util::GetNSString(IDS_TOOLTIP_TAB_SEARCH);
++  _searchButton.accessibilityLabel = l10n_util::GetNSString(IDS_ACCNAME_TAB_SEARCH);
++  [_controls addSubview:_searchButton];
+   [_controls addSubview:_button];
+   return self;
+ }
++- (void)showSearch:(BOOL)showSearch showToggle:(BOOL)showToggle {
++  const CGFloat slot = helium::kNativeToolbarControlHeight;
++  _searchButton.hidden = !showSearch;
++  _searchButton.frame = NSMakeRect(0, 0, slot, slot);
++  _button.hidden = !showToggle;
++  _button.frame = NSMakeRect(showSearch ? slot : 0, 0, slot, slot);
++}
++- (void)searchTabs:(id)sender {
++  if (_browser) {
++    chrome::ExecuteCommand(_browser->browser(), IDC_TAB_SEARCH);
++  }
++}
+ - (void)didFadeOut {
+   if (auto* host = _host.view()) {
+     // Keep subsequent native host layouts from exposing the button.
+@@ -5470,6 +5519,7 @@ void BrowserFrameViewMac::UpdateFloating
+       static_cast<views::NativeViewHost*>(floating_address_host_.view());
+   auto* command_bar = HeliumCommandBarController::From(browser_view->browser());
+   const bool command_bar_open = command_bar && command_bar->IsShowing();
++  const bool tab_search_open = command_bar && command_bar->IsTabSearchShowing();
+   auto* app_menu = browser_view->toolbar_button_provider()->GetAppMenuControl();
+   bool bubble_open = (app_menu && app_menu->IsMenuShowing()) ||
+                      browser_view->browser_widget()->IsSystemMenuShowing();
+@@ -5553,21 +5603,29 @@ void BrowserFrameViewMac::UpdateFloating
+   int address_right =
+       trailing - toolbar_width - (toolbar_width > 0 ? 12 : 0);
+   constexpr int kMinimumCapsuleWidth = 160;
+-  constexpr int kToggleWidth = helium::kNativeToolbarControlHeight;
+-  const int toggle_space =
+-      kToggleWidth + (toolbar_width > 0 ? kGlassControlInset : 12);
++  const bool show_toggle = browser_view->GetProfile()->GetPrefs()->GetBoolean(
++      prefs::kShowVerticalTabsCollapseButton);
++  int pill_width = SidebarPillWidth(ShowsNativeTabSearch(browser_view),
++                                    show_toggle);
++  const int pill_gap = toolbar_width > 0 ? kGlassControlInset : 12;
++  const auto fits_pill = [&](int width) {
++    return trailing - leading >= 2 * kMinimumCapsuleWidth + width + pill_gap &&
++           address_right - address_left >=
++               kMinimumCapsuleWidth + width + pill_gap;
++  };
++  if (show_toggle && !fits_pill(pill_width)) {
++    // Preserve the existing toggle when there is only room for one slot.
++    pill_width = SidebarPillWidth(false, true);
++  }
+   gfx::Rect toolbar_toggle_bounds;
+-  if (browser_view->IsVerticalTabStripRightAligned() &&
++  if (pill_width > 0 && browser_view->IsVerticalTabStripRightAligned() &&
+       browser_view->ShouldDrawVerticalTabStrip() &&
+-      browser_view->GetProfile()->GetPrefs()->GetBoolean(
+-          prefs::kShowVerticalTabsCollapseButton) &&
+-      trailing - leading >= 2 * kMinimumCapsuleWidth + toggle_space &&
+-      address_right - address_left >= kMinimumCapsuleWidth + toggle_space) {
+-    // Keep the sidebar button in its own native glass at the trailing edge.
+-    toolbar_toggle_bounds = gfx::Rect(trailing - kToggleWidth, top, kToggleWidth,
+-                                     helium::kNativeToolbarControlHeight);
+-    trailing -= toggle_space;
+-    address_right -= toggle_space;
++      fits_pill(pill_width)) {
++    toolbar_toggle_bounds =
++        gfx::Rect(trailing - pill_width, top, pill_width,
++                  helium::kNativeToolbarControlHeight);
++    trailing -= pill_width + pill_gap;
++    address_right -= pill_width + pill_gap;
+   }
+   const gfx::Rect bar_region(leading, top, std::max(0, trailing - leading),
+                              helium::kNativeToolbarControlHeight);
+@@ -5662,7 +5720,8 @@ void BrowserFrameViewMac::UpdateFloating
+       ((dragging || resizing || window_menu_open)
+           ? [floating_address_bar_ isPresented]
+           : in_rail || in_sidebar_header || within_retention ||
+-                editing || ([floating_address_bar_ isPresented] && bubble_open));
++                editing || ([floating_address_bar_ isPresented] &&
++                            (bubble_open || tab_search_open)));
+   UpdateFloatingToolbar(bar_region, present);
+   UpdateFloatingWindowControls(present);
+   UpdateFloatingSidebar(present, toolbar_toggle_bounds);
+@@ -6493,6 +6552,8 @@ void BrowserFrameViewMac::UpdateFloating
+   const int top_offset = TopUIFullscreenYOffset();
+   const bool show_toggle = view->GetProfile()->GetPrefs()->GetBoolean(
+       prefs::kShowVerticalTabsCollapseButton);
++  const bool show_search = ShowsNativeTabSearch(view);
++  const int pill_width = SidebarPillWidth(show_search, show_toggle);
+   if (!detached) {
+     if (!input) {
+       input = view->AddChildView(std::make_unique<views::NativeViewHost>());
+@@ -6651,10 +6712,14 @@ void BrowserFrameViewMac::UpdateFloating
+   } else {
+     const gfx::Rect sidebar_bounds = views::View::ConvertRectToTarget(
+         sidebar, view, sidebar->GetLocalBounds());
+-    button_host->SetBounds(sidebar_bounds.right() - 36 - kGlassControlInset,
++    button_host->SetBounds(sidebar_bounds.right() - pill_width - kGlassControlInset,
+                            sidebar_bounds.y() + top_offset + kGlassControlInset,
+-                           36, 36);
++                           pill_width, helium::kNativeToolbarControlHeight);
+   }
++  const bool search_fits = !right || toolbar_toggle_bounds.IsEmpty() ||
++                           toolbar_toggle_bounds.width() >= pill_width;
++  [floating_sidebar_button_ showSearch:show_search && search_fits
++                           showToggle:show_toggle];
+   floating_sidebar_button_.themeTintColor =
+       helium::NativeGlassThemeTintColor(view);
+   floating_sidebar_button_.contentAware =
+@@ -6671,7 +6736,7 @@ void BrowserFrameViewMac::UpdateFloating
+   }
+   [floating_sidebar_button_ refresh];
+   // A dismissal without toolbar bounds can still fade at the last position.
+-  const bool can_present = show_toggle &&
++  const bool can_present = pill_width > 0 &&
+       (right ? !toolbar_toggle_bounds.IsEmpty() || !top_presented : reveal > 0);
+   if (can_present) {
+     [floating_sidebar_button_ setPresented:top_presented];
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5662,7 +5662,30 @@ const views::Widget* BrowserView::GetWid
+   return View::GetWidget();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++bool BrowserView::ToggleNativeTabSearch() {
++  auto* palette = HeliumCommandBarController::From(browser_.get());
++  return palette && palette->ToggleTabSearch();
++}
++
++bool BrowserView::CloseNativeTabSearch() {
++  auto* palette = HeliumCommandBarController::From(browser_.get());
++  if (!GetIsNormalType() || !palette) {
++    return false;
++  }
++  if (palette->IsTabSearchShowing()) {
++    palette->HideSoon();
++  }
++  return true;
++}
++#endif
++
+ void BrowserView::CreateTabSearchBubble() {
++#if BUILDFLAG(IS_MAC)
++  if (ToggleNativeTabSearch()) {
++    return;
++  }
++#endif
+   if (auto* controller =
+           TabSearchToolbarButtonController::From(browser_.get())) {
+     controller->PrepareToShowBubble();
+@@ -5683,6 +5706,11 @@ void BrowserView::ShowTabSearchBubbleAft
+ }
+ 
+ void BrowserView::CloseTabSearchBubble() {
++#if BUILDFLAG(IS_MAC)
++  if (CloseNativeTabSearch()) {
++    return;
++  }
++#endif
+   auto* tab_search_host = GetTabSearchBubbleHost();
+   if (!tab_search_host) {
+     UpdateTabSearchBubbleHost();
+@@ -5734,6 +5762,12 @@ BookmarkBar::State BrowserView::bookmark
+ }
+ 
+ void BrowserView::UpdateTabSearchBubbleHost() {
++#if BUILDFLAG(IS_MAC)
++  if (GetIsNormalType() &&
++      HeliumCommandBarController::From(browser_.get())) {
++    return;
++  }
++#endif
+   if (!GetIsNormalType() || organizer_panel::IsOrganizerPanelFeatureEnabled()) {
+     return;
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -878,6 +878,10 @@ class BrowserView : public BrowserWindow
+   // feature is enabled).
+   std::vector<views::NativeViewHost*> GetNativeViewHostsForTopControlsSlide();
+ 
++#if BUILDFLAG(IS_MAC)
++  bool ToggleNativeTabSearch();
++  bool CloseNativeTabSearch();
++#endif
+   void CreateTabSearchBubble() override;
+   void CloseTabSearchBubble() override;
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -34,6 +34,8 @@ DEFINE_UI_CLASS_PROPERTY_KEY(bool, kFloa
+ 
+ const char* NativeToolbarSymbolNameForAction(int action_id) {
+   switch (action_id) {
++    case kActionTabSearch:
++      return "magnifyingglass";
+     case kActionSidePanelShowBookmarks:
+       return command_symbols::kBookmarks;
+     case kActionDevTools:
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -407,6 +407,13 @@ void PinnedToolbarActionsContainer::OnAc
+ void PinnedToolbarActionsContainer::OnActionsChanged() {
+   UpdateViews();
+   drop_weak_ptr_factory_.InvalidateWeakPtrs();
++#if BUILDFLAG(IS_MAC)
++  if (browser_view_ && browser_view_->GetWidget() &&
++      browser_view_->IsZenModeEnabledForLayout() &&
++      browser_view_->IsVerticalAddressBarInSidebar()) {
++    browser_view_->UpdateZenModeRevealFromCursor();
++  }
++#endif
+ }
+ 
+ void PinnedToolbarActionsContainer::WriteDragDataForView(
+@@ -736,13 +743,31 @@ void PinnedToolbarActionsContainer::Reor
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void PinnedToolbarActionsContainer::UpdateTabSearchPlacement() {
++  const bool sidebar_button = browser_view_ &&
++      browser_view_->IsZenModeEnabledForLayout() &&
++      browser_view_->IsVerticalAddressBarInSidebar();
++  const bool pinned_here = model_->Contains(kActionTabSearch) && !sidebar_button;
++  if (pinned_here != (GetPinnedButtonFor(kActionTabSearch) != nullptr)) {
++    UpdateViews();
++  }
++}
++#endif
++
+ void PinnedToolbarActionsContainer::UpdateViews() {
+   std::vector<actions::ActionId> old_ids;
+   for (PinnedActionToolbarButton* const button : pinned_buttons_) {
+     old_ids.push_back(button->GetActionId());
+   }
+ 
+-  const std::vector<actions::ActionId>& new_ids = model_->PinnedActionIds();
++  std::vector<actions::ActionId> new_ids = model_->PinnedActionIds();
++#if BUILDFLAG(IS_MAC)
++  if (browser_view_ && browser_view_->IsZenModeEnabledForLayout() &&
++      browser_view_->IsVerticalAddressBarInSidebar()) {
++    std::erase(new_ids, kActionTabSearch);
++  }
++#endif
+ 
+   // 1. Remove buttons for actions in the UI that are not present in the
+   // model.
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
+@@ -72,6 +72,9 @@ class PinnedToolbarActionsContainer
+   // PinnedToolbarActionsModel::Observer:
+   void OnActionAddedLocally(actions::ActionId id) override;
+   void OnActionRemovedLocally(actions::ActionId id) override;
++#if BUILDFLAG(IS_MAC)
++  void UpdateTabSearchPlacement();
++#endif
+   void OnActionsChanged() override;
+ 
+   // views::DragController:
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2453,6 +2453,11 @@ void ToolbarView::UpdateToolbarLayout()
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (pinned_toolbar_actions_container_) {
++    pinned_toolbar_actions_container_->UpdateTabSearchPlacement();
++  }
++#endif
+   UpdateVerticalTabsCollapseButton();
+   UpdateDynamicNewTabButton();
+ 
