@@ -52,3 +52,13 @@ x86_64.
 
 The paired adoption builds, smoke checks, and source identities are in the
 [validation record](../builds/2026-11-28-fullscreen-available-space.json).
+
+## Sidebar pinning animation
+
+On macOS, ⌘S and the sidebar pin control use the same 200 ms slide as edge
+hover. An opening sidebar uses the floating surface until the slide completes,
+then attaches to the page. Unpinning slides it out when the pointer is away.
+A second ⌘S during the slide reverses the motion. The animation uses Chromium’s
+reduced-motion handling, and webpage fullscreen continues to hide the sidebar.
+
+[Paired build and native checks](../builds/2026-12-02-native-sidebar-pin-animation.json)
