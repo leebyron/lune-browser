@@ -48,6 +48,15 @@ lifetime, including when it opens automatically after a download or the
 pointer moves into the list. Release the hold on dismissal so the configured
 toolbar visibility resumes.
 
+The toolbar controller uses AppKit for every macOS Downloads panel. This
+covers completion, toolbar and keyboard actions, completion deferred during
+content fullscreen, and direct requests for a download security subpage.
+Automatic completion can present the popover without taking focus from the QR
+dialog or an open page context menu. If Lune is in the background or the owning
+window is hidden, minimized, or outside the active Space, the download remains
+available from the toolbar. Presentation requires a usable anchor.
+[Native presentation validation](../builds/2026-12-02-native-download-presentation.json).
+
 The main page has a centered Downloads title. An inset divider separates the
 list from **Show All Downloads**, a 40 pt footer with an `arrow.down.circle`
 icon. It opens the downloads page. Align its label with the filenames above. Use compact spacing for file icons and Finder artwork
