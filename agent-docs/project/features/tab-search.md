@@ -21,4 +21,11 @@ individual, group, split or window entries. Ordinary ⌘T also searches open tab
 in other windows and ranks **Reopen Tab** below **Switch to Tab** and above
 history while preserving direct navigation and search actions.
 
+Both palettes offer restore entries from the previous 24 hours. When result
+sources contain the same URL, an open tab suppresses its restore entry and a
+recent restore entry suppresses history, even if an open tab also matches.
+With no eligible restore entry, ordinary ⌘T can show both **Switch to Tab**
+and **History**. Browsing history is available only in ordinary ⌘T.
+
 [Paired source and runtime validation](../builds/2026-12-02-tab-search-toolbar-polish.json)
+[Result filtering validation](../builds/2026-12-02-tab-result-filtering.json)
