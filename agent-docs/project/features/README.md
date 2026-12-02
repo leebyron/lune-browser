@@ -14,6 +14,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Search-provider website suggestions research](search-suggestions-navigation.md)
 - [Native address-bar bangs](address-bar-bangs.md)
 - [Native glass Command-T palette](command-bar.md)
+- [Native Tab Search](tab-search.md)
 - [Command-T glass bounds and layout](command-bar-corners.md)
 - [Stable command-menu glass](command-menu-stable-glass.md)
 - [Command-T bang suggestions](command-bar-bangs.md)

@@ -28,6 +28,10 @@ is first when it is the only result and otherwise no lower than second. Promotio
 happens before the nine-row cap, so matching tabs/history cannot remove that
 action. Existing new-tab-page reuse is preserved.
 
+Same-profile windows participate in open-tab results. Closed sessions appear as
+**Reopen Tab**, between open-tab actions and browsing history. See
+[Native Tab Search](tab-search.md) for search mode and restore semantics.
+
 Helium's `TemplateURLService` stores bangs with their leading `!`; the palette
 now preserves that prefix and uses the installed catalogue, search templates,
 active-engine rules and user keyword precedence. Partial bang triggers offer
