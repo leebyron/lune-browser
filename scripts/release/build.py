@@ -77,7 +77,8 @@ def main():
             a.report.write_text(json.dumps(report, indent=2)+'\n')
             raise
         a.report.write_text(json.dumps(report, indent=2)+'\n')
-        result = subprocess.run(['/usr/bin/caffeinate', '-i', src/'third_party/siso/cipd/siso',
+        result = subprocess.run(['/bin/bash', ROOT/'scripts/keep-build-awake.sh',
+            src/'third_party/siso/cipd/siso',
             'ninja', '--fast_local', '-C', str(out), f"-local_jobs={recipe['local_jobs']}",
             *recipe['targets']], cwd=src, env=env, stdout=log, stderr=subprocess.STDOUT)
     verify_sources()

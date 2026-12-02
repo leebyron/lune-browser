@@ -142,7 +142,9 @@ Fetch preserves unrelated refs and rejects moved tags. Discovery compares Chromi
 
 Use the repository-scoped `lune-mac-mini` runner with the `lune-build` label. `browser.yml` is manual. `checks.yml` and `website.yml` also run for matching main pushes. All use owner/main/canonical-repository guards and the `lune-browser-local` concurrency group. Keep fork and PR code off the signing host and large caches on disk.
 
-Start an approved job with `./.work/ci-runner/run.sh --once`, or keep the runner available for a reviewed batch. Runner credentials and browser/build caches stay under the ignored runner directory. Setup and website use separate checkouts. Browser jobs use caffeinate and a six-hour timeout. A timed-out build can resume from a valid preparation. Inspect partial preparations before retrying.
+Start an approved job with `./.work/ci-runner/run.sh --once`, or keep the runner available for a reviewed batch. Runner credentials and browser/build caches stay under the ignored runner directory. Setup and website use separate checkouts. Browser jobs have a six-hour timeout. A timed-out build can resume from a valid preparation. Inspect partial preparations before retrying.
+
+Development browser CI and release compilation use [the build wake helper](../../scripts/keep-build-awake.sh). It checks whether Caffeine is already keeping the display awake and leaves that session in control of the display if so. Otherwise the build holds its own display assertion. In either case the build holds a system idle sleep assertion, and its assertions expire when its command exits.
 
 See the [first arm64 build evidence](builds/2026-11-05-arm64.md) for bootstrap results.
 
