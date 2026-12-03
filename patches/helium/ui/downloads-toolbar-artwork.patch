@@ -1,0 +1,251 @@
+--- a/chrome/browser/ui/views/helium/native_download_progress.h
++++ b/chrome/browser/ui/views/helium/native_download_progress.h
+@@ -5,18 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_DOWNLOAD_PROGRESS_H_
+ #define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_DOWNLOAD_PROGRESS_H_
+ 
+-#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/class_property.h"
+ 
+-namespace gfx {
+-class ImageSkia;
+-}
+-
+ namespace helium {
+ extern const ui::ClassProperty<int>* const kNativeDownloadProgressKey;
+-// The SF Symbol supplies the arrow and exact ring dimensions. Progress starts
+-// at twelve o'clock and runs clockwise over a 25 percent opacity track.
+-gfx::ImageSkia NativeDownloadProgressSymbol(int size, SkColor color, int percent);
+ }  // namespace helium
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_DOWNLOAD_PROGRESS_H_
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -1742,8 +1742,8 @@
+ 
+ constexpr int kDownloadToolbarArtworkSize = 17;
+ constexpr int kNativeDownloadToolbarSymbolPointSize = 15;
+-// The badge shifts the base glyph down and left in the SF Symbols canvas.
+-constexpr NSPoint kDownloadBadgeOffset = {1, 1};
++
++enum class DownloadBadge { kNone, kComplete, kPaused, kError };
+ 
+ gfx::ImageSkia RenderToolbarSymbol(const char* symbol_name,
+                                    int size,
+@@ -1781,28 +1781,70 @@
+                     bitmap.width() * scale, bitmap.height() * scale);
+ }
+ 
+-}  // namespace
++NSImage* DownloadBadgeArtwork(DownloadBadge badge) {
++  NSString* name;
++  switch (badge) {
++    case DownloadBadge::kComplete:
++      name = @"checkmark.circle.fill";
++      break;
++    case DownloadBadge::kPaused:
++      name = @"pause.circle.fill";
++      break;
++    case DownloadBadge::kError:
++      name = @"xmark.circle.fill";
++      break;
++    case DownloadBadge::kNone:
++      return nil;
++  }
++  NSImage* artwork = [NSImage imageWithSystemSymbolName:name
++                              accessibilityDescription:nil];
++  NSImageSymbolConfiguration* configuration = [
++      NSImageSymbolConfiguration
++      configurationWithPointSize:kNativeDownloadToolbarSymbolPointSize
++                          weight:NSFontWeightMedium];
++  return [artwork imageWithSymbolConfiguration:configuration];
++}
+ 
+-gfx::ImageSkia NativeDownloadProgressSymbol(int size, SkColor color,
+-                                           int percent) {
+-  // The progress track is a circle in button coordinates. The arrow uses the
+-  // same visible-artwork alignment as the other toolbar symbols.
++gfx::ImageSkia RenderDownloadToolbarIcon(
++    int size,
++    SkColor color,
++    int percent,
++    DownloadBadge badge = DownloadBadge::kNone) {
+   const CGFloat diameter = std::min(size, kDownloadToolbarArtworkSize);
+-  const CGFloat stroke = diameter / 10;
++  const CGFloat stroke = diameter * 1.3 / kDownloadToolbarArtworkSize;
+   const CGFloat radius = (diameter - stroke) / 2;
+   const CGFloat progress = std::clamp(percent, 0, 100) / 100.0;
+   const NSPoint center = NSMakePoint(size / 2.0, size / 2.0);
+   const NSRect ring = NSMakeRect(center.x - radius, center.y - radius,
+                                  2 * radius, 2 * radius);
+-  NSImage* arrow = [NSImage imageWithSystemSymbolName:@"arrow.down"
+-                             accessibilityDescription:nil];
+-  arrow = [arrow imageWithSymbolConfiguration:
+-      [NSImageSymbolConfiguration configurationWithPointSize:16
+-                                                      weight:NSFontWeightMedium]];
+-  const NSRect arrow_rect = ToolbarDrawingRect(
+-      arrow, NSMakeSize(size, size), diameter * 0.52);
++
++  const CGFloat badge_radius = diameter * 0.24;
++  const CGFloat badge_offset =
++      std::min(diameter * 0.33, center.x - badge_radius);
++  const NSRect badge_circle =
++      NSMakeRect(center.x + badge_offset - badge_radius,
++                 center.y + badge_offset - badge_radius, 2 * badge_radius,
++                 2 * badge_radius);
++  const CGFloat badge_gap = diameter * 0.06;
++  NSImage* badge_artwork = DownloadBadgeArtwork(badge);
++  const NSRect badge_rect = badge_artwork
++      ? NSOffsetRect(ToolbarDrawingRect(badge_artwork, badge_circle.size,
++                                        NSWidth(badge_circle)),
++                     NSMinX(badge_circle), NSMinY(badge_circle))
++      : NSZeroRect;
+   NSImage* image = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
++    [NSGraphicsContext saveGraphicsState];
++    if (badge_artwork) {
++      // Exclude a larger circle from the base so the gap around the badge
++      // and the symbol's cutout reveal the toolbar background.
++      NSBezierPath* clip = [NSBezierPath bezierPathWithRect:bounds];
++      [clip appendBezierPathWithOvalInRect:NSInsetRect(badge_circle, -badge_gap,
++                                                     -badge_gap)];
++      clip.windingRule = NSWindingRuleEvenOdd;
++      [clip addClip];
++    }
++
+     NSBezierPath* track = [NSBezierPath bezierPathWithOvalInRect:ring];
+     track.lineWidth = stroke;
+     [[NSColor colorWithWhite:0 alpha:progress == 1 ? 1 : 0.25] setStroke];
+@@ -1817,13 +1859,33 @@
+       [NSColor.blackColor setStroke];
+       [arc stroke];
+     }
+-    [arrow drawInRect:arrow_rect];
++
++    const CGFloat arrow_tip = center.y - diameter * 0.20;
++    const CGFloat arrow_wing = diameter * 0.18;
++    NSBezierPath* arrow = [NSBezierPath bezierPath];
++    arrow.lineWidth = stroke;
++    arrow.lineCapStyle = NSLineCapStyleRound;
++    arrow.lineJoinStyle = NSLineJoinStyleRound;
++    [arrow moveToPoint:NSMakePoint(center.x, center.y + diameter * 0.20)];
++    [arrow lineToPoint:NSMakePoint(center.x, arrow_tip)];
++    [arrow moveToPoint:NSMakePoint(center.x - arrow_wing,
++                                  arrow_tip + arrow_wing)];
++    [arrow lineToPoint:NSMakePoint(center.x, arrow_tip)];
++    [arrow lineToPoint:NSMakePoint(center.x + arrow_wing,
++                                  arrow_tip + arrow_wing)];
++    [NSColor.blackColor setStroke];
++    [arrow stroke];
++    [NSGraphicsContext restoreGraphicsState];
++
++    [badge_artwork drawInRect:badge_rect];
+     return YES;
+   }];
+   return gfx::ImageSkiaOperations::CreateColorMask(
+       gfx::ImageSkiaFromNSImage(image), color);
+ }
+ 
++}  // namespace
++
+ static gfx::ImageSkia ToolbarSymbolForIcon(const char* icon_name_or_null,
+                                            int size, SkColor color,
+                                            bool fit_toolbar) {
+@@ -1832,7 +1894,6 @@
+   if (!icon_name_or_null) {
+     return {};
+   }
+-  const int download_size = fit_toolbar ? kDownloadToolbarArtworkSize : 0;
+   const std::string_view icon_name(icon_name_or_null);
+   NSString* name = nil;
+   // Only replace recognized browser artwork. Extension-provided images and
+@@ -1848,27 +1909,23 @@
+              icon_name == "kExtensionOldIcon") {
+     name = @"puzzlepiece.extension";
+   } else if (icon_name == "kDownloadProgressStatusIcon") {
+-    return RenderToolbarSymbol("arrow.down.circle.badge.clock", size,
+-                                      color, kNativeDownloadToolbarSymbolPointSize, NSZeroPoint, download_size);
++    // The customization panel has the status icon but no progress percentage.
++    return RenderDownloadToolbarIcon(size, color, 0);
+   } else if (icon_name == "kDownloadCompleteStatusIcon") {
+-    return RenderToolbarSymbol("arrow.down.circle.badge.checkmark", size, color,
+-                               kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset, download_size);
++    return RenderDownloadToolbarIcon(size, color, 100, DownloadBadge::kComplete);
+   } else if (icon_name == "kDownloadPausedStatusIcon") {
+-    return RenderToolbarSymbol("arrow.down.circle.badge.pause", size, color,
+-                               kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset, download_size);
++    return RenderDownloadToolbarIcon(size, color, 100, DownloadBadge::kPaused);
+   } else if (icon_name == "kDownloadErrorStatusIcon") {
+-    return RenderToolbarSymbol("arrow.down.circle.badge.xmark", size, color,
+-                               kNativeDownloadToolbarSymbolPointSize,
+-                               kDownloadBadgeOffset, download_size);
++    return RenderDownloadToolbarIcon(size, color, 100, DownloadBadge::kError);
+   } else if (icon_name == "kDownloadIcon" ||
+-             icon_name == "kDownloadToolbarButtonChromeRefreshOldIcon") {
++             icon_name == "kDownloadToolbarButtonChromeRefreshOldIcon" ||
++             (fit_toolbar && icon_name == "kDownloadToolbarButtonTouchOldIcon")) {
+     if (fit_toolbar) {
+-      return NativeDownloadProgressSymbol(size, color, 100);
++      return RenderDownloadToolbarIcon(size, color, 100);
+     }
+     return RenderToolbarSymbol("arrow.down.circle", size, color,
+-                                      kNativeDownloadToolbarSymbolPointSize, NSZeroPoint);
++                               kNativeDownloadToolbarSymbolPointSize,
++                               NSZeroPoint);
+   } else if (icon_name == "kSplitSceneIcon" ||
+              icon_name == "kSplitSceneOldIcon") {
+     name = @"rectangle.split.2x1";
+@@ -1967,8 +2024,9 @@
+     return RenderToolbarSymbol(symbol_override, size, color, 16, NSZeroPoint,
+                                kNativeToolbarArtworkSize);
+   }
+-  if (std::string_view(icon_name) == "kDownloadProgressStatusIcon") {
+-    return NativeDownloadProgressSymbol(
++  const std::string_view name(icon_name);
++  if (name == "kDownloadProgressStatusIcon") {
++    return RenderDownloadToolbarIcon(
+         size, color, view->GetProperty(kNativeDownloadProgressKey));
+   }
+   return ToolbarSymbolForIcon(icon_name, size, color, true);
+@@ -2097,39 +2155,6 @@
+   NSString* name = @(symbol_name);
+   NSImage* symbol = [NSImage imageWithSystemSymbolName:name
+                               accessibilityDescription:nil];
+-  const bool completion_badge =
+-      [name isEqualToString:@"arrow.down.circle.badge.checkmark"];
+-  if (!symbol && (completion_badge ||
+-                  [name isEqualToString:@"arrow.down.circle.badge.clock"])) {
+-    // These compound names are absent from some supported symbol catalogues.
+-    // Compose only native SF artwork, with a transparent knockout separating
+-    // the badge from the arrow. Newer systems can use the compound directly.
+-    NSImage* arrow = [NSImage imageWithSystemSymbolName:@"arrow.down.circle"
+-                              accessibilityDescription:nil];
+-    NSString* badge_name = completion_badge ? @"checkmark.circle.fill"
+-                                            : @"clock.fill";
+-    NSImage* badge = [NSImage imageWithSystemSymbolName:badge_name
+-                              accessibilityDescription:nil];
+-    if (arrow && badge) {
+-      symbol = [NSImage imageWithSize:NSMakeSize(20, 20) flipped:NO
+-          drawingHandler:^BOOL(NSRect bounds) {
+-        const NSRect arrow_rect = completion_badge
+-            ? NSMakeRect(0, 0, 18, 18) : NSMakeRect(0, 3, 17, 17);
+-        const CGFloat badge_y = completion_badge ? 10 : 0;
+-        [arrow drawInRect:arrow_rect];
+-        [[NSColor blackColor] setFill];
+-        NSBezierPath* knockout = [NSBezierPath bezierPathWithOvalInRect:
+-            NSMakeRect(10, badge_y, 10, 10)];
+-        [NSGraphicsContext saveGraphicsState];
+-        NSGraphicsContext.currentContext.compositingOperation =
+-            NSCompositingOperationDestinationOut;
+-        [knockout fill];
+-        [NSGraphicsContext restoreGraphicsState];
+-        [badge drawInRect:NSMakeRect(11, badge_y + 1, 8, 8)];
+-        return YES;
+-      }];
+-    }
+-  }
+   if (!symbol) {
+     return {};
+   }
