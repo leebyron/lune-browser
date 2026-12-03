@@ -22,8 +22,9 @@ permission prompt identifies the site.
 
 Play/pause uses a white 33-point SF Symbol inside a 72-point translucent button.
 The ten-second skips, Previous, and Next use white 18-point symbols on
-40-point glass buttons. Previous and Next sit outside the skips and appear
-independently as the corresponding action becomes available. Each neighboring
+40-point glass buttons. Previous and Next sit outside the skips. Both buttons
+appear if the session supports either action, and the unavailable action is
+disabled. Sessions with neither action hide the pair. See the [paired track-button checks](../builds/2026-12-03-media-track-availability.json). Each neighboring
 pair of transport buttons has a 10-point gap between circle edges. Previous
 and Next use the same `backward.fill` and `forward.fill` SF Symbols as Media
 Controls. Below 360 points wide, the playback row shows only Play/Pause in a
@@ -115,7 +116,7 @@ minimum-size layout.
 
 The December 3 arm64 preview measured all four regular transport gaps at 10
 points. Previous and Next each activated the corresponding Media Session
-action and disappeared independently when that action was removed. The
+action. The
 preview showed the single centered Play/Pause button at 284 and 359 points
 wide and restored all available buttons at 360 points. The compact Play
 button controlled playback and the scrubber and mute controls remained

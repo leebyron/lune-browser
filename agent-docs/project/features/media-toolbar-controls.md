@@ -14,7 +14,10 @@ Each session presents its title, artist, source, and available artwork. SF
 Symbols identify the session's available transport and accessory actions.
 Session metadata and controls resolve AppKit's semantic colors in the
 popover's appearance. Previous and Next use `backward.fill` and
-`forward.fill` SF Symbols. These and the concentric ten-second symbols use
+`forward.fill` SF Symbols. Both buttons appear if the session supports either
+action. The unavailable action stays visible and disabled, and sessions with
+neither action hide the pair. See the [paired track-button checks](../builds/2026-12-03-media-track-availability.json). The track controls and
+concentric ten-second symbols use
 14 pt artwork in 28 pt circles. Play and Pause use 20 pt
 artwork in a 40 pt circle, with the Play triangle shifted slightly right.
 The two glyphs scale out and in over 240 ms, following
