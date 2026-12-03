@@ -1,0 +1,64 @@
+--- a/chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.mm
++++ b/chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.mm
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.h"
+ 
+ #import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -33,6 +34,7 @@
+ 
+ constexpr CGFloat kAlertContentWidth = 228;
+ constexpr CGFloat kAlertButtonGap = 8;
++constexpr CGFloat kFallbackImageCornerRadius = 10;
+ 
+ void CancelSheet(NSWindow* sheet) {
+   [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
+@@ -94,6 +96,28 @@
+ 
+ }  // namespace
+ 
++@interface LuneQRCodeImageView : NSImageView
++@end
++
++@implementation LuneQRCodeImageView
++
++- (NSViewCornerConfiguration*)cornerConfiguration API_AVAILABLE(macos(27.0)) {
++  return [NSViewCornerConfiguration
++      configurationWithUniformRadius:NSViewCornerRadius.containerConcentricRadius];
++}
++
++- (void)viewDidChangeEffectiveCornerRadii API_AVAILABLE(macos(27.0)) {
++  [super viewDidChangeEffectiveCornerRadii];
++  if (NSViewCornerRadii* radii = self.effectiveCornerRadii) {
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    self.layer.cornerRadius = radii.topLeft;
++    [CATransaction commit];
++  }
++}
++
++@end
++
+ namespace qrcode_generator {
+ 
+ base::OnceClosure ShowNativeQRCodeDialog(
+@@ -127,9 +151,14 @@
+     copy.keyEquivalent = @"";
+ 
+     bitmap = code->GetRepresentation(1.0f).GetBitmap();
+-    NSImageView* image =
+-        [NSImageView imageViewWithImage:gfx::NSImageFromImageSkia(*code)];
++    LuneQRCodeImageView* image =
++        [[LuneQRCodeImageView alloc] initWithFrame:NSZeroRect];
++    image.image = gfx::NSImageFromImageSkia(*code);
+     image.imageScaling = NSImageScaleProportionallyUpOrDown;
++    image.wantsLayer = YES;
++    image.layer.cornerRadius = kFallbackImageCornerRadius;
++    image.layer.cornerCurve = kCACornerCurveContinuous;
++    image.layer.masksToBounds = YES;
+     [image setAccessibilityLabel:l10n_util::GetNSString(
+                                     IDS_OMNIBOX_QRCODE_GENERATOR_ICON_LABEL)];
+     const CGFloat button_width =
