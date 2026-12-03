@@ -56,33 +56,38 @@ The main page has a centered Downloads title. An inset divider separates the
 list from **Show All Downloads**, a 40 pt footer with an `arrow.down.circle`
 icon. It opens the downloads page. Align its label with the filenames above. Use compact spacing for file icons and Finder artwork
 for completed files, with a file-type fallback.
-Use the same subtle hover color as Site Information for rows that open a
-file or a security subpage, and for the footer. Apply the inset rounded
-highlight immediately and retain the normal text colors. Keep the row
-background clear on hover for in-progress, paused, canceled, and other rows
-without an openable file or subpage. Use regular-weight text, with the
-filename larger and darker than its status. Keep each label on a single
+Use the shared inset focus highlight for rows and for the footer. Up and Down
+cycle through the files, **Show All Downloads**, and **Clear**. When the list is empty,
+show **No recent downloads** and keep the history footer available. The empty view uses the same width as one download row. Left and
+Right cycle through the controls on the focused row. Return and Space activate
+the focused button. Use regular-weight text, with the filename larger and
+darker than its status. Keep each label on a single
 line and fade its trailing edge when it runs out of room. Reserve space
 for quick actions while their buttons are visible.
+**Clear** is a native capsule at the top right, vertically centered with the
+title and using equal top and right insets. Its fill darkens on focus. It appears only while there are recent downloads. It
+follows **Show All Downloads** in keyboard order. Clearing removes finished
+entries from the recent list and releases temporary toolbar visibility. The
+cutoff persists across restarts. Files, full download history, explicit
+toolbar pins, and active transfers are retained. New downloads appear normally.
+
 Display the “Opening in” countdown without a trailing ellipsis.
-Reveal **Show in Finder** while the pointer or keyboard focus is inside its
-completed download row. Hide it again when both leave. Use the 13 pt `folder`
-SF Symbol in the filename's foreground color at 70% opacity in a 36 pt circular
-button. Hovering Finder brings the symbol to full opacity, highlights only that
-button and replaces the status text with **Show in Finder**. This replaces
-the hover tooltip. The button keeps its accessible action name.
+Reveal **Show in Finder** while focus is inside its completed download row.
+Use the 13 pt `folder` SF Symbol in the filename's foreground color in a 36 pt
+circular button. Focusing Finder highlights only that button and replaces the
+status text with **Show in Finder**. The button keeps its accessible action name.
 
 Interrupted transfers use an `exclamationmark.triangle` symbol and the normal
 secondary foreground color for both the symbol and the explanation. When the
 transfer can be resumed or retried, reveal an `arrow.clockwise` quick action
-on row hover or keyboard focus. It uses the same size and foreground as the
-other trailing actions. On hover, the subtitle reads **Resume download**. The
+on row focus. It uses the same size and foreground as the
+other trailing actions. When the action has focus, the subtitle reads **Resume download**. The
 button dispatches Resume when the existing transfer can continue and Retry
 when it needs to restart.
 
 The in-progress row uses 13 pt SF Symbols in 36 pt targets for Pause, Resume
 and Cancel. Overlap their adjacent edges by 8 pt and split pointer input at
-the midpoint. Hovering an action highlights only its circle and replaces the
+the midpoint. Focusing an action highlights only its circle and replaces the
 status subtitle with **Pause Download**, **Resume download**, or
 **Cancel Download** in place of a tooltip. Move the
 progress bar 1 pt up within the same row height. Canceled rows use the

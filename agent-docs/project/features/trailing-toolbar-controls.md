@@ -50,15 +50,30 @@ shares the title baseline area while the title stays centered in the panel.
 Use the native popover components for titles, footer dividers, footer actions
 and adjacent action hit targets. Popover rules use the AppKit separator color.
 
+Moving the pointer onto a row or control gives it focus. Moving into blank
+space or leaving the popover clears focus and the highlight without closing
+the popover. A stationary pointer leaves keyboard focus in place. Arrow
+navigation can resume from the unfocused state. Focus drives both highlight
+and action visibility. Up and Down wrap through rows and footer actions. Left and Right
+wrap among enabled controls in the focused row. Return and Space activate
+the focused button once per press. Downloads and Extensions use a centered,
+regular-size label in the native tertiary text color when
+the list is empty. Both popovers use their one-row width when empty.
+The popover handles its own shortcuts first, then the
+owning browser window receives any unclaimed shortcut. Opening another
+toolbar popover, Cmd-T, command search, or Tab Search dismisses the prior
+popover. Opening a toolbar popover also closes the search palette.
+[Paired validation](../builds/2026-12-03-toolbar-popover-commands.json).
+
 Show all extensions in one alphabetical list. Permission changes update the
-site-access button in place. Keep each row 40 pt tall and reveal Pin on hover
-or keyboard focus. Use the standard instant circular hover highlight for
-the site-access button.
+site-access button in place. Keep each row 40 pt tall and reveal Pin while
+focus is inside its row. The site-access button uses the shared circular focus
+highlight.
 
 Use `eye` for granted access and `eye.slash` otherwise. Use the localized
 context-menu labels for granted and unavailable access. Use **Access requested**
 when the crossed-eye button can change site access. Use the same text for the
-tooltip and accessible name. A disabled crossed eye appears on row hover and
+tooltip and accessible name. A disabled crossed eye appears while the row has focus and
 keeps its layout space and accessible label at rest.
 
 Open the existing site access submenu as a native menu below the access button.
