@@ -1,0 +1,387 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -128,6 +128,7 @@
+ #include "components/omnibox/browser/autocomplete_enums.h"
+ #include "components/omnibox/browser/autocomplete_input.h"
+ #include "components/omnibox/browser/location_bar_model.h"
++#import "components/remote_cocoa/app_shim/bridged_content_view.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+@@ -962,15 +963,73 @@
+ }
+ @end
+ 
+-// The real actions live in a transparent Views child window. Paint their
+-// feedback in the AppKit glass content directly below that window.
+ @interface HeliumGlassToolbarActions : HeliumGlassSurface
++- (void)trackButtonsInView:(NSView*)view;
++- (void)hostViewsContent:(BridgedContentView*)view;
++- (BOOL)hostsViewsContent;
+ - (void)setButtons:(const std::vector<views::View*>&)buttons;
+ @end
+ @implementation HeliumGlassToolbarActions {
+   std::vector<base::WeakPtr<views::Button>> _buttons;
+   std::vector<base::CallbackListSubscription> _subscriptions;
+   HeliumToolbarHighlight* _highlight;
++  base::WeakPtr<views::Button> _highlightedButton;
++  __weak NSView* _trackingView;
++  NSTrackingArea* _trackingArea;
++  BridgedContentView* _viewsContent;
++}
++- (void)trackButtonsInView:(NSView*)view {
++  if (_trackingArea) {
++    [_trackingView removeTrackingArea:_trackingArea];
++    _trackingArea = nil;
++  }
++  _trackingView = view;
++  if (view) {
++    _trackingArea = [[NSTrackingArea alloc]
++        initWithRect:NSZeroRect
++             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
++                     NSTrackingActiveAlways | NSTrackingInVisibleRect
++               owner:self
++            userInfo:nil];
++    [view addTrackingArea:_trackingArea];
++  }
++}
++- (void)hostViewsContent:(BridgedContentView*)view {
++  _viewsContent = view;
++  view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  [_controls addSubview:view];
++  view.frame = _controls.bounds;
++}
++- (BOOL)hostsViewsContent {
++  return _viewsContent != nil;
++}
++- (NSView*)hitTest:(NSPoint)point {
++  if (_viewsContent && ![self isPresented]) {
++    return nil;
++  }
++  return [super hitTest:point];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  [self updateHighlight];
++}
++- (void)mouseMoved:(NSEvent*)event {
++  [self updateHighlight];
++}
++- (void)mouseExited:(NSEvent*)event {
++  [self updateHighlight];
++}
++- (void)setHighlightedButton:(views::Button*)button {
++  if (_highlightedButton.get() != button) {
++    if (auto* previous =
++            views::AsViewClass<ToolbarButton>(_highlightedButton.get())) {
++      previous->SetFloatingSurfaceHovered(false);
++    }
++    _highlightedButton = button ? button->GetWeakPtr() : nullptr;
++    if (auto* current = views::AsViewClass<ToolbarButton>(button)) {
++      current->SetFloatingSurfaceHovered(true);
++    }
++  }
++  _highlight.hidden = button == nullptr;
+ }
+ - (void)setButtons:(const std::vector<views::View*>&)buttons {
+   if (!std::ranges::equal(buttons, _buttons,
+@@ -990,41 +1049,43 @@
+   [self updateHighlight];
+ }
+ - (void)updateHighlight {
+-  NSWindow* window = self.controlsWindow;
++  NSWindow* window = _trackingView.window;
++  const NSPoint pointer = NSEvent.mouseLocation;
+   auto* widget =
+-      views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
++      views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(self.controlsWindow));
+   if (_buttons.empty() || (widget && widget->dragged_view()) ||
+       !helium::IsNativeToolbarWindowActive(self.window) ||
+-      !WindowReceivesToolbarPointer(window, NSEvent.mouseLocation)) {
+-    _highlight.hidden = YES;
++      !WindowReceivesToolbarPointer(window, pointer)) {
++    [self setHighlightedButton:nullptr];
+     return;
+   }
+   for (const auto& button : _buttons) {
+     if (!button || !button->IsDrawn() ||
+-        button->GetState() == views::Button::STATE_DISABLED ||
+-        !button->IsMouseHovered()) {
++        button->GetState() == views::Button::STATE_DISABLED) {
++      continue;
++    }
++    const NSRect screen_bounds =
++        gfx::ScreenRectToNSRect(button->GetBoundsInScreen());
++    if (!NSPointInRect(pointer, screen_bounds)) {
+       continue;
+     }
+-    auto* contents = button->GetWidget()->GetContentsView();
+-    const gfx::Rect bounds = views::View::ConvertRectToTarget(
+-        button.get(), contents, button->GetLocalBounds());
+-    const NSRect slot =
+-        NSMakeRect(bounds.x(), NSHeight(_controls.bounds) - bounds.bottom(),
+-                   bounds.width(), bounds.height());
++    const NSRect slot = [_controls
++        convertRect:[self.window convertRectFromScreen:screen_bounds]
++           fromView:nil];
+     const bool standalone = _buttons.size() == 1;
+     const NSRect frame = ToolbarHighlightRect(
+         standalone ? _controls.bounds : slot, standalone);
+     if (!_highlight) {
+       _highlight = [[HeliumToolbarHighlight alloc] initWithFrame:frame];
+       _highlight.wantsLayer = YES;
+-      [_controls addSubview:_highlight];
++      [_controls addSubview:_highlight positioned:NSWindowBelow relativeTo:nil];
+     }
+     _highlight.frame = frame;
+     _highlight.pressed = button->GetState() == views::Button::STATE_PRESSED;
+-    _highlight.hidden = NO;
++    [self setHighlightedButton:button.get()];
+     return;
+   }
+-  _highlight.hidden = YES;
++  [self setHighlightedButton:nullptr];
+ }
+ @end
+ 
+@@ -1905,6 +1966,7 @@
+ @property(nonatomic) BOOL enabled;
+ @property(nonatomic) NSRect addressBounds;
+ @property(nonatomic) NSRect navigationBounds;
++@property(nonatomic) NSRect toolbarBounds;
+ @property(nonatomic) NSRect windowControlsBounds;
+ @property(nonatomic) NSRect sidebarButtonBounds;
+ @end
+@@ -1953,6 +2015,7 @@
+ @synthesize enabled = _enabled;
+ @synthesize addressBounds = _addressBounds;
+ @synthesize navigationBounds = _navigationBounds;
++@synthesize toolbarBounds = _toolbarBounds;
+ @synthesize windowControlsBounds = _windowControlsBounds;
+ @synthesize sidebarButtonBounds = _sidebarButtonBounds;
+ - (void)setDevToolsExclusion:(cc::Region)exclusion {
+@@ -2007,6 +2070,7 @@
+       [self isDevToolsPoint:local] ||
+       NSPointInRect(local, self.addressBounds) ||
+       NSPointInRect(local, self.navigationBounds) ||
++      NSPointInRect(local, self.toolbarBounds) ||
+       NSPointInRect(local, self.windowControlsBounds) ||
+       NSPointInRect(local, self.sidebarButtonBounds)) {
+     return nil;
+@@ -5187,7 +5251,8 @@
+ 
+ int BrowserFrameViewMac::NonClientHitTest(const gfx::Point& point) {
+   for (auto* host :
+-       {floating_navigation_host_.view(), floating_drag_host_.view(),
++       {floating_navigation_host_.view(), floating_toolbar_material_host_.view(),
++        floating_drag_host_.view(),
+         pinned_sidebar_input_host_.view(), floating_sidebar_button_host_.view(),
+         bookmarks_toolbar_host_.view(),
+         floating_side_panel_close_host_.view()}) {
+@@ -6014,15 +6079,27 @@
+     floating_toolbar_material_host_.SetView(material_host);
+     floating_toolbar_material_ =
+         [[HeliumGlassToolbarActions alloc] initWithFrame:NSZeroRect];
++    NSWindow* window =
++        floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
++    auto* content = static_cast<BridgedContentView*>(window.contentView);
+     material_host->Attach(gfx::NativeView(floating_toolbar_material_));
++    if (@available(macOS 27, *)) {
++      // The widget still owns layout and the Views controls. Their native
++      // content lives under AppKit glass in the browser window.
++      floating_toolbar_widget_->SetNativeWindowProperty(
++          views::NativeWidgetMacNSWindowHost::kMovedContentNSView,
++          (__bridge void*)content);
++      window.contentView = nil;
++      window.ignoresMouseEvents = YES;
++      [floating_toolbar_material_ hostViewsContent:content];
++    }
++    [floating_toolbar_material_ trackButtonsInView:content];
+     auto weak_widget = floating_toolbar_widget_->GetWeakPtr();
+     floating_toolbar_material_.onAppearanceChanged = ^(NSAppearance* appearance) {
+       if (weak_widget) {
+         helium::SetNativeGlassControlAppearance(weak_widget.get(), appearance);
+       }
+     };
+-    NSWindow* window =
+-        floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
+     window.hasShadow = NO;
+     window.opaque = NO;
+     window.backgroundColor = NSColor.clearColor;
+@@ -6035,8 +6112,9 @@
+   [header_scroll_router_ shutdown];
+   header_scroll_router_ = nil;
+   floating_toolbar_material_.onAppearanceChanged = nil;
+-  floating_toolbar_material_.controlsWindow = nil;
+   [floating_toolbar_material_ setButtons:{}];
++  [floating_toolbar_material_ trackButtonsInView:nil];
++  floating_toolbar_material_.controlsWindow = nil;
+   ResetFloatingSidebar();
+   if (auto* toolbar =
+           static_cast<ToolbarView*>(floating_toolbar_owner_.view())) {
+@@ -6045,6 +6123,16 @@
+   }
+   floating_toolbar_owner_.SetView(nullptr);
+   if (floating_toolbar_widget_) {
++    if ([floating_toolbar_material_ hostsViewsContent]) {
++      NSView* content =
++          floating_toolbar_widget_->GetNativeView().GetNativeNSView();
++      NSWindow* window =
++          floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
++      [content removeFromSuperview];
++      window.contentView = content;
++      floating_toolbar_widget_->SetNativeWindowProperty(
++          views::NativeWidgetMacNSWindowHost::kMovedContentNSView, nullptr);
++    }
+     floating_toolbar_widget_->SetNativeWindowProperty(
+         BrowserView::kBrowserViewKey, nullptr);
+     floating_toolbar_widget_->CloseNow();
+@@ -6158,20 +6246,28 @@
+   if (!floating_toolbar_widget_) {
+     return;
+   }
+-  auto* material_host = floating_toolbar_material_host_.view();
++  auto* material_host = static_cast<views::NativeViewHost*>(
++      floating_toolbar_material_host_.view());
++  const bool hosted_content = [floating_toolbar_material_ hostsViewsContent];
+   NSWindow* window =
+       floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
+   if (width == 0) {
+-    // Remove both the surface and its input window immediately. Keep the
+-    // controls attached so visibility changes can reveal the group again.
+     [floating_toolbar_material_ setRevealFraction:0];
+     [floating_toolbar_material_ setButtons:{}];
+     floating_toolbar_material_.controlsWindow = nil;
++    floating_drag_region_.toolbarBounds = NSZeroRect;
+     material_host->SetVisible(false);
+     window.ignoresMouseEvents = YES;
+-    [window.contentView.layer removeAllAnimations];
+-    window.contentView.alphaValue = 0;
+-    floating_toolbar_widget_->Hide();
++    if (hosted_content) {
++      remote_cocoa::mojom::NativeWidgetNSWindowHost* host =
++          views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(
++              floating_toolbar_widget_->GetNativeWindow());
++      host->OnVisibilityChanged(false);
++    } else {
++      [window.contentView.layer removeAllAnimations];
++      window.contentView.alphaValue = 0;
++      floating_toolbar_widget_->Hide();
++    }
+     floating_toolbar_presented_ = false;
+     floating_toolbar_target_bounds_ = gfx::Rect();
+     return;
+@@ -6182,6 +6278,9 @@
+           prefs::kHeliumContentAwareChrome);
+   [floating_toolbar_material_ setPresented:presented];
+   material_host->SetVisible(presented || !floating_toolbar_material_.hidden);
++  if (!presented) {
++    floating_drag_region_.toolbarBounds = NSZeroRect;
++  }
+   NSAppearance* appearance = FloatingChromeAppearance(GetBrowserView());
+   // AppKit can update the window before Views refreshes its cached vector
+   // icons. Track the material's previous scheme as well as the NSWindow.
+@@ -6197,8 +6296,13 @@
+   if (presented) {
+     gfx::Rect bounds(region.right() - width, region.y(), width, 36);
+     material_host->SetBoundsRect(bounds);
+-    window.ignoresMouseEvents = NO;
++    window.ignoresMouseEvents = hosted_content;
+     floating_toolbar_material_.controlsWindow = window;
++    if (hosted_content) {
++      floating_drag_region_.toolbarBounds =
++          [floating_drag_region_ convertRect:floating_toolbar_material_.bounds
++                                     fromView:floating_toolbar_material_];
++    }
+     views::View::ConvertRectToScreen(view, &bounds);
+     const bool layout_changed =
+         floating_toolbar_target_bounds_.size() != bounds.size();
+@@ -6219,17 +6323,22 @@
+     CollectVisibleFloatingToolbarButtons(
+         floating_toolbar_widget_->GetContentsView(), buttons);
+     if (!floating_toolbar_presented_) {
+-      // Chromium owns NSWindow alpha while waiting for a compositor frame.
+-      // Fade the content view so a delayed frame cannot restore a stale zero
+-      // window alpha after fullscreen or a size change.
+-      window.contentView.alphaValue = 0;
+-      floating_toolbar_widget_->ShowInactive();
+-      [NSAnimationContext
+-          runAnimationGroup:^(NSAnimationContext* context) {
+-            context.duration = reduceMotion ? 0 : .18;
+-            window.contentView.animator.alphaValue = 1;
+-          }
+-          completionHandler:nil];
++      if (hosted_content) {
++        remote_cocoa::mojom::NativeWidgetNSWindowHost* host =
++            views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(
++                floating_toolbar_widget_->GetNativeWindow());
++        host->OnVisibilityChanged(true);
++      } else {
++        // Chromium owns window alpha while waiting for a compositor frame.
++        window.contentView.alphaValue = 0;
++        floating_toolbar_widget_->ShowInactive();
++        [NSAnimationContext
++            runAnimationGroup:^(NSAnimationContext* context) {
++              context.duration = reduceMotion ? 0 : .18;
++              window.contentView.animator.alphaValue = 1;
++            }
++            completionHandler:nil];
++      }
+     }
+     [floating_toolbar_material_ setButtons:buttons];
+   } else if (floating_toolbar_presented_) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -65,6 +65,8 @@
+ 
+ namespace {
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kFloatingSurfaceHoveredKey, false)
++
+ DEFINE_UI_CLASS_PROPERTY_KEY(bool, kUseNativeContextMenu, false)
+ 
+ constexpr int kBorderThicknessDpWithLabel = 1;
+@@ -495,23 +497,23 @@
+ 
+ gfx::ImageSkia ToolbarButton::GetImage(ButtonState state) const {
+   if (helium::IsFloatingToolbarControl(this) &&
+-      (state == STATE_NORMAL || state == STATE_HOVERED) &&
+-      hover_animation().is_animating()) {
+-    const auto normal = LabelButton::GetImage(STATE_NORMAL);
+-    const auto hovered = LabelButton::GetImage(STATE_HOVERED);
+-    if (!normal.isNull() && !hovered.isNull()) {
+-      return gfx::ImageSkiaOperations::CreateBlendedImage(
+-          normal, hovered, hover_animation().GetCurrentValue());
+-    }
++      (state == STATE_NORMAL || state == STATE_HOVERED)) {
++    state = GetProperty(kFloatingSurfaceHoveredKey) ? STATE_HOVERED
++                                                    : STATE_NORMAL;
+   }
+   return LabelButton::GetImage(state);
+ }
+ 
++void ToolbarButton::SetFloatingSurfaceHovered(bool hovered) {
++  if (GetProperty(kFloatingSurfaceHoveredKey) == hovered) {
++    return;
++  }
++  SetProperty(kFloatingSurfaceHoveredKey, hovered);
++  UpdateImage();
++}
++
+ void ToolbarButton::AnimationProgressed(const gfx::Animation* animation) {
+   LabelButton::AnimationProgressed(animation);
+-  if (helium::IsFloatingToolbarControl(this)) {
+-    UpdateImage();
+-  }
+ }
+ 
+ void ToolbarButton::StateChanged(ButtonState old_state) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.h
+@@ -136,6 +136,7 @@
+   void StateChanged(ButtonState old_state) override;
+   gfx::ImageSkia GetImage(ButtonState state) const override;
+   void AnimationProgressed(const gfx::Animation* animation) override;
++  void SetFloatingSurfaceHovered(bool hovered);
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+   void OnThemeChanged() override;
+   gfx::Rect GetAnchorBoundsInScreen() const override;
