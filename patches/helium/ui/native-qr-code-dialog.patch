@@ -1,0 +1,573 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19423,7 +19423,13 @@
+       <message name="IDS_NTP_CUSTOMIZE_TOOLBAR_TOGGLE_SIDEBAR" desc="Label in Customize Toolbar for the button that shows or hides the tab sidebar.">
+         Toggle Sidebar
+       </message>
++      <message name="IDS_COMMAND_BAR_SHOW_QR_CODE" desc="Command palette action to show a QR code for the current page.">
++        Show QR Code
++      </message>
++      <message name="IDS_QR_CODE_COPIED_TOAST_BODY" desc="Confirmation after copying a QR code image to the clipboard.">
++        QR Code Copied
++      </message>
+     </if>
+   </messages>
+ </release>
+-</grit>
+\ No newline at end of file
++</grit>
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -2408,16 +2408,20 @@
+ }
+ 
+ bool CanGenerateQrCode(BrowserWindowInterface* browser) {
+-  return !sharing_hub::SharingIsDisabledByPolicy(browser->GetProfile()) &&
++  auto* web_contents = browser->GetTabStripModel()->GetActiveWebContents();
++  const auto* entry =
++      web_contents ? web_contents->GetController().GetLastCommittedEntry()
++                   : nullptr;
++  return entry &&
++         !sharing_hub::SharingIsDisabledByPolicy(browser->GetProfile()) &&
+          qrcode_generator::QRCodeGeneratorBubbleController::
+-             IsGeneratorAvailable(browser->GetTabStripModel()
+-                                      ->GetActiveWebContents()
+-                                      ->GetController()
+-                                      .GetLastCommittedEntry()
+-                                      ->GetURL());
++             IsGeneratorAvailable(entry->GetURL());
+ }
+ 
+ void GenerateQRCode(BrowserWindowInterface* browser) {
++  if (!CanGenerateQrCode(browser)) {
++    return;
++  }
+   WebContents* web_contents =
+       browser->GetTabStripModel()->GetActiveWebContents();
+   qrcode_generator::QRCodeGeneratorBubbleController* controller =
+--- a/chrome/browser/ui/helium/helium_command_bar_commands.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_commands.cc
+@@ -140,6 +140,11 @@
+      "actual size|reset zoom|zoom reset|100%", "1.magnifyingglass"},
+     {IDC_COPY_URL, "IDC_COPY_URL", IDS_COMMAND_BAR_COPY_PAGE_URL,
+      "copy page url|copy url|copy link|copy address", "link"},
++#if BUILDFLAG(IS_MAC)
++    {IDC_QRCODE_GENERATOR, "IDC_QRCODE_GENERATOR",
++     IDS_COMMAND_BAR_SHOW_QR_CODE,
++     "qr code|qrcode|create qr code|generate qr code", "qrcode"},
++#endif
+     {IDC_DEV_TOOLS_TOGGLE, "IDC_DEV_TOOLS_TOGGLE",
+      IDS_COMMAND_BAR_TOGGLE_DEVELOPER_TOOLS,
+      "toggle developer tools|devtools|developer tools|web inspector",
+--- a/chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.cc
++++ b/chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.cc
+@@ -20,6 +20,10 @@
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "url/gurl.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.h"
++#endif
++
+ namespace {
+ 
+ PrefService* GetPrefService() {
+@@ -81,7 +85,13 @@
+     return;
+   }
+ 
+-  bubble_shown_ = true;
++#if BUILDFLAG(IS_MAC)
++  dismiss_native_dialog_ = ShowNativeQRCodeDialog(
++      *browser, GetWebContents().GetWeakPtr(), url, GetOnBubbleClosedCallback());
++  if (!dismiss_native_dialog_) {
++    return;
++  }
++#else
+   if (auto* toolbar_button_provider = ToolbarButtonProvider::From(browser)) {
+     base::OnceClosure on_closing = GetOnBubbleClosedCallback();
+ 
+@@ -93,18 +103,34 @@
+ 
+     views::BubbleDialogDelegateView::CreateBubble(std::move(bubble));
+     qrcode_generator_bubble_->Show();
++  } else {
++    return;
+   }
++#endif
++  bubble_shown_ = true;
+ 
+   // Start listening for policy pref changes.
+-  pref_change_registrar_ = std::make_unique<PrefChangeRegistrar>();
+-  pref_change_registrar_->Init(GetPrefService());
+-  pref_change_registrar_->Add(
+-      prefs::kQRCodeGeneratorEnabled,
+-      base::BindRepeating(&QRCodeGeneratorBubbleController::OnPolicyPrefChanged,
+-                          weak_ptr_factory_.GetWeakPtr()));
++  if (auto* prefs = GetPrefService()) {
++    pref_change_registrar_ = std::make_unique<PrefChangeRegistrar>();
++    pref_change_registrar_->Init(prefs);
++    pref_change_registrar_->Add(
++        prefs::kQRCodeGeneratorEnabled,
++        base::BindRepeating(
++            &QRCodeGeneratorBubbleController::OnPolicyPrefChanged,
++            weak_ptr_factory_.GetWeakPtr()));
++  }
+ }
+ 
+ void QRCodeGeneratorBubbleController::HideBubble() {
++#if BUILDFLAG(IS_MAC)
++  if (dismiss_native_dialog_) {
++    auto dismiss = std::move(dismiss_native_dialog_);
++    weak_ptr_factory_.InvalidateWeakPtrs();
++    OnBubbleClosed();
++    std::move(dismiss).Run();
++    return;
++  }
++#endif
+   if (qrcode_generator_bubble_) {
+     qrcode_generator_bubble_->Hide();
+     qrcode_generator_bubble_ = nullptr;
+@@ -124,6 +150,9 @@
+ void QRCodeGeneratorBubbleController::OnBubbleClosed() {
+   bubble_shown_ = false;
+   qrcode_generator_bubble_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  dismiss_native_dialog_.Reset();
++#endif
+ 
+   // Stop listening for policy pref changes.
+   pref_change_registrar_ = nullptr;
+--- a/chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h
++++ b/chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h
+@@ -5,8 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_QRCODE_GENERATOR_QRCODE_GENERATOR_BUBBLE_CONTROLLER_H_
+ #define CHROME_BROWSER_UI_QRCODE_GENERATOR_QRCODE_GENERATOR_BUBBLE_CONTROLLER_H_
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "build/build_config.h"
+ #include "content/public/browser/web_contents_user_data.h"
+ 
+ class GURL;
+@@ -71,6 +73,10 @@
+   // Will be nullptr if no bubble is currently shown.
+   raw_ptr<QRCodeGeneratorBubble> qrcode_generator_bubble_ = nullptr;
+ 
++#if BUILDFLAG(IS_MAC)
++  base::OnceClosure dismiss_native_dialog_;
++#endif
++
+   // True if the bubble is currently shown.
+   bool bubble_shown_ = false;
+ 
+--- a/chrome/browser/ui/toasts/api/toast_id.cc
++++ b/chrome/browser/ui/toasts/api/toast_id.cc
+@@ -13,6 +13,8 @@
+   switch (toast_id) {
+     case ToastId::kLinkCopied:
+       return "LinkCopied";
++    case ToastId::kQrCodeCopied:
++      return "QrCodeCopied";
+     case ToastId::kImageCopied:
+       return "ImageCopied";
+     case ToastId::kLinkToHighlightCopied:
+--- a/chrome/browser/ui/toasts/api/toast_id.h
++++ b/chrome/browser/ui/toasts/api/toast_id.h
+@@ -88,7 +88,8 @@
+   kTtcInactivityTimeout = 65,
+   kGlic = 66,
+   kZenModeNewTabCreated = 301,
+-  kMaxValue = kZenModeNewTabCreated,
++  kQrCodeCopied = 302,
++  kMaxValue = kQrCodeCopied,
+ };
+ // LINT.ThenChange(/tools/metrics/histograms/metadata/toasts/enums.xml:ToastId)
+ 
+--- a/chrome/browser/ui/toasts/toast_controller.cc
++++ b/chrome/browser/ui/toasts/toast_controller.cc
+@@ -365,6 +365,9 @@
+       case ToastId::kLinkCopied:
+         symbol_name = "link";
+         break;
++      case ToastId::kQrCodeCopied:
++        symbol_name = "qrcode";
++        break;
+       case ToastId::kZenModeNewTabCreated:
+         symbol_name = "plus.square.on.square";
+         break;
+--- a/chrome/browser/ui/toasts/toast_service.cc
++++ b/chrome/browser/ui/toasts/toast_service.cc
+@@ -96,6 +96,16 @@
+                                   IDS_LINK_COPIED_TOAST_BODY)
+           .Build());
+ 
++#if BUILDFLAG(IS_MAC)
++  toast_registry_->RegisterToast(
++      ToastId::kQrCodeCopied,
++      ToastSpecification::Builder(features::IsRoundedIconsEnabled()
++                                      ? kQrCodeIcon
++                                      : kQrCodeChromeRefreshOldIcon,
++                                  IDS_QR_CODE_COPIED_TOAST_BODY)
++          .Build());
++#endif
++
+   toast_registry_->RegisterToast(
+       ToastId::kZenModeNewTabCreated,
+       ToastSpecification::Builder(features::IsRoundedIconsEnabled()
+--- a/chrome/browser/ui/views/qrcode_generator/BUILD.gn
++++ b/chrome/browser/ui/views/qrcode_generator/BUILD.gn
+@@ -35,6 +35,12 @@
+     "//ui/resources",
+     "//ui/strings:ui_strings",
+   ]
++
++  if (is_mac) {
++    public += [ "qrcode_generator_dialog_mac.h" ]
++    sources += [ "qrcode_generator_dialog_mac.mm" ]
++    deps += [ "//chrome/browser/ui/toasts" ]
++  }
+ }
+ 
+ source_set("unit_tests") {
+--- a/chrome/browser/ui/views/qrcode_generator/qrcode_generator_bubble.cc
++++ b/chrome/browser/ui/views/qrcode_generator/qrcode_generator_bubble.cc
+@@ -402,14 +402,22 @@
+ }
+ 
+ void QRCodeGeneratorBubble::DownloadButtonPressed() {
+-  const SkBitmap& bitmap = GetBitmap();
+-  const GURL data_url = GURL(webui::GetBitmapDataUrl(bitmap));
+-
+-  CHECK(web_contents_);
++  if (web_contents_) {
++    DownloadQRCode(*web_contents_, url_, GetBitmap());
++  }
++}
+ 
++// static
++void QRCodeGeneratorBubble::DownloadQRCode(content::WebContents& web_contents,
++                                           const GURL& url,
++                                           const SkBitmap& bitmap) {
+   BrowserWindowInterface* browser =
+       GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(
+-          web_contents_.get());
++          &web_contents);
++  if (!browser) {
++    return;
++  }
++  const GURL data_url(webui::GetBitmapDataUrl(bitmap));
+   content::DownloadManager* download_manager =
+       browser->GetProfile()->GetDownloadManager();
+   net::NetworkTrafficAnnotationTag traffic_annotation =
+@@ -418,12 +426,10 @@
+         sender: "QR Code Generator"
+         description:
+           "The user may generate a QR code linking to the current page or "
+-          "image. This bubble view has a download button to save the generated "
+-          "image to disk. "
+-          "The image is generated via a Mojo service, but locally, so this "
+-          "request never contacts the network. "
+-        trigger: "User clicks 'download' in a bubble view launched from the "
+-          "omnibox, right-click menu, or share dialog."
++          "image. The QR Code dialog has a download button to save the "
++          "generated image to disk. The image is generated locally, so this "
++          "request never contacts the network."
++        trigger: "User clicks 'Download' in the QR Code dialog."
+         data: "QR Code image based on the current page's URL."
+         destination: LOCAL
+       }
+@@ -438,10 +444,10 @@
+       })");
+   std::unique_ptr<download::DownloadUrlParameters> params =
+       content::DownloadRequestUtils::CreateDownloadForWebContentsMainFrame(
+-          web_contents_.get(), data_url, traffic_annotation);
++          &web_contents, data_url, traffic_annotation);
+   // Suggest a name incorporating the hostname. Protocol, TLD, etc are
+   // not taken into consideration. Duplicate names get automatic suffixes.
+-  params->set_suggested_name(GetQRCodeFilenameForURL(url_));
++  params->set_suggested_name(GetQRCodeFilenameForURL(url));
+   download_manager->DownloadUrl(std::move(params));
+   base::RecordAction(base::UserMetricsAction("SharingQRCode.DownloadQRCode"));
+ }
+--- a/chrome/browser/ui/views/qrcode_generator/qrcode_generator_bubble.h
++++ b/chrome/browser/ui/views/qrcode_generator/qrcode_generator_bubble.h
+@@ -54,6 +54,10 @@
+   // e.g.: www.foo.com may suggest qrcode_foo.png.
+   static const std::u16string GetQRCodeFilenameForURL(const GURL& url);
+ 
++  static void DownloadQRCode(content::WebContents& web_contents,
++                             const GURL& url,
++                             const SkBitmap& bitmap);
++
+   views::ImageView* image_for_testing() { return qr_code_image_; }
+   views::Textfield* textfield_for_testing() { return textfield_url_; }
+   views::Label* error_label_for_testing() { return bottom_error_label_; }
+--- /dev/null
++++ b/chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_QRCODE_GENERATOR_QRCODE_GENERATOR_DIALOG_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_QRCODE_GENERATOR_QRCODE_GENERATOR_DIALOG_MAC_H_
++
++#include "base/functional/callback_forward.h"
++#include "base/memory/weak_ptr.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class WebContents;
++}
++
++namespace qrcode_generator {
++
++// Starts a window-modal sheet and returns a callback that cancels it. Returns
++// an empty callback if the window cannot present a sheet.
++base::OnceClosure ShowNativeQRCodeDialog(
++    BrowserWindowInterface& browser,
++    base::WeakPtr<content::WebContents> web_contents,
++    GURL url,
++    base::OnceClosure on_closed);
++
++}  // namespace qrcode_generator
++
++#endif  // CHROME_BROWSER_UI_VIEWS_QRCODE_GENERATOR_QRCODE_GENERATOR_DIALOG_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.mm
+@@ -0,0 +1,211 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/qrcode_generator/qrcode_generator_dialog_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/metrics/user_metrics.h"
++#include "base/task/single_thread_task_runner.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/toasts/api/toast_id.h"
++#include "chrome/browser/ui/toasts/toast_controller.h"
++#include "chrome/browser/ui/views/qrcode_generator/qrcode_generator_bubble.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/qr_code_generator/bitmap_generator.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/base_window.h"
++#include "ui/base/clipboard/scoped_clipboard_writer.h"
++#include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/gfx/image/image_skia_rep.h"
++#include "ui/gfx/image/image_skia_util_mac.h"
++#include "ui/gfx/native_ui_types.h"
++#include "url/gurl.h"
++
++namespace {
++
++constexpr CGFloat kAlertContentWidth = 228;
++constexpr CGFloat kAlertButtonGap = 8;
++
++void CancelSheet(NSWindow* sheet) {
++  [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
++}
++
++void ShowQRCodeCopiedToastAfterSheet(
++    NSWindow* parent,
++    base::WeakPtr<BrowserWindowInterface> browser) {
++  if (!parent) {
++    return;
++  }
++
++  auto show_toast = ^{
++    auto show = base::BindOnce(
++        [](base::WeakPtr<BrowserWindowInterface> browser) {
++          if (auto* controller = ToastController::From(browser.get())) {
++            controller->MaybeShowToast(ToastParams(ToastId::kQrCodeCopied));
++          }
++        },
++        browser);
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostNonNestableTask(
++        FROM_HERE, std::move(show));
++  };
++  // NSAlert can complete while AppKit still suppresses the browser's child
++  // windows for the dismissal animation. Wait until the ordinary toast can
++  // show its glass and contents together.
++  if (!parent.attachedSheet) {
++    show_toast();
++    return;
++  }
++
++  NSNotificationCenter* notifications = NSNotificationCenter.defaultCenter;
++  __block __weak id sheet_ended = nil;
++  __block __weak id window_closing = nil;
++  auto stop_observing = ^{
++    if (id observer = sheet_ended) {
++      [notifications removeObserver:observer];
++    }
++    if (id observer = window_closing) {
++      [notifications removeObserver:observer];
++    }
++  };
++  sheet_ended = [notifications
++      addObserverForName:NSWindowDidEndSheetNotification
++                  object:parent
++                   queue:nil
++              usingBlock:^(NSNotification*) {
++                stop_observing();
++                show_toast();
++              }];
++  window_closing = [notifications
++      addObserverForName:NSWindowWillCloseNotification
++                  object:parent
++                   queue:nil
++              usingBlock:^(NSNotification*) {
++                stop_observing();
++              }];
++}
++
++}  // namespace
++
++namespace qrcode_generator {
++
++base::OnceClosure ShowNativeQRCodeDialog(
++    BrowserWindowInterface& browser,
++    base::WeakPtr<content::WebContents> web_contents,
++    GURL url,
++    base::OnceClosure on_closed) {
++  NSWindow* parent = browser.GetWindow()->GetNativeWindow().GetNativeNSWindow();
++  if (!parent || parent.attachedSheet) {
++    return {};
++  }
++
++  auto code = qr_code_generator::GenerateImage(
++      base::as_byte_span(url.possibly_invalid_spec()),
++      qr_code_generator::ModuleStyle::kSquares,
++      qr_code_generator::LocatorStyle::kSquare,
++      qr_code_generator::CenterImage::kNoCenterImage,
++      qr_code_generator::QuietZone::kIncluded);
++
++  NSAlert* alert = [[NSAlert alloc] init];
++  SkBitmap bitmap;
++  NSButton* copy = nil;
++  if (code.has_value()) {
++    alert.messageText = @"";
++    // NSAlert puts the first action at the trailing edge of the row.
++    NSButton* download = [alert addButtonWithTitle:l10n_util::GetNSString(
++        IDS_BROWSER_SHARING_QR_CODE_DIALOG_DOWNLOAD_BUTTON_LABEL)];
++    copy = [alert addButtonWithTitle:l10n_util::GetNSString(
++        IDS_BROWSER_SHARING_QR_CODE_DIALOG_COPY_BUTTON_LABEL)];
++    download.keyEquivalent = @"";
++    copy.keyEquivalent = @"";
++
++    bitmap = code->GetRepresentation(1.0f).GetBitmap();
++    NSImageView* image =
++        [NSImageView imageViewWithImage:gfx::NSImageFromImageSkia(*code)];
++    image.imageScaling = NSImageScaleProportionallyUpOrDown;
++    [image setAccessibilityLabel:l10n_util::GetNSString(
++                                    IDS_OMNIBOX_QRCODE_GENERATOR_ICON_LABEL)];
++    const CGFloat button_width =
++        std::max(copy.fittingSize.width, download.fittingSize.width);
++    const CGFloat width =
++        std::max(kAlertContentWidth, 2 * button_width + kAlertButtonGap);
++    [image setFrameSize:NSMakeSize(width, width)];
++    alert.accessoryView = image;
++  } else {
++    alert.messageText = l10n_util::GetNSString(
++        IDS_BROWSER_SHARING_QR_CODE_DIALOG_ERROR_UNKNOWN);
++  }
++  [alert layout];
++
++  NSWindow* sheet = alert.window;
++  [sheet setAccessibilityLabel:l10n_util::GetNSString(
++                                  IDS_BROWSER_SHARING_QR_CODE_DIALOG_TITLE)];
++  if (copy) {
++    sheet.defaultButtonCell = nil;
++    sheet.initialFirstResponder = copy;
++    [sheet recalculateKeyViewLoop];
++  }
++
++  __weak NSWindow* weak_parent = parent;
++  __weak NSWindow* weak_sheet = sheet;
++  id dismiss_monitor = [NSEvent
++      addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown |
++                                           NSEventMaskLeftMouseDown |
++                                           NSEventMaskRightMouseDown |
++                                           NSEventMaskOtherMouseDown
++                                   handler:^NSEvent*(NSEvent* event) {
++    NSWindow* dialog = weak_sheet;
++    if (!dialog.sheetParent) {
++      return event;
++    }
++    if (event.type == NSEventTypeKeyDown) {
++      if (event.window != dialog ||
++          ![event.charactersIgnoringModifiers isEqualToString:@"\033"]) {
++        return event;
++      }
++    } else {
++      NSWindow* owner = weak_parent;
++      NSWindow* target = event.window;
++      while (target && target != owner) {
++        target = target.parentWindow;
++      }
++      // A click on the sheet belongs to its controls. A click on another
++      // browser window belongs to that window.
++      if (!owner || target != owner || event.window == dialog) {
++        return event;
++      }
++    }
++    CancelSheet(dialog);
++    return nil;
++  }];
++
++  auto weak_browser = browser.GetWeakPtr();
++  __block base::OnceClosure closed = std::move(on_closed);
++  [alert beginSheetModalForWindow:parent
++                completionHandler:^(NSModalResponse response) {
++                  [NSEvent removeMonitor:dismiss_monitor];
++                  std::move(closed).Run();
++                  if (!web_contents || !weak_browser || bitmap.drawsNothing()) {
++                    return;
++                  }
++                  if (response == NSAlertSecondButtonReturn) {
++                    ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
++                        .WriteImage(bitmap);
++                    ShowQRCodeCopiedToastAfterSheet(weak_parent, weak_browser);
++                  } else if (response == NSAlertFirstButtonReturn) {
++                    QRCodeGeneratorBubble::DownloadQRCode(*web_contents, url,
++                                                          bitmap);
++                  }
++                }];
++  base::RecordAction(base::UserMetricsAction("SharingQRCode.DialogLaunched"));
++  return base::BindOnce(^{ CancelSheet(weak_sheet); });
++}
++
++}  // namespace qrcode_generator
+--- a/tools/metrics/histograms/metadata/toasts/enums.xml
++++ b/tools/metrics/histograms/metadata/toasts/enums.xml
+@@ -127,6 +127,7 @@
+   <int value="65" label="TTC inactivity timeout"/>
+   <int value="66" label="Glic toast"/>
+   <int value="301" label="New tab created in Zen mode"/>
++  <int value="302" label="QR Code Copied"/>
+ </enum>
+ 
+ <!-- LINT.ThenChange(/chrome/browser/ui/toasts/api/toast_id.h:ToastId) -->
+--- a/tools/metrics/histograms/metadata/toasts/histograms.xml
++++ b/tools/metrics/histograms/metadata/toasts/histograms.xml
+@@ -68,6 +68,7 @@
+     <variant name="MultistepFilterSuggestionRecent"
+         summary="recent filter suggestion"/>
+     <variant name="NonMilestoneUpdate" summary="non-milestone update"/>
++    <variant name="QrCodeCopied" summary="QR code copied"/>
+     <variant name="ScheduledRestartOnIdle" summary="scheduled restart on idle"/>
+     <variant name="SendTabToSelfNoInternetConnection"
+         summary="send tab to self no internet connection"/>
