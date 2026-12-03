@@ -1,0 +1,722 @@
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -32,11 +32,14 @@ class VideoOverlayWindowNativeWidgetMac
+     base::RepeatingClosure play_pause;
+     base::RepeatingClosure skip_back;
+     base::RepeatingClosure skip_forward;
++    base::RepeatingClosure previous_track;
++    base::RepeatingClosure next_track;
+     base::RepeatingClosure update_hover;
+     base::RepeatingCallback<void(bool moved)> pointer_activity;
+   };
+   enum class PlaybackSymbol { kPlay, kPause, kReplay };
+   static constexpr int kPlayButtonSize = 72;
++  static constexpr int kSecondaryButtonSize = 40;
+ 
+   void InstallWindowControls(Actions actions);
+   void SetWindowControlsVisible(bool visible, bool animate);
+@@ -44,7 +47,9 @@ class VideoOverlayWindowNativeWidgetMac
+   void ReleaseIdleCursorIfOutsideWindow();
+   void SetTransportControls(const gfx::Rect& play_pause,
+                             const gfx::Rect& skip_back,
+-                            const gfx::Rect& skip_forward);
++                            const gfx::Rect& skip_forward,
++                            const gfx::Rect& previous_track,
++                            const gfx::Rect& next_track);
+   void SetPlaybackSymbol(PlaybackSymbol symbol);
+ 
+  protected:
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -83,16 +83,16 @@ constexpr CGFloat kOpenTabSize = 28;
+ constexpr CGFloat kOpenTabInset = 12;
+ constexpr CGFloat kTrafficLightGroupHeight = 36;
+ using TrafficLightOffsets = std::array<CGFloat, std::size(kWindowButtons)>;
+-constexpr CGFloat kPlayButtonSize =
+-    VideoOverlayWindowNativeWidgetMac::kPlayButtonSize;
+-constexpr CGFloat kSkipButtonSize = 40;
+-constexpr CGFloat kSkipButtonOffset = 18;
++constexpr CGFloat kSkipButtonSize =
++    VideoOverlayWindowNativeWidgetMac::kSecondaryButtonSize;
+ constexpr CGFloat kPlaySymbolSize = 33;
+ constexpr CFTimeInterval kControlsFadeDuration = 0.14;
+ constexpr CFTimeInterval kPlaybackSwapDuration = 0.24;
+ constexpr CFTimeInterval kSkipRotationDuration = 0.57;
+ constexpr CGFloat kPlaySymbolCanvas = 46;
++constexpr CGFloat kCompactPlaySymbolCanvas = 25;
+ constexpr CGFloat kSkipSymbolCanvas = 24;
++constexpr CGFloat kSecondarySymbolSize = 18;
+ 
+ constexpr std::array<const char*, 3> kPlaybackSymbolNames{
+     "play.fill", "pause.fill", "arrow.counterclockwise"};
+@@ -166,11 +166,14 @@ CALayer* MakeSymbolLayer(const char* nam
+   return layer;
+ }
+ 
+-void SwapPlaybackSymbol(CALayer* layer, bool show, bool animate) {
++CGFloat PlaybackCanvasSize(NSView* button) {
++  return NSWidth(button.bounds) == kSkipButtonSize ? kCompactPlaySymbolCanvas
++                                                  : kPlaySymbolCanvas;
++}
++
++void SwapPlaybackSymbol(CALayer* layer, bool show, bool animate, CGFloat size) {
+   const CGRect current = (layer.presentationLayer ?: layer).bounds;
+-  const CGRect target = show ? CGRectMake(0, 0, kPlaySymbolCanvas,
+-                                           kPlaySymbolCanvas)
+-                             : CGRectZero;
++  const CGRect target = show ? CGRectMake(0, 0, size, size) : CGRectZero;
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+   layer.bounds = target;
+@@ -199,7 +202,8 @@ void SwapPlaybackSymbol(CALayer* layer,
+ CALayer* AddSkipSymbol(NSButton* button, bool forward) {
+   button.wantsLayer = YES;
+   CALayer* arrow = MakeSymbolLayer(
+-      forward ? "goforward.10" : "gobackward.10", kSkipSymbolCanvas, 18);
++      forward ? "goforward.10" : "gobackward.10",
++      kSkipSymbolCanvas, kSecondarySymbolSize);
+   CALayer* number = [CALayer layer];
+   number.bounds = arrow.bounds;
+   number.contentsGravity = arrow.contentsGravity;
+@@ -225,14 +229,14 @@ CALayer* AddSkipSymbol(NSButton* button,
+   CGPathRelease(arrowPath);
+   arrow.mask = arrowMask;
+ 
+-  // Both SF Symbols share a ring offset even though their arrowheads point
+-  // in opposite directions. Preserve the artwork position when moving the pivot.
++  // Place the ring's center, which is also its rotation pivot, at the
++  // center of the button. Translate the stationary numerals by the same amount.
+   const CGPoint circleOffset = CGPointMake(-0.5, 1);
+   arrow.anchorPoint = CGPointMake(0.5 + circleOffset.x / kSkipSymbolCanvas,
+                                   0.5 + circleOffset.y / kSkipSymbolCanvas);
+   const CGFloat center = kSkipButtonSize / 2;
+-  arrow.position = CGPointMake(center + circleOffset.x, center + circleOffset.y);
+-  number.position = CGPointMake(center, center);
++  arrow.position = CGPointMake(center, center);
++  number.position = CGPointMake(center - circleOffset.x, center - circleOffset.y);
+ 
+   [button.layer addSublayer:arrow];
+   [button.layer addSublayer:number];
+@@ -262,14 +266,27 @@ void LayoutGlassButton(NSView* surface,
+   surface.subviews.firstObject.frame = surface.bounds;
+ }
+ 
+-NSRect ExpandedTransportButton(NSRect frame, CGFloat diameter, CGFloat x_offset) {
++NSRect ExpandedTransportButton(NSRect frame, CGFloat diameter) {
+   if (NSIsEmptyRect(frame)) {
+     return NSZeroRect;
+   }
+-  return NSMakeRect(NSMidX(frame) - diameter / 2 + x_offset,
++  return NSMakeRect(NSMidX(frame) - diameter / 2,
+                     NSMidY(frame) - diameter / 2, diameter, diameter);
+ }
+ 
++void UpdateTransportButton(NSView* surface,
++                           NSRect frame,
++                           CGFloat diameter,
++                           BOOL& was_visible,
++                           BOOL animate) {
++  const BOOL visible = !NSIsEmptyRect(frame);
++  LayoutGlassButton(surface, ExpandedTransportButton(frame, diameter));
++  if (was_visible != visible) {
++    was_visible = visible;
++    FadeControl(surface, visible, animate);
++  }
++}
++
+ NSRect ToNSRect(const gfx::Rect& bounds) {
+   return NSMakeRect(bounds.x(), bounds.y(), bounds.width(), bounds.height());
+ }
+@@ -281,7 +298,9 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+ - (void)setHeaderVisible:(BOOL)visible animate:(BOOL)animate;
+ - (void)setPlayFrame:(NSRect)play
+            backFrame:(NSRect)back
+-        forwardFrame:(NSRect)forward;
++        forwardFrame:(NSRect)forward
++       previousFrame:(NSRect)previous
++           nextFrame:(NSRect)next;
+ - (void)setPlaybackSymbol:(PlaybackSymbol)symbol;
+ @end
+ 
+@@ -292,10 +311,14 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+   BOOL _playVisible;
+   BOOL _skipBackVisible;
+   BOOL _skipForwardVisible;
++  BOOL _previousVisible;
++  BOOL _nextVisible;
+   NSView* _openTabGlass;
+   NSView* _playGlass;
+   NSView* _skipBackGlass;
+   NSView* _skipForwardGlass;
++  NSView* _previousGlass;
++  NSView* _nextGlass;
+   NSButton* _playButton;
+   std::array<CALayer* __strong, kPlaybackSymbolNames.size()> _playSymbolLayers;
+   CALayer* _skipBackArrow;
+@@ -371,7 +394,23 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+                       action:@selector(skipForward:)];
+   _skipForwardArrow = AddSkipSymbol(forward, /*forward=*/true);
+   _skipForwardGlass = MakeGlassButton(forward);
+-  for (NSView* glass in @[_playGlass, _skipBackGlass, _skipForwardGlass]) {
++
++  NSImage* previousImage = gfx::NSImageFromImageSkia(
++      helium::NativeToolbarSymbolForName("backward.fill", kSkipSymbolCanvas,
++                                         SK_ColorWHITE, kSecondarySymbolSize));
++  NSImage* nextImage = gfx::NSImageFromImageSkia(
++      helium::NativeToolbarSymbolForName("forward.fill", kSkipSymbolCanvas,
++                                         SK_ColorWHITE, kSecondarySymbolSize));
++  _previousGlass = MakeGlassButton([self
++      buttonWithSymbol:previousImage
++                 label:IDS_PICTURE_IN_PICTURE_PREVIOUS_TRACK_CONTROL_ACCESSIBLE_TEXT
++                action:@selector(previousTrack:)]);
++  _nextGlass = MakeGlassButton([self
++      buttonWithSymbol:nextImage
++                 label:IDS_PICTURE_IN_PICTURE_NEXT_TRACK_CONTROL_ACCESSIBLE_TEXT
++                action:@selector(nextTrack:)]);
++  for (NSView* glass in @[_previousGlass, _skipBackGlass, _playGlass,
++                         _skipForwardGlass, _nextGlass]) {
+     [self addSubview:glass];
+     FadeControl(glass, NO, NO);
+   }
+@@ -433,34 +472,33 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+ 
+ - (void)setPlayFrame:(NSRect)play
+            backFrame:(NSRect)back
+-        forwardFrame:(NSRect)forward {
+-  const BOOL animate = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+-  const BOOL playVisible = !NSIsEmptyRect(play);
+-  const BOOL backVisible = !NSIsEmptyRect(back);
+-  const BOOL forwardVisible = !NSIsEmptyRect(forward);
+-  LayoutGlassButton(_playGlass, ExpandedTransportButton(play, kPlayButtonSize, 0));
+-  LayoutGlassButton(_skipBackGlass,
+-              ExpandedTransportButton(back, kSkipButtonSize, -kSkipButtonOffset));
+-  LayoutGlassButton(_skipForwardGlass,
+-              ExpandedTransportButton(forward, kSkipButtonSize, kSkipButtonOffset));
+-  if (_playVisible != playVisible) {
+-    _playVisible = playVisible;
+-    FadeControl(_playGlass, playVisible, animate);
+-  }
+-  if (_skipBackVisible != backVisible) {
+-    _skipBackVisible = backVisible;
+-    FadeControl(_skipBackGlass, backVisible, animate);
+-  }
+-  if (_skipForwardVisible != forwardVisible) {
+-    _skipForwardVisible = forwardVisible;
+-    FadeControl(_skipForwardGlass, forwardVisible, animate);
+-  }
++        forwardFrame:(NSRect)forward
++       previousFrame:(NSRect)previous
++           nextFrame:(NSRect)next {
++  const BOOL animate =
++      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++  const CGFloat previousCanvasSize = PlaybackCanvasSize(_playGlass);
++  UpdateTransportButton(_playGlass, play, NSWidth(play), _playVisible, animate);
++  const CGFloat canvasSize = PlaybackCanvasSize(_playGlass);
++  UpdateTransportButton(_skipBackGlass, back, kSkipButtonSize, _skipBackVisible,
++                        animate);
++  UpdateTransportButton(_skipForwardGlass, forward, kSkipButtonSize,
++                        _skipForwardVisible, animate);
++  UpdateTransportButton(_previousGlass, previous, kSkipButtonSize,
++                        _previousVisible, animate);
++  UpdateTransportButton(_nextGlass, next, kSkipButtonSize, _nextVisible,
++                        animate);
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+   const CGPoint playCenter =
+       CGPointMake(NSMidX(_playGlass.bounds), NSMidY(_playGlass.bounds));
+-  for (CALayer* layer : _playSymbolLayers) {
++  for (size_t i = 0; i < _playSymbolLayers.size(); ++i) {
++    CALayer* layer = _playSymbolLayers[i];
+     layer.position = playCenter;
++    if (canvasSize != previousCanvasSize) {
++      SwapPlaybackSymbol(layer, _playbackSymbol == static_cast<PlaybackSymbol>(i),
++                         /*animate=*/false, canvasSize);
++    }
+   }
+   [CATransaction commit];
+ }
+@@ -475,8 +513,9 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+   _playbackSymbol = symbol;
+   SetButtonLabel(_playButton, kPlaybackLabels[index]);
+   [CATransaction begin];
++  const CGFloat canvasSize = PlaybackCanvasSize(_playGlass);
+   for (size_t i = 0; i < _playSymbolLayers.size(); ++i) {
+-    SwapPlaybackSymbol(_playSymbolLayers[i], i == index, animate);
++    SwapPlaybackSymbol(_playSymbolLayers[i], i == index, animate, canvasSize);
+   }
+   [CATransaction commit];
+ }
+@@ -489,7 +528,9 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+         [hit isDescendantOf:_trafficLightGroup])) ||
+       (!_playVisible && [hit isDescendantOf:_playGlass]) ||
+       (!_skipBackVisible && [hit isDescendantOf:_skipBackGlass]) ||
+-      (!_skipForwardVisible && [hit isDescendantOf:_skipForwardGlass])) {
++      (!_skipForwardVisible && [hit isDescendantOf:_skipForwardGlass]) ||
++      (!_previousVisible && [hit isDescendantOf:_previousGlass]) ||
++      (!_nextVisible && [hit isDescendantOf:_nextGlass])) {
+     return nil;
+   }
+   return hit;
+@@ -536,6 +577,14 @@ NSRect ToNSRect(const gfx::Rect& bounds)
+   RotateSkipArrow(_skipForwardArrow, true);
+   _actions.skip_forward.Run();
+ }
++
++- (void)previousTrack:(id)sender {
++  _actions.previous_track.Run();
++}
++
++- (void)nextTrack:(id)sender {
++  _actions.next_track.Run();
++}
+ @end
+ 
+ struct VideoOverlayWindowNativeWidgetMac::Titlebar {
+@@ -715,12 +764,16 @@ void VideoOverlayWindowNativeWidgetMac::
+ void VideoOverlayWindowNativeWidgetMac::SetTransportControls(
+     const gfx::Rect& play_pause,
+     const gfx::Rect& skip_back,
+-    const gfx::Rect& skip_forward) {
++    const gfx::Rect& skip_forward,
++    const gfx::Rect& previous_track,
++    const gfx::Rect& next_track) {
+   if (titlebar_) {
+     [titlebar_->view layoutSubtreeIfNeeded];
+     [titlebar_->view setPlayFrame:ToNSRect(play_pause)
+                         backFrame:ToNSRect(skip_back)
+-                     forwardFrame:ToNSRect(skip_forward)];
++                     forwardFrame:ToNSRect(skip_forward)
++                    previousFrame:ToNSRect(previous_track)
++                        nextFrame:ToNSRect(next_track)];
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -126,7 +126,9 @@ constexpr int kBottomControlsHorizontalM
+ constexpr int kBottomControlsVerticalMargin = 4;
+ 
+ #if BUILDFLAG(IS_MAC)
+-// Reserve a separate track-skip row above the inset playback footer.
++constexpr int kMacCompactTransportWidth = 360;
++
++// Keep a 72-point hover strip for the inset playback footer.
+ constexpr int kBottomControlsHeight = 2 * kActionButtonSize.height() +
+                                       kBottomControlsVerticalMargin +
+                                       kBottomControlsHorizontalMargin;
+@@ -475,6 +477,10 @@ std::unique_ptr<VideoOverlayWindowViews>
+                                       weak_window),
+       .skip_forward = base::BindRepeating(
+           &VideoOverlayWindowViews::Forward10Seconds, weak_window),
++      .previous_track = base::BindRepeating(
++          &VideoOverlayWindowViews::PreviousTrackOrSlide, weak_window),
++      .next_track = base::BindRepeating(
++          &VideoOverlayWindowViews::NextTrackOrSlide, weak_window),
+       .update_hover = base::BindRepeating(
+           &VideoOverlayWindowViews::UpdateControlsForCursor, weak_window),
+       .pointer_activity = base::BindRepeating(
+@@ -1223,7 +1229,9 @@ void VideoOverlayWindowViews::UpdateNati
+           : gfx::Rect(),
+       show && forward_10_seconds_button_->GetVisible()
+           ? GetForward10SecondsButtonBounds()
+-          : gfx::Rect());
++          : gfx::Rect(),
++      show ? GetPreviousTrackControlsBounds() : gfx::Rect(),
++      show ? GetNextTrackControlsBounds() : gfx::Rect());
+ }
+ 
+ void VideoOverlayWindowViews::UpdateMacVideoConferenceControls(bool animate) {
+@@ -1420,6 +1428,7 @@ bool VideoOverlayWindowViews::ControlsHi
+   }
+   bool center_visible = true;
+   bool footer_visible = true;
++  bool track_controls_visible = true;
+ #if BUILDFLAG(IS_MAC)
+   // Native transport buttons handle their own hit testing. The legacy Views
+   // bounds should only reserve space while those controls are drawn.
+@@ -1427,6 +1436,7 @@ bool VideoOverlayWindowViews::ControlsHi
+                    (HasVideoConferenceControls() ||
+                     force_controls_visible_.has_value());
+   footer_visible = footer_controls_visible_;
++  track_controls_visible = center_visible;
+ #endif
+   if ((back_to_tab_button_->GetVisible() &&
+        GetBackToTabControlsBounds().Contains(point)) ||
+@@ -1441,9 +1451,10 @@ bool VideoOverlayWindowViews::ControlsHi
+                           GetToggleMicrophoneButtonBounds().Contains(point) ||
+                           GetToggleCameraButtonBounds().Contains(point) ||
+                           GetHangUpButtonBounds().Contains(point))) ||
+-      (footer_visible && (GetNextTrackControlsBounds().Contains(point) ||
+-                          GetPreviousTrackControlsBounds().Contains(point) ||
+-                          GetToggleMuteButtonBounds().Contains(point) ||
++      (track_controls_visible &&
++       (GetNextTrackControlsBounds().Contains(point) ||
++        GetPreviousTrackControlsBounds().Contains(point))) ||
++      (footer_visible && (GetToggleMuteButtonBounds().Contains(point) ||
+                           GetProgressViewBounds().Contains(point) ||
+                           GetLiveCaptionButtonBounds().Contains(point))) ||
+       GetLiveCaptionDialogBounds().Contains(point)) {
+@@ -1598,37 +1609,23 @@ void VideoOverlayWindowViews::SetUpViews
+ 
+   auto previous_track_controls_view =
+       std::make_unique<SimpleOverlayWindowImageButton>(
+-          base::BindRepeating(
+-              [](VideoOverlayWindowViews* overlay) {
+-                if (overlay->show_previous_track_button_) {
+-                  overlay->controller_->PreviousTrack();
+-                } else if (overlay->show_previous_slide_button_) {
+-                  overlay->controller_->PreviousSlide();
+-                }
+-              },
+-              base::Unretained(this)),
++          base::BindRepeating(&VideoOverlayWindowViews::PreviousTrackOrSlide,
++                              base::Unretained(this)),
+           features::IsRoundedIconsEnabled()
+               ? vector_icons::kSkipPreviousIcon
+               : vector_icons::kSkipPreviousOldIcon,
+-          "backward.end.fill",
++          "backward.fill",
+           l10n_util::GetStringUTF16(
+               IDS_PICTURE_IN_PICTURE_PREVIOUS_TRACK_CONTROL_ACCESSIBLE_TEXT));
+   previous_track_controls_view->SetSize(kActionButtonSize);
+ 
+   auto next_track_controls_view =
+       std::make_unique<SimpleOverlayWindowImageButton>(
+-          base::BindRepeating(
+-              [](VideoOverlayWindowViews* overlay) {
+-                if (overlay->show_next_track_button_) {
+-                  overlay->controller_->NextTrack();
+-                } else if (overlay->show_next_slide_button_) {
+-                  overlay->controller_->NextSlide();
+-                }
+-              },
+-              base::Unretained(this)),
++          base::BindRepeating(&VideoOverlayWindowViews::NextTrackOrSlide,
++                              base::Unretained(this)),
+           features::IsRoundedIconsEnabled() ? vector_icons::kSkipNextIcon
+                                             : vector_icons::kSkipNextOldIcon,
+-          "forward.end.fill",
++          "forward.fill",
+           l10n_util::GetStringUTF16(
+               IDS_PICTURE_IN_PICTURE_NEXT_TRACK_CONTROL_ACCESSIBLE_TEXT));
+   next_track_controls_view->SetSize(kActionButtonSize);
+@@ -1856,7 +1853,7 @@ void VideoOverlayWindowViews::SetUpViews
+   forward_10_seconds_button_ =
+       center_controls->AddChildView(std::move(forward_10_seconds_button));
+   previous_track_controls_view_ =
+-      footer_controls->AddChildView(std::move(previous_track_controls_view));
++      center_controls->AddChildView(std::move(previous_track_controls_view));
+   views::View* timeline = footer_controls;
+ #if BUILDFLAG(IS_MAC)
+   playback_timeline_view_ = timeline =
+@@ -1869,7 +1866,7 @@ void VideoOverlayWindowViews::SetUpViews
+ #endif
+   progress_view_ = timeline->AddChildView(std::move(progress_view));
+   next_track_controls_view_ =
+-      footer_controls->AddChildView(std::move(next_track_controls_view));
++      center_controls->AddChildView(std::move(next_track_controls_view));
+   timestamp_ = timeline->AddChildView(std::move(timestamp));
+ #if BUILDFLAG(IS_MAC)
+   remaining_timestamp_ = timeline->AddChildView(std::move(remaining_timestamp));
+@@ -2121,18 +2118,60 @@ void VideoOverlayWindowViews::OnUpdateCo
+   playback_controls_container_view_->SetVisible(show_playback_controls_);
+   vc_controls_container_view_->SetVisible(false);
+ 
+-  play_pause_controls_view_->SetPosition(center_control_position);
+-  replay_10_seconds_button_->SetPosition(center_left_control_position);
+-  forward_10_seconds_button_->SetPosition(center_right_control_position);
+-
+ #if BUILDFLAG(IS_MAC)
++  const bool compact_transport = bounds.width() < kMacCompactTransportWidth;
++  const int play_diameter =
++      compact_transport ? VideoOverlayWindowNativeWidgetMac::kSecondaryButtonSize
++                        : VideoOverlayWindowNativeWidgetMac::kPlayButtonSize;
++  play_pause_controls_view_->SetBounds(
++      middle_controls_center.x() - play_diameter / 2,
++      middle_controls_center.y() - play_diameter / 2, play_diameter,
++      play_diameter);
+   center_controls_container_view_->SetSize(bounds.size());
+   footer_controls_container_view_->SetBoundsRect(bottom_controls_bounds);
+   bottom_controls_bounds.set_origin({0, 0});
++#else
++  play_pause_controls_view_->SetPosition(center_control_position);
++  replay_10_seconds_button_->SetPosition(center_left_control_position);
++  forward_10_seconds_button_->SetPosition(center_right_control_position);
+ #endif
+ 
+-  // The previous and next track buttons are placed on the top left/right
+-  // edges of the bottom controls area.
++  const bool should_enable_prev =
++      show_previous_track_button_ || show_previous_slide_button_;
++  const bool should_enable_next =
++      show_next_track_button_ || show_next_slide_button_;
++  const bool is_dragging_progress_bar =
++      progress_view_drag_state_ == global_media_controls::DragState::kDragStarted;
++#if BUILDFLAG(IS_MAC)
++  const bool show_secondary_transport =
++      !compact_transport && !is_dragging_progress_bar;
++  constexpr int kTransportButtonGap = 10;
++  constexpr int kSecondaryButtonSize =
++      VideoOverlayWindowNativeWidgetMac::kSecondaryButtonSize;
++  constexpr int kSeekOffset =
++      VideoOverlayWindowNativeWidgetMac::kPlayButtonSize / 2 +
++      kTransportButtonGap + kSecondaryButtonSize / 2;
++  const int track_offset =
++      kSeekOffset + (is_live_ ? 0 : kSecondaryButtonSize + kTransportButtonGap);
++  const gfx::Point secondary_origin =
++      middle_controls_center -
++      gfx::Vector2d(kActionButtonSize.width() / 2,
++                    kActionButtonSize.height() / 2);
++  replay_10_seconds_button_->SetPosition(secondary_origin -
++                                         gfx::Vector2d(kSeekOffset, 0));
++  forward_10_seconds_button_->SetPosition(secondary_origin +
++                                          gfx::Vector2d(kSeekOffset, 0));
++  previous_track_controls_view_->SetPosition(secondary_origin -
++                                             gfx::Vector2d(track_offset, 0));
++  next_track_controls_view_->SetPosition(secondary_origin +
++                                         gfx::Vector2d(track_offset, 0));
++  previous_track_controls_view_->SetVisible(show_secondary_transport &&
++                                            should_enable_prev);
++  next_track_controls_view_->SetVisible(show_secondary_transport &&
++                                        should_enable_next);
++#else
++  const bool show_secondary_transport = !is_dragging_progress_bar;
++  // The previous and next track buttons share a row with the progress bar.
+   previous_track_controls_view_->SetPosition(
+       {bottom_controls_bounds.x() + kBottomControlsHorizontalMargin,
+        bottom_controls_bounds.y() + kBottomControlsVerticalMargin});
+@@ -2143,13 +2182,10 @@ void VideoOverlayWindowViews::OnUpdateCo
+ 
+   // The previous and next track buttons are always both visible if at least
+   // one of them is visible.
+-  const bool should_enable_prev =
+-      show_previous_track_button_ || show_previous_slide_button_;
+-  const bool should_enable_next =
+-      show_next_track_button_ || show_next_slide_button_;
+   const bool should_show_prev_next = should_enable_prev || should_enable_next;
+   previous_track_controls_view_->SetVisible(should_show_prev_next);
+   next_track_controls_view_->SetVisible(should_show_prev_next);
++#endif
+   previous_track_controls_view_->SetEnabled(should_enable_prev);
+   next_track_controls_view_->SetEnabled(should_enable_next);
+ 
+@@ -2216,16 +2252,10 @@ void VideoOverlayWindowViews::OnUpdateCo
+        GetFooterControlBounds(live_caption_button_).y() -
+            live_caption_dialog_->height()});
+ 
+-  // The play/pause button and replay/forward 10 seconds buttons should not be
+-  // visible while dragging the progress bar or for live media.
+-  const bool is_dragging_progress_bar =
+-      progress_view_drag_state_ ==
+-      global_media_controls::DragState::kDragStarted;
+   play_pause_controls_view_->SetVisible(show_play_pause_button_ &&
+                                         !is_dragging_progress_bar);
+-  replay_10_seconds_button_->SetVisible(!is_dragging_progress_bar && !is_live_);
+-  forward_10_seconds_button_->SetVisible(!is_dragging_progress_bar &&
+-                                         !is_live_);
++  replay_10_seconds_button_->SetVisible(show_secondary_transport && !is_live_);
++  forward_10_seconds_button_->SetVisible(show_secondary_transport && !is_live_);
+ #if BUILDFLAG(IS_MAC)
+   UpdateNativeTransportControls();
+ #endif
+@@ -2733,11 +2763,23 @@ gfx::Rect VideoOverlayWindowViews::GetFo
+ }
+ 
+ gfx::Rect VideoOverlayWindowViews::GetNextTrackControlsBounds() {
++#if BUILDFLAG(IS_MAC)
++  return next_track_controls_view_->GetVisible()
++             ? next_track_controls_view_->GetMirroredBounds()
++             : gfx::Rect();
++#else
+   return GetFooterControlBounds(next_track_controls_view_);
++#endif
+ }
+ 
+ gfx::Rect VideoOverlayWindowViews::GetPreviousTrackControlsBounds() {
++#if BUILDFLAG(IS_MAC)
++  return previous_track_controls_view_->GetVisible()
++             ? previous_track_controls_view_->GetMirroredBounds()
++             : gfx::Rect();
++#else
+   return GetFooterControlBounds(previous_track_controls_view_);
++#endif
+ }
+ 
+ gfx::Rect VideoOverlayWindowViews::GetToggleMicrophoneButtonBounds() {
+@@ -2839,6 +2881,22 @@ void VideoOverlayWindowViews::Replay10Se
+       std::max(base::Seconds(0), position_.GetPosition() - kSeekTime));
+ }
+ 
++void VideoOverlayWindowViews::PreviousTrackOrSlide() {
++  if (show_previous_track_button_) {
++    controller_->PreviousTrack();
++  } else if (show_previous_slide_button_) {
++    controller_->PreviousSlide();
++  }
++}
++
++void VideoOverlayWindowViews::NextTrackOrSlide() {
++  if (show_next_track_button_) {
++    controller_->NextTrack();
++  } else if (show_next_slide_button_) {
++    controller_->NextSlide();
++  }
++}
++
+ void VideoOverlayWindowViews::Forward10Seconds() {
+   controller_->SeekTo(
+       std::min(position_.GetPosition() + kSeekTime, position_.duration()));
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.h
+@@ -351,6 +351,8 @@ class VideoOverlayWindowViews : public c
+   void Replay10Seconds();
+ 
+   void Forward10Seconds();
++  void PreviousTrackOrSlide();
++  void NextTrackOrSlide();
+ 
+   // Closes this window and also pauses the underlying video if pausing is
+   // available.
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views_unittest.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views_unittest.cc
+@@ -862,6 +862,11 @@ TEST_F(VideoOverlayWindowViewsTest, Show
+ }
+ 
+ TEST_F(VideoOverlayWindowViewsTest, ProgressBarSeeksVideo) {
++#if BUILDFLAG(IS_MAC)
++  overlay_window().UpdateNaturalSize({640, 360});
++  overlay_window().SetBounds({100, 100, 480, 270});
++  WaitForLayout();
++#endif
+   overlay_window().ShowInactive();
+   overlay_window().SetPlayPauseButtonVisibility(true);
+   overlay_window().ForceControlsVisibleForTesting(true);
+@@ -960,6 +965,11 @@ TEST_F(VideoOverlayWindowViewsTest, Time
+ }
+ 
+ TEST_F(VideoOverlayWindowViewsTest, ReplayAndForward10SecondsSeekVideo) {
++#if BUILDFLAG(IS_MAC)
++  overlay_window().UpdateNaturalSize({640, 360});
++  overlay_window().SetBounds({100, 100, 480, 270});
++  WaitForLayout();
++#endif
+   overlay_window().ForceControlsVisibleForTesting(true);
+   media_session::MediaPosition media_position(/*playback_rate=*/0,
+                                               /*duration=*/base::Seconds(100),
+@@ -1256,7 +1266,12 @@ TEST_F(VideoOverlayWindowViewsTest, Live
+   EXPECT_TRUE(timestamp->IsDrawn());
+ }
+ 
+-TEST_F(VideoOverlayWindowViewsTest, NextAndPreviousShareVisibility) {
++TEST_F(VideoOverlayWindowViewsTest, TrackControlAvailability) {
++#if BUILDFLAG(IS_MAC)
++  overlay_window().UpdateNaturalSize({640, 360});
++  overlay_window().SetBounds({100, 100, 480, 270});
++  WaitForLayout();
++#endif
+   overlay_window().ForceControlsVisibleForTesting(true);
+   SimpleOverlayWindowImageButton* next_button =
+       overlay_window().next_track_controls_view_for_testing();
+@@ -1266,12 +1281,16 @@ TEST_F(VideoOverlayWindowViewsTest, Next
+   ASSERT_NE(nullptr, next_button);
+   ASSERT_NE(nullptr, prev_button);
+ 
+-  // If only "nexttrack" is enabled, both buttons are shown but only the next
+-  // button is enabled.
+   overlay_window().SetNextTrackButtonVisibility(true);
+   WaitForLayout();
+   EXPECT_TRUE(next_button->GetVisible());
++#if BUILDFLAG(IS_MAC)
++  EXPECT_FALSE(prev_button->GetVisible());
++  EXPECT_EQ(overlay_window().GetPlayPauseControlsBounds().CenterPoint().y(),
++            next_button->bounds().CenterPoint().y());
++#else
+   EXPECT_TRUE(prev_button->GetVisible());
++#endif
+   EXPECT_TRUE(next_button->GetEnabled());
+   EXPECT_FALSE(prev_button->GetEnabled());
+ 
+@@ -1291,11 +1310,14 @@ TEST_F(VideoOverlayWindowViewsTest, Next
+   EXPECT_FALSE(next_button->GetVisible());
+   EXPECT_FALSE(prev_button->GetVisible());
+ 
+-  // If only "previousslide" is enabled, both buttons are shown but only the
+-  // previous button is enabled.
++  // Only the previous slide action is available.
+   overlay_window().SetPreviousSlideButtonVisibility(true);
+   WaitForLayout();
++#if BUILDFLAG(IS_MAC)
++  EXPECT_FALSE(next_button->GetVisible());
++#else
+   EXPECT_TRUE(next_button->GetVisible());
++#endif
+   EXPECT_TRUE(prev_button->GetVisible());
+   EXPECT_FALSE(next_button->GetEnabled());
+   EXPECT_TRUE(prev_button->GetEnabled());
+@@ -1319,6 +1341,11 @@ TEST_F(VideoOverlayWindowViewsTest, Next
+ 
+ TEST_F(VideoOverlayWindowViewsTest,
+        FastForwardAndRewindAreHiddenForLiveVideos) {
++#if BUILDFLAG(IS_MAC)
++  overlay_window().UpdateNaturalSize({640, 360});
++  overlay_window().SetBounds({100, 100, 480, 270});
++  WaitForLayout();
++#endif
+   overlay_window().ForceControlsVisibleForTesting(true);
+   SimpleOverlayWindowImageButton* replay_10_seconds_button =
+       overlay_window().replay_10_seconds_button_for_testing();
+@@ -1733,18 +1760,27 @@ TEST_F(VideoOverlayWindowViewsTest, Comp
+   overlay_window().SetBounds({100, 100, 480, 270});
+   WaitForLayout();
+ 
+-  const auto expect_centered_transport = [this] {
+-    const int center_y = overlay_window().GetBounds().height() / 2;
+-    EXPECT_EQ(center_y,
+-              overlay_window().GetPlayPauseControlsBounds().CenterPoint().y());
+-    EXPECT_EQ(center_y, overlay_window()
+-                            .GetReplay10SecondsButtonBounds()
+-                            .CenterPoint().y());
+-    EXPECT_EQ(center_y, overlay_window()
+-                            .GetForward10SecondsButtonBounds()
+-                            .CenterPoint().y());
++  overlay_window().SetNextTrackButtonVisibility(true);
++  overlay_window().SetPreviousTrackButtonVisibility(true);
++  WaitForLayout();
++  const auto expect_centered_transport = [this](bool compact) {
++    const auto play = overlay_window().GetPlayPauseControlsBounds();
++    EXPECT_EQ(overlay_window().GetBounds().height() / 2, play.CenterPoint().y());
++    EXPECT_EQ(compact ? 40 : 72, play.width());
++    EXPECT_EQ(!compact, overlay_window()
++                            .replay_10_seconds_button_for_testing()
++                            ->GetVisible());
++    EXPECT_EQ(!compact, overlay_window()
++                            .forward_10_seconds_button_for_testing()
++                            ->GetVisible());
++    EXPECT_EQ(!compact, overlay_window()
++                            .previous_track_controls_view_for_testing()
++                            ->GetVisible());
++    EXPECT_EQ(!compact, overlay_window()
++                            .next_track_controls_view_for_testing()
++                            ->GetVisible());
+   };
+-  expect_centered_transport();
++  expect_centered_transport(/*compact=*/false);
+ 
+ 
+   SetCursorScreenPoint({150, 125});
+@@ -1754,13 +1790,14 @@ TEST_F(VideoOverlayWindowViewsTest, Comp
+ 
+   overlay_window().SetBounds({100, 100, 320, 180});
+   WaitForLayout();
+-  expect_centered_transport();
++  expect_centered_transport(/*compact=*/true);
+   EXPECT_TRUE(overlay_window().header_hovered_for_testing());
+   EXPECT_TRUE(overlay_window().footer_controls_visible_for_testing());
+   EXPECT_TRUE(overlay_window().center_controls_visible_for_testing());
+ 
+   overlay_window().SetBounds({100, 100, 480, 270});
+   WaitForLayout();
++  expect_centered_transport(/*compact=*/false);
+   EXPECT_TRUE(overlay_window().header_hovered_for_testing());
+   EXPECT_FALSE(overlay_window().footer_controls_visible_for_testing());
+   EXPECT_FALSE(overlay_window().center_controls_visible_for_testing());
