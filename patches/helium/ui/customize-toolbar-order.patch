@@ -1,0 +1,191 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19420,7 +19420,10 @@
+       <message name="IDS_LUNE_HIDE_BOOKMARKS" desc="Menu and command palette action to hide the open Bookmarks sidebar.">
+         Hide Bookmarks
+       </message>
++      <message name="IDS_NTP_CUSTOMIZE_TOOLBAR_TOGGLE_SIDEBAR" desc="Label in Customize Toolbar for the button that shows or hides the tab sidebar.">
++        Toggle Sidebar
++      </message>
+     </if>
+   </messages>
+ </release>
+-</grit>
+\ No newline at end of file
++</grit>
+--- a/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.html.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.html.ts
+@@ -16,9 +16,8 @@
+     <h2 slot="heading">$i18n{toolbarHeader}</h2>
+   </sp-heading>
+ </if>
+-  ${this.categories_.map((category, categoryIndex) => html`
+-    ${this.actions_.map(action => html`
+-      ${action.category === category.id ? html`
++  ${this.getActionGroups_().map((actions, groupIndex, groups) => html`
++    ${actions.map(action => html`
+         ${!action.hasEnterpriseControlledPinnedState ? html`
+           <div
+               class="toggle-container choose-icons-row-container
+@@ -46,13 +45,14 @@
+                 title="$i18n{managedA11yLabel}">
+           </div>
+         `}
+-      ` : ''}
+     `)}
+-    ${categoryIndex !== this.categories_.length - 1 ? html`
++    ${groupIndex !== groups.length - 1 ? html`
+       <hr class="sp-hr">
+     ` : ''}
+   `)}
++<if expr="not is_macosx">
+   <hr class="sp-hr">
++</if>
+   <cr-button id="resetToDefaultButton" class="sp-centered-button sp-settings-button"
+       @click="${this.onResetToDefaultClick_}"
+       ?disabled="${this.resetToDefaultDisabled_}">
+--- a/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.ts
+@@ -17,14 +17,52 @@
+ import {assert} from 'chrome://resources/js/assert.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
+-import type {Action, BrowserProxy, Category} from '../customize_toolbar.mojom-webui.js';
++import type {Action, BrowserProxy} from '../customize_toolbar.mojom-webui.js';
+ import {browserProxyFactory} from '../customize_toolbar.mojom-webui.js';
++// <if expr="is_macosx">
++import {ActionId} from '../customize_toolbar.mojom-webui.js';
++// </if>
++// <if expr="not is_macosx">
++import type {Category} from '../customize_toolbar.mojom-webui.js';
++// </if>
+ 
+ import {getCss} from './toolbar.css.js';
+ import {getHtml} from './toolbar.html.js';
+ 
+ const ToolbarElementBase = WebUiListenerMixinLit(I18nMixinLit(CrLitElement));
+ 
++// <if expr="is_macosx">
++const MAC_CORE_ACTIONS: ActionId[] = [
++  ActionId.kVerticalTabsCollapse,
++  ActionId.kTabSearch,
++  ActionId.kDynamicNewTab,
++  ActionId.kBack,
++  ActionId.kForward,
++  ActionId.kReload,
++  ActionId.kMenu,
++];
++
++const MAC_ACTION_RANK = new Map([
++  ...MAC_CORE_ACTIONS,
++  // Fixed-position controls, in toolbar order.
++  ActionId.kMediaControls,
++  ActionId.kHome,
++  ActionId.kSplitTab,
++  ActionId.kExtensions,
++  ActionId.kAvatar,
++  ActionId.kShowDownloads,
++  ActionId.kShowBookmarks,
++  ActionId.kNewIncognitoWindow,
++  ActionId.kCopyLink,
++  ActionId.kPrint,
++  ActionId.kRouteMedia,
++  ActionId.kQrCodeGenerator,
++  ActionId.kClearBrowsingData,
++  ActionId.kDevTools,
++  ActionId.kTaskManager,
++].map((id, index) => [id, index]));
++// </if>
++
+ export interface ToolbarElement {
+   $: {
+     // <if expr="not is_macosx">
+@@ -50,7 +88,9 @@
+   static override get properties() {
+     return {
+       actions_: {type: Array},
++      // <if expr="not is_macosx">
+       categories_: {type: Array},
++      // </if>
+       resetToDefaultDisabled_: {type: Boolean},
+     };
+   }
+@@ -58,8 +98,10 @@
+   private apiProxy_: BrowserProxy = browserProxyFactory.getInstance();
+   private listenerIds_: number[] = [];
+ 
+-  protected accessor actions_: Action[] = [];
+-  protected accessor categories_: Category[] = [];
++  private accessor actions_: Action[] = [];
++  // <if expr="not is_macosx">
++  private accessor categories_: Category[] = [];
++  // </if>
+   protected accessor resetToDefaultDisabled_: boolean = true;
+ 
+   constructor() {
+@@ -110,6 +152,25 @@
+                this.apiProxy_.handler.pinAction(actionId, nextValue);
+   }
+ 
++  protected getActionGroups_(): Action[][] {
++    // <if expr="is_macosx">
++    // Actions outside the standard macOS list retain their relative order at
++    // the end if they are available.
++    const rank = (id: ActionId) => MAC_ACTION_RANK.get(id) ?? MAC_ACTION_RANK.size;
++    const orderedActions =
++        [...this.actions_].sort((a, b) => rank(a.id) - rank(b.id));
++    const core =
++        orderedActions.filter(action => MAC_CORE_ACTIONS.includes(action.id));
++    const optional =
++        orderedActions.filter(action => !MAC_CORE_ACTIONS.includes(action.id));
++    return [core, optional].filter(group => group.length > 0);
++    // </if>
++    // <if expr="not is_macosx">
++    return this.categories_.map(category =>
++        this.actions_.filter(action => action.category === category.id));
++    // </if>
++  }
++
+   private setActionPinned_(actionId: number, pinned: boolean) {
+     this.actions_ = this.actions_.map((action) => {
+       if (action.id === actionId) {
+@@ -128,9 +189,11 @@
+       assert(this.actions_.every(action => action.iconUrl.startsWith('data:')));
+     });
+ 
++    // <if expr="not is_macosx">
+     this.apiProxy_.handler.listCategories().then(({categories}) => {
+       this.categories_ = categories;
+     });
++    // </if>
+ 
+     this.updateResetToDefaultDisabled();
+   }
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
+@@ -10,6 +10,7 @@
+ #include "base/feature_list.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/strings/strcat.h"
++#include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/actions_util.h"
+@@ -382,11 +383,15 @@
+               icon_color_id), provider),
+           scale_factor)));
+ 
++#if BUILDFLAG(IS_MAC)
++  constexpr int kSidebarToggleLabel = IDS_NTP_CUSTOMIZE_TOOLBAR_TOGGLE_SIDEBAR;
++#else
++  constexpr int kSidebarToggleLabel = IDS_COLLAPSE_VERTICAL_TABS;
++#endif
+   auto vertical_tabs_collapse_action =
+       side_panel::customize_chrome::mojom::Action::New(
+           MojoActionForChromeAction(kActionToggleCollapseVertical).value(),
+-          base::UTF16ToUTF8(
+-              l10n_util::GetStringUTF16(IDS_COLLAPSE_VERTICAL_TABS)),
++          l10n_util::GetStringUTF8(kSidebarToggleLabel),
+           prefs()->GetBoolean(prefs::kShowVerticalTabsCollapseButton), false,
+           side_panel::customize_chrome::mojom::CategoryId::kNavigation,
+           GURL(webui::EncodePNGAndMakeDataURI(
