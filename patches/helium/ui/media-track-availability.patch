@@ -1,0 +1,197 @@
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ 
+ #include "base/functional/callback.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/views/widget/native_widget_mac.h"
+ 
+ class VideoOverlayWindowViews;
+@@ -37,6 +38,10 @@
+     base::RepeatingClosure update_hover;
+     base::RepeatingCallback<void(bool moved)> pointer_activity;
+   };
++  struct TrackControl {
++    gfx::Rect bounds;
++    bool enabled;
++  };
+   enum class PlaybackSymbol { kPlay, kPause, kReplay };
+   static constexpr int kPlayButtonSize = 72;
+   static constexpr int kSecondaryButtonSize = 40;
+@@ -48,8 +53,8 @@
+   void SetTransportControls(const gfx::Rect& play_pause,
+                             const gfx::Rect& skip_back,
+                             const gfx::Rect& skip_forward,
+-                            const gfx::Rect& previous_track,
+-                            const gfx::Rect& next_track);
++                            const TrackControl& previous_track,
++                            const TrackControl& next_track);
+   void SetPlaybackSymbol(PlaybackSymbol symbol);
+ 
+  protected:
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -300,7 +300,9 @@
+            backFrame:(NSRect)back
+         forwardFrame:(NSRect)forward
+        previousFrame:(NSRect)previous
+-           nextFrame:(NSRect)next;
++     previousEnabled:(BOOL)previousEnabled
++           nextFrame:(NSRect)next
++         nextEnabled:(BOOL)nextEnabled;
+ - (void)setPlaybackSymbol:(PlaybackSymbol)symbol;
+ @end
+ 
+@@ -320,6 +322,8 @@
+   NSView* _previousGlass;
+   NSView* _nextGlass;
+   NSButton* _playButton;
++  NSButton* _previousButton;
++  NSButton* _nextButton;
+   std::array<CALayer* __strong, kPlaybackSymbolNames.size()> _playSymbolLayers;
+   CALayer* _skipBackArrow;
+   CALayer* _skipForwardArrow;
+@@ -401,14 +405,16 @@
+   NSImage* nextImage = gfx::NSImageFromImageSkia(
+       helium::NativeToolbarSymbolForName("forward.fill", kSkipSymbolCanvas,
+                                          SK_ColorWHITE, kSecondarySymbolSize));
+-  _previousGlass = MakeGlassButton([self
++  _previousButton = [self
+       buttonWithSymbol:previousImage
+                  label:IDS_PICTURE_IN_PICTURE_PREVIOUS_TRACK_CONTROL_ACCESSIBLE_TEXT
+-                action:@selector(previousTrack:)]);
+-  _nextGlass = MakeGlassButton([self
++                action:@selector(previousTrack:)];
++  _previousGlass = MakeGlassButton(_previousButton);
++  _nextButton = [self
+       buttonWithSymbol:nextImage
+                  label:IDS_PICTURE_IN_PICTURE_NEXT_TRACK_CONTROL_ACCESSIBLE_TEXT
+-                action:@selector(nextTrack:)]);
++                action:@selector(nextTrack:)];
++  _nextGlass = MakeGlassButton(_nextButton);
+   for (NSView* glass in @[_previousGlass, _skipBackGlass, _playGlass,
+                          _skipForwardGlass, _nextGlass]) {
+     [self addSubview:glass];
+@@ -474,7 +480,11 @@
+            backFrame:(NSRect)back
+         forwardFrame:(NSRect)forward
+        previousFrame:(NSRect)previous
+-           nextFrame:(NSRect)next {
++     previousEnabled:(BOOL)previousEnabled
++           nextFrame:(NSRect)next
++         nextEnabled:(BOOL)nextEnabled {
++  _previousButton.enabled = previousEnabled;
++  _nextButton.enabled = nextEnabled;
+   const BOOL animate =
+       !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+   const CGFloat previousCanvasSize = PlaybackCanvasSize(_playGlass);
+@@ -765,15 +775,17 @@
+     const gfx::Rect& play_pause,
+     const gfx::Rect& skip_back,
+     const gfx::Rect& skip_forward,
+-    const gfx::Rect& previous_track,
+-    const gfx::Rect& next_track) {
++    const TrackControl& previous_track,
++    const TrackControl& next_track) {
+   if (titlebar_) {
+     [titlebar_->view layoutSubtreeIfNeeded];
+     [titlebar_->view setPlayFrame:ToNSRect(play_pause)
+                         backFrame:ToNSRect(skip_back)
+                      forwardFrame:ToNSRect(skip_forward)
+-                    previousFrame:ToNSRect(previous_track)
+-                        nextFrame:ToNSRect(next_track)];
++                    previousFrame:ToNSRect(previous_track.bounds)
++                  previousEnabled:previous_track.enabled
++                        nextFrame:ToNSRect(next_track.bounds)
++                      nextEnabled:next_track.enabled];
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -1230,8 +1230,10 @@
+       show && forward_10_seconds_button_->GetVisible()
+           ? GetForward10SecondsButtonBounds()
+           : gfx::Rect(),
+-      show ? GetPreviousTrackControlsBounds() : gfx::Rect(),
+-      show ? GetNextTrackControlsBounds() : gfx::Rect());
++      {.bounds = show ? GetPreviousTrackControlsBounds() : gfx::Rect(),
++       .enabled = previous_track_controls_view_->GetEnabled()},
++      {.bounds = show ? GetNextTrackControlsBounds() : gfx::Rect(),
++       .enabled = next_track_controls_view_->GetEnabled()});
+ }
+ 
+ void VideoOverlayWindowViews::UpdateMacVideoConferenceControls(bool animate) {
+@@ -2140,6 +2142,7 @@
+       show_previous_track_button_ || show_previous_slide_button_;
+   const bool should_enable_next =
+       show_next_track_button_ || show_next_slide_button_;
++  const bool should_show_prev_next = should_enable_prev || should_enable_next;
+   const bool is_dragging_progress_bar =
+       progress_view_drag_state_ == global_media_controls::DragState::kDragStarted;
+ #if BUILDFLAG(IS_MAC)
+@@ -2166,9 +2169,9 @@
+   next_track_controls_view_->SetPosition(secondary_origin +
+                                          gfx::Vector2d(track_offset, 0));
+   previous_track_controls_view_->SetVisible(show_secondary_transport &&
+-                                            should_enable_prev);
++                                            should_show_prev_next);
+   next_track_controls_view_->SetVisible(show_secondary_transport &&
+-                                        should_enable_next);
++                                        should_show_prev_next);
+ #else
+   const bool show_secondary_transport = !is_dragging_progress_bar;
+   // The previous and next track buttons share a row with the progress bar.
+@@ -2180,9 +2183,6 @@
+            (kBottomControlsHorizontalMargin + kActionButtonSize.width()),
+        bottom_controls_bounds.y() + kBottomControlsVerticalMargin});
+ 
+-  // The previous and next track buttons are always both visible if at least
+-  // one of them is visible.
+-  const bool should_show_prev_next = should_enable_prev || should_enable_next;
+   previous_track_controls_view_->SetVisible(should_show_prev_next);
+   next_track_controls_view_->SetVisible(should_show_prev_next);
+ #endif
+--- a/components/global_media_controls/public/views/media_item_ui_updated_view.cc
++++ b/components/global_media_controls/public/views/media_item_ui_updated_view.cc
+@@ -814,10 +814,13 @@
+ 
+ void MediaItemUIUpdatedView::UpdateMediaActionButtonsVisibility() {
+   bool should_invalidate_layout = false;
++  const bool has_track_action =
++      media_actions_.contains(MediaSessionAction::kPreviousTrack) ||
++      media_actions_.contains(MediaSessionAction::kNextTrack);
+ 
+   for (views::Button* button : media_action_buttons_) {
+-    bool should_show = media_actions_.contains(
+-        static_cast<MediaSessionAction>(button->GetID()));
++    const auto action = static_cast<MediaSessionAction>(button->GetID());
++    bool should_show = media_actions_.contains(action);
+     // Do not show the picture-in-picture button or the save video frame button
+     // for a casting media item.
+     if ((button == picture_in_picture_button_ ||
+@@ -826,15 +829,15 @@
+       should_show = false;
+     }
+ 
+-    if (std::ranges::contains(
+-            kProgressRowMediaActions,
+-            static_cast<MediaSessionAction>(button->GetID()))) {
++    if (popover_colors_ && (action == MediaSessionAction::kPreviousTrack ||
++                            action == MediaSessionAction::kNextTrack)) {
++      // Keep the transport centered when only one direction is supported.
++      button->SetEnabled(should_show);
++      should_show = has_track_action;
++    } else if (std::ranges::contains(kProgressRowMediaActions, action)) {
+       if (is_live_) {
+-        // For live media, the seek progress buttons are always hidden and the
+-        // other buttons are visible if their media actions are supported.
+-        if (std::ranges::contains(
+-                kProgressRowSeekMediaActions,
+-                static_cast<MediaSessionAction>(button->GetID()))) {
++        // For live media, the seek progress buttons are always hidden.
++        if (std::ranges::contains(kProgressRowSeekMediaActions, action)) {
+           should_show = false;
+         }
+       } else if (!popover_colors_) {
