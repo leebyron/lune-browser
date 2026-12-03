@@ -1,0 +1,618 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19435,7 +19435,13 @@ Please help our engineers fix this probl
+       <message name="IDS_LUNE_NO_INSTALLED_EXTENSIONS" desc="Empty state in the extensions toolbar popover.">
+         No installed extensions
+       </message>
++      <message name="IDS_LUNE_CLEAR_RECENT_DOWNLOADS" desc="Short button label that removes recent entries from the downloads popover without deleting history or files.">
++        Clear
++      </message>
++      <message name="IDS_LUNE_CLEAR_RECENT_DOWNLOADS_ACCESSIBLE_NAME" desc="Accessible name for the button that clears recent entries from the downloads popover.">
++        Clear recent downloads
++      </message>
+     </if>
+   </messages>
+ </release>
+-</grit>
+\ No newline at end of file
++</grit>
+--- a/chrome/browser/download/bubble/download_bubble_prefs.h
++++ b/chrome/browser/download/bubble/download_bubble_prefs.h
+@@ -9,6 +9,10 @@
+ 
+ namespace download {
+ 
++// Finished downloads at or before this time are excluded from the popover.
++inline constexpr char kDownloadBubbleLastClearTime[] =
++    "download_bubble.last_clear_time";
++
+ // Called when deciding whether to show or hide the bubble.
+ bool ShouldShowDownloadBubble(Profile* profile);
+ 
+--- a/chrome/browser/download/bubble/download_bubble_ui_controller.cc
++++ b/chrome/browser/download/bubble/download_bubble_ui_controller.cc
+@@ -178,6 +178,7 @@ void DownloadBubbleUIController::OnOffli
+   OfflineItemModel model(offline_manager_, item);
+   bool may_show_details =
+       model.ShouldShowInBubble() &&
++      !update_service_->WasClearedFromRecentDownloads(model) &&
+       (browser_ == ProfileBrowserCollection::GetForProfile(profile_.get())
+                        ->GetLastActiveBrowser());
+   // Consider dangerous in-progress downloads to be completed.
+@@ -191,11 +192,20 @@ void DownloadBubbleUIController::OnOffli
+   display_controller_->OnOfflineItemsInitialized();
+ }
+ 
++void DownloadBubbleUIController::ClearRecentDownloads() {
++  update_service_->ClearRecentDownloads();
++}
++
++void DownloadBubbleUIController::OnRecentDownloadsCleared() {
++  display_controller_->OnRecentDownloadsCleared();
++}
++
+ void DownloadBubbleUIController::OnDownloadItemUpdated(
+     download::DownloadItem* item) {
+   DownloadItemModel model(item);
+   bool may_show_details =
+       model.ShouldShowInBubble() &&
++      !update_service_->WasClearedFromRecentDownloads(model) &&
+       (browser_ == ProfileBrowserCollection::GetForProfile(profile_.get())
+                        ->GetLastActiveBrowser());
+   // Consider dangerous in-progress downloads to be completed.
+--- a/chrome/browser/download/bubble/download_bubble_ui_controller.h
++++ b/chrome/browser/download/bubble/download_bubble_ui_controller.h
+@@ -66,6 +66,8 @@ class DownloadBubbleUIController {
+   void OnOfflineItemUpdated(const OfflineItem& item);
+   void OnOfflineItemRemoved(const ContentId& id);
+   void OnOfflineItemsInitialized();
++  void ClearRecentDownloads();
++  void OnRecentDownloadsCleared();
+ 
+   // Get the entries for the main view of the Download Bubble. The main view
+   // contains all the recent downloads (finished within the last 24 hours).
+--- a/chrome/browser/download/bubble/download_bubble_update_service.cc
++++ b/chrome/browser/download/bubble/download_bubble_update_service.cc
+@@ -17,6 +17,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/content_index/content_index_provider_impl.h"
++#include "chrome/browser/download/bubble/download_bubble_prefs.h"
+ #include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
+ #include "chrome/browser/download/bubble/download_bubble_update_service_factory.h"
+ #include "chrome/browser/download/bubble/download_bubble_utils.h"
+@@ -44,6 +45,7 @@
+ #include "components/download/public/common/download_item.h"
+ #include "components/offline_items_collection/core/offline_content_provider.h"
+ #include "components/offline_items_collection/core/offline_item.h"
++#include "components/prefs/pref_service.h"
+ #include "content/public/browser/download_manager.h"
+ #include "extensions/browser/extension_util.h"
+ 
+@@ -132,18 +134,22 @@ bool AddItemProgress(int64_t item_receiv
+   return true;
+ }
+ 
+-bool ShouldIncludeModel(const DownloadUIModel* model, base::Time cutoff_time) {
++bool ShouldIncludeModel(const DownloadBubbleUpdateService& update_service,
++                        const DownloadUIModel* model,
++                        base::Time cutoff_time) {
+   return DownloadUIModelIsRecent(model, cutoff_time) &&
+-         model->ShouldShowInBubble();
++         model->ShouldShowInBubble() &&
++         !update_service.WasClearedFromRecentDownloads(*model);
+ }
+ 
+ // Returns whether |model| was eligible to be added to |models|, regardless of
+ // whether it was actually added.
+-bool MaybeAddModel(DownloadUIModelPtr model,
++bool MaybeAddModel(const DownloadBubbleUpdateService& update_service,
++                   DownloadUIModelPtr model,
+                    base::Time cutoff_time,
+                    size_t max_num_models,
+                    std::vector<DownloadUIModelPtr>& models) {
+-  if (!ShouldIncludeModel(model.get(), cutoff_time)) {
++  if (!ShouldIncludeModel(update_service, model.get(), cutoff_time)) {
+     model->SetActionedOn(true);
+     return false;
+   }
+@@ -161,11 +167,12 @@ bool NeverStop() {
+ 
+ // `update_is_for_model` is whether the current call to this function was
+ // triggered on behalf of `model`.
+-void UpdateInfoForModel(const DownloadUIModel& model,
++void UpdateInfoForModel(const DownloadBubbleUpdateService& update_service,
++                        const DownloadUIModel& model,
+                         bool update_is_for_model,
+                         base::Time cutoff_time,
+                         DownloadBubbleDisplayInfo& info) {
+-  if (!ShouldIncludeModel(&model, cutoff_time)) {
++  if (!ShouldIncludeModel(update_service, &model, cutoff_time)) {
+     return;
+   }
+   ++info.all_models_size;
+@@ -534,6 +541,35 @@ void DownloadBubbleUpdateService::CacheM
+   }
+ }
+ 
++void DownloadBubbleUpdateService::ClearRecentDownloads() {
++  if (IsShutDown()) {
++    return;
++  }
++  profile_->GetPrefs()->SetTime(download::kDownloadBubbleLastClearTime,
++                                base::Time::Now());
++  for (CacheManager* cache : GetAllCacheManagers()) {
++    cache->UpdateDisplayInfo(std::string());
++  }
++  ProfileBrowserCollection::GetForProfile(profile_)->ForEach(
++      [](BrowserWindowInterface* browser) {
++        if (auto* controller = GetBubbleController(browser)) {
++          controller->OnRecentDownloadsCleared();
++        }
++        return true;
++      });
++}
++
++bool DownloadBubbleUpdateService::WasClearedFromRecentDownloads(
++    const DownloadUIModel& model) const {
++  if (!model.IsDone()) {
++    return false;
++  }
++  const auto cleared =
++      profile_->GetPrefs()->GetTime(download::kDownloadBubbleLastClearTime);
++  return !cleared.is_null() &&
++         std::max(model.GetStartTime(), model.GetEndTime()) <= cleared;
++}
++
+ bool DownloadBubbleUpdateService::GetAllModelsToDisplay(
+     std::vector<DownloadUIModelPtr>& models,
+     const webapps::AppId* web_app_id,
+@@ -639,7 +675,8 @@ void DownloadBubbleUpdateService::CacheM
+   bool update_is_for_model =
+       updating_for_item.has_value() &&
+       *updating_for_item == GetItemId(download_item_it->second);
+-  UpdateInfoForModel(model, update_is_for_model, cutoff_time, info);
++  UpdateInfoForModel(*update_service_, model, update_is_for_model, cutoff_time,
++                     info);
+   ++download_item_it;
+ }
+ 
+@@ -654,7 +691,8 @@ void DownloadBubbleUpdateService::CacheM
+   bool update_is_for_model =
+       updating_for_item.has_value() &&
+       *updating_for_item == GetItemId(offline_item_it->second);
+-  UpdateInfoForModel(model, update_is_for_model, cutoff_time, info);
++  UpdateInfoForModel(*update_service_, model, update_is_for_model, cutoff_time,
++                     info);
+   ++offline_item_it;
+ }
+ 
+@@ -1072,7 +1110,7 @@ bool DownloadBubbleUpdateService::CacheM
+     bool maybe_add_alert) {
+   DownloadItemModel model(
+       item, std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>());
+-  if (!ShouldIncludeModel(&model, GetCutoffTime())) {
++  if (!ShouldIncludeModel(*update_service_, &model, GetCutoffTime())) {
+     return false;
+   }
+   if (is_new && model.ShouldNotifyUI()) {
+@@ -1109,7 +1147,7 @@ bool DownloadBubbleUpdateService::CacheM
+   OfflineItemModel model(
+       update_service_->GetOfflineManager(), item,
+       std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>());
+-  if (!ShouldIncludeModel(&model, GetCutoffTime())) {
++  if (!ShouldIncludeModel(*update_service_, &model, GetCutoffTime())) {
+     return false;
+   }
+   if (is_new && model.ShouldNotifyUI()) {
+@@ -1359,8 +1397,8 @@ bool DownloadBubbleUpdateService::CacheM
+     std::vector<DownloadUIModelPtr>& models) {
+   DownloadUIModelPtr model = DownloadItemModel::Wrap(
+       item, std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>());
+-  return MaybeAddModel(std::move(model), cutoff_time, GetMaxNumItemsToShow(),
+-                       models);
++  return MaybeAddModel(*update_service_, std::move(model), cutoff_time,
++                       GetMaxNumItemsToShow(), models);
+ }
+ 
+ bool DownloadBubbleUpdateService::CacheManager::MaybeAddOfflineItemModel(
+@@ -1370,8 +1408,8 @@ bool DownloadBubbleUpdateService::CacheM
+   DownloadUIModelPtr model = OfflineItemModel::Wrap(
+       update_service_->GetOfflineManager(), item,
+       std::make_unique<DownloadUIModel::BubbleStatusTextBuilder>());
+-  return MaybeAddModel(std::move(model), cutoff_time, GetMaxNumItemsToShow(),
+-                       models);
++  return MaybeAddModel(*update_service_, std::move(model), cutoff_time,
++                       GetMaxNumItemsToShow(), models);
+ }
+ 
+ void DownloadBubbleUpdateService::CacheManager::AppendBackfilledDownloadItems(
+--- a/chrome/browser/download/bubble/download_bubble_update_service.h
++++ b/chrome/browser/download/bubble/download_bubble_update_service.h
+@@ -75,6 +75,9 @@ class DownloadBubbleUpdateService
+ 
+   ~DownloadBubbleUpdateService() override;
+ 
++  void ClearRecentDownloads();
++  bool WasClearedFromRecentDownloads(const DownloadUIModel& model) const;
++
+   // Gets models for the top GetMaxNumItemsToShow() combined download items
+   // and offline items, in sorted order. If |web_app_id| is non-null, the
+   // results are limited to downloads initiated by the specified web app,
+--- a/chrome/browser/download/bubble/download_display_controller.cc
++++ b/chrome/browser/download/bubble/download_display_controller.cc
+@@ -198,6 +198,25 @@ void DownloadDisplayController::OnOfflin
+   }
+ }
+ 
++void DownloadDisplayController::OnRecentDownloadsCleared() {
++  if (!display_) {
++    return;
++  }
++  icon_disappearance_timer_.Stop();
++  icon_inactive_timer_.Stop();
++  should_show_details_on_exit_fullscreen_ = false;
++  fullscreen_notification_shown_ = false;
++  const auto& info = UpdateButtonStateFromUpdateService();
++  if (info.all_models_size == 0) {
++    DownloadDisplay::IconUpdateInfo updates;
++    updates.new_state = DownloadIconState::kComplete;
++    updates.new_active = DownloadIconActive::kInactive;
++    updates.new_progress = DownloadDisplay::ProgressInfo();
++    display_->UpdateDownloadIcon(updates);
++  }
++  HideBubble();
++}
++
+ void DownloadDisplayController::OnButtonPressed() {
+   DownloadUIController* download_ui_controller =
+       DownloadCoreServiceFactory::GetForBrowserContext(
+--- a/chrome/browser/download/bubble/download_display_controller.h
++++ b/chrome/browser/download/bubble/download_display_controller.h
+@@ -68,6 +68,7 @@ class DownloadDisplayController : public
+ 
+   // Called when offline items (history) initialization completes.
+   void OnOfflineItemsInitialized();
++  void OnRecentDownloadsCleared();
+ 
+   // Asks `display_` to hide the toolbar button. Does nothing if the toolbar
+   // button is already hidden.
+--- a/chrome/browser/download/download_prefs.cc
++++ b/chrome/browser/download/download_prefs.cc
+@@ -22,6 +22,7 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#include "chrome/browser/download/bubble/download_bubble_prefs.h"
+ #include "chrome/browser/download/chrome_download_manager_delegate.h"
+ #include "chrome/browser/download/download_core_service_factory.h"
+ #include "chrome/browser/download/download_core_service_impl.h"
+@@ -363,6 +364,8 @@ void DownloadPrefs::RegisterProfilePrefs
+   registry->RegisterIntegerPref(prefs::kSaveFileType,
+                                 content::SAVE_PAGE_TYPE_AS_COMPLETE_HTML);
+   registry->RegisterIntegerPref(policy::policy_prefs::kDownloadRestrictions, 0);
++  registry->RegisterTimePref(download::kDownloadBubbleLastClearTime,
++                             base::Time());
+   // TODO(chlily): Clean up the following two prefs once SysUI integration is
+   // enabled by default.
+   registry->RegisterBooleanPref(prefs::kDownloadBubblePartialViewEnabled, true);
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_partial_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_partial_view.cc
+@@ -201,7 +201,8 @@ DownloadBubblePartialView::DownloadBubbl
+     base::WeakPtr<DownloadBubbleNavigationHandler> navigation_handler,
+     const DownloadBubbleRowListViewInfo& info,
+     base::OnceClosure on_interacted_closure)
+-    : on_interacted_closure_(std::move(on_interacted_closure)) {
++    : DownloadBubblePrimaryView(bubble_controller, !info.rows().empty()),
++      on_interacted_closure_(std::move(on_interacted_closure)) {
+   MaybeAddOtrInfoRow(browser);
+ 
+   Profile* profile = browser ? browser->GetProfile() : nullptr;
+@@ -236,6 +237,7 @@ DownloadBubblePartialView::DownloadBubbl
+   if (profile) {
+     MaybeRecordImpression(profile, impressions);
+   }
++  MoveClearButtonToEndOfFocusOrder();
+ }
+ 
+ DownloadBubblePartialView::~DownloadBubblePartialView() = default;
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.cc
+@@ -6,8 +6,10 @@
+ 
+ #include <string_view>
+ 
++#include "base/functional/bind.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
++#include "chrome/browser/download/bubble/download_bubble_ui_controller.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -22,12 +24,14 @@
+ #include "ui/base/ui_base_features.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
+ #include "ui/views/layout/layout_types.h"
++#include "ui/views/layout/table_layout_view.h"
+ #include "ui/views/vector_icons.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -48,17 +52,59 @@ bool IsOtrInfoRowEnabled(BrowserWindowIn
+ 
+ }  // namespace
+ 
+-DownloadBubblePrimaryView::DownloadBubblePrimaryView()
++DownloadBubblePrimaryView::DownloadBubblePrimaryView(
++    base::WeakPtr<DownloadBubbleUIController> bubble_controller,
++    bool has_recent_downloads)
+     : creation_time_(base::Time::Now()) {
+   SetOrientation(views::LayoutOrientation::kVertical);
+   SetNotifyEnterExitOnChild(true);
+ #if BUILDFLAG(IS_MAC)
+-  AddChildView(helium::popover_row::CreateTitle(l10n_util::GetStringUTF16(IDS_SHOW_DOWNLOADS_MAC)));
++  auto* header = AddChildView(std::make_unique<views::TableLayoutView>());
++  header->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(
++      helium::popover_row::kPanelInset, 0,
++      helium::popover_row::kTitleInsets.bottom(), 0)));
++  header->AddColumn(views::LayoutAlignment::kCenter,
++                    views::LayoutAlignment::kCenter,
++                    views::TableLayout::kFixedSize,
++                    views::TableLayout::ColumnSize::kUsePreferred, 0, 0)
++      .AddColumn(views::LayoutAlignment::kStretch,
++                 views::LayoutAlignment::kCenter, 1.0f,
++                 views::TableLayout::ColumnSize::kUsePreferred, 0, 0)
++      .AddColumn(views::LayoutAlignment::kEnd,
++                 views::LayoutAlignment::kCenter,
++                 views::TableLayout::kFixedSize,
++                 views::TableLayout::ColumnSize::kUsePreferred, 0, 0)
++      .AddRows(1, views::TableLayout::kFixedSize)
++      .LinkColumnSizes({0, 2});
++  header->AddChildView(std::make_unique<views::View>());
++  auto title = helium::popover_row::CreateTitle(
++      l10n_util::GetStringUTF16(IDS_SHOW_DOWNLOADS_MAC));
++  title->SetBorder(nullptr);
++  header->AddChildView(std::move(title));
++  clear_button_ = header->AddChildView(helium::popover_row::CreatePillButton(
++      l10n_util::GetStringUTF16(IDS_LUNE_CLEAR_RECENT_DOWNLOADS),
++      l10n_util::GetStringUTF16(IDS_LUNE_CLEAR_RECENT_DOWNLOADS_ACCESSIBLE_NAME),
++      base::BindRepeating(&DownloadBubbleUIController::ClearRecentDownloads,
++                          bubble_controller)));
++  SetClearButtonEnabled(has_recent_downloads && bubble_controller);
+ #endif
+ }
+ 
+ DownloadBubblePrimaryView::~DownloadBubblePrimaryView() = default;
+ 
++void DownloadBubblePrimaryView::SetClearButtonEnabled(bool enabled) {
++  if (clear_button_) {
++    clear_button_->SetEnabled(enabled);
++  }
++}
++
++void DownloadBubblePrimaryView::MoveClearButtonToEndOfFocusOrder() {
++  if (clear_button_) {
++    // The header stays above the list while its control follows the footer.
++    clear_button_->parent()->InsertAfterInFocusList(children().back());
++  }
++}
++
+ void DownloadBubblePrimaryView::BuildAndAddScrollView(
+     BrowserWindowInterface* browser,
+     base::WeakPtr<DownloadBubbleUIController> bubble_controller,
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_primary_view.h
+@@ -24,6 +24,7 @@ struct ContentId;
+ }
+ 
+ namespace views {
++class Button;
+ class ScrollView;
+ class View;
+ }  // namespace views
+@@ -35,7 +36,9 @@ class DownloadBubblePrimaryView : public
+   METADATA_HEADER(DownloadBubblePrimaryView, views::FlexLayoutView)
+ 
+  public:
+-  DownloadBubblePrimaryView();
++  DownloadBubblePrimaryView(
++      base::WeakPtr<DownloadBubbleUIController> bubble_controller,
++      bool has_recent_downloads);
+   ~DownloadBubblePrimaryView() override;
+ 
+   DownloadBubblePrimaryView(const DownloadBubblePrimaryView&) = delete;
+@@ -69,8 +72,11 @@ class DownloadBubblePrimaryView : public
+   // Maybe show the banner informing the user that any files downloaded
+   // in OTR mode are visible to anyone on the device.
+   void MaybeAddOtrInfoRow(BrowserWindowInterface* browser);
++  void SetClearButtonEnabled(bool enabled);
++  void MoveClearButtonToEndOfFocusOrder();
+ 
+  private:
++  raw_ptr<views::Button> clear_button_ = nullptr;
+   // The ScrollView holding the DownloadBubbleRowListView with the download
+   // rows.
+   raw_ptr<views::ScrollView> scroll_view_ = nullptr;
+--- a/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
+@@ -225,7 +225,9 @@ DownloadDialogView::DownloadDialogView(
+     base::WeakPtr<DownloadBubbleUIController> bubble_controller,
+     base::WeakPtr<DownloadBubbleNavigationHandler> navigation_handler,
+     const DownloadBubbleRowListViewInfo& info)
+-    : navigation_handler_(std::move(navigation_handler)), browser_(browser) {
++    : DownloadBubblePrimaryView(bubble_controller, !info.rows().empty()),
++      navigation_handler_(std::move(navigation_handler)),
++      browser_(browser) {
+   if (!BUILDFLAG(IS_MAC)) {
+     AddHeader();
+   }
+@@ -239,6 +241,7 @@ DownloadDialogView::DownloadDialogView(
+   BuildAndAddScrollView(browser_, std::move(bubble_controller),
+                         navigation_handler_, info, DefaultPreferredWidth());
+   AddFooter();
++  MoveClearButtonToEndOfFocusOrder();
+ }
+ 
+ DownloadDialogView::~DownloadDialogView() = default;
+@@ -248,10 +251,13 @@ void DownloadDialogView::OnRowAdded(
+     const offline_items_collection::ContentId& id,
+     size_t index) {
+   empty_state_->SetVisible(false);
++  SetClearButtonEnabled(true);
+ }
+ 
+ void DownloadDialogView::OnAnyRowRemoved() {
+-  empty_state_->SetVisible(rows_observation_.GetSource()->rows().empty());
++  const bool empty = rows_observation_.GetSource()->rows().empty();
++  empty_state_->SetVisible(empty);
++  SetClearButtonEnabled(!empty);
+ }
+ #endif
+ 
+--- a/chrome/browser/ui/views/helium/native_popover_components.h
++++ b/chrome/browser/ui/views/helium/native_popover_components.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ref.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/gfx/geometry/insets.h"
+@@ -22,6 +23,7 @@ class KeyEvent;
+ }  // namespace ui
+ 
+ namespace views {
++class Button;
+ class Label;
+ class LabelButton;
+ class Separator;
+@@ -34,6 +36,10 @@ inline constexpr int kPanelInset = 10;
+ void StyleTitle(views::Label& label);
+ std::unique_ptr<views::Label> CreateTitle(std::u16string text);
+ std::unique_ptr<views::Label> CreateEmptyState(std::u16string text);
++std::unique_ptr<views::Button> CreatePillButton(
++    std::u16string text,
++    std::u16string accessible_name,
++    base::RepeatingClosure action);
+ std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset);
+ void ConfigureFooter(views::LabelButton& button,
+                      const char* symbol,
+--- a/chrome/browser/ui/views/helium/native_popover_components.mm
++++ b/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -10,6 +10,8 @@
+ #include <vector>
+ 
+ #include "base/functional/bind.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+@@ -19,8 +21,12 @@
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/image/image_skia_util_mac.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/ink_drop.h"
++#include "ui/views/animation/ink_drop_host.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/button.h"
+@@ -63,6 +69,72 @@ class EmptyStateLabel : public views::La
+   }
+ };
+ 
++// AppKit paints the capsule. Views handles focus, input and accessibility.
++class NativePillButton : public views::Button {
++ public:
++  NativePillButton(std::u16string text,
++                   std::u16string accessible_name,
++                   base::RepeatingClosure action)
++      : Button(std::move(action)),
++        native_button_([NSButton buttonWithTitle:base::SysUTF16ToNSString(text)
++                                          target:nil
++                                          action:nil]) {
++    native_button_.bezelStyle = NSBezelStylePush;
++    native_button_.controlSize = NSControlSizeSmall;
++    if (@available(macOS 26, *)) {
++      native_button_.borderShape = NSControlBorderShapeCapsule;
++    }
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    SetInstallFocusRingOnFocus(false);
++    views::InkDrop::Get(this)->SetMode(views::InkDropHost::InkDropMode::OFF);
++    GetViewAccessibility().SetName(accessible_name);
++    SetTooltipText(std::move(accessible_name));
++  }
++
++  gfx::Size CalculatePreferredSize(const views::SizeBounds&) const override {
++    constexpr int kAdditionalVerticalPadding = 4;
++    const auto size = native_button_.fittingSize;
++    return gfx::Size(base::ClampCeil(size.width),
++                     base::ClampCeil(size.height) + kAdditionalVerticalPadding);
++  }
++
++  void OnFocus() override {
++    Button::OnFocus();
++    SchedulePaint();
++  }
++
++  void OnBlur() override {
++    Button::OnBlur();
++    SchedulePaint();
++  }
++
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    if (size().IsEmpty()) {
++      return;
++    }
++    auto* widget = GetWidget();
++    NSView* view = widget ? widget->GetNativeView().GetNativeNSView() : nil;
++    NSAppearance* appearance =
++        view.effectiveAppearance ?: NSApp.effectiveAppearance;
++    NSButton* button = native_button_;
++    button.frame = NSMakeRect(0, 0, width(), height());
++    button.enabled = GetEnabledInViewsSubtree();
++    [button highlight:HasFocus() || GetState() == STATE_PRESSED];
++    NSImage* image = [NSImage imageWithSize:size().ToCGSize()
++                                   flipped:YES
++                             drawingHandler:^BOOL(NSRect bounds) {
++      [appearance performAsCurrentDrawingAppearance:^{
++        [button.cell drawWithFrame:bounds inView:button];
++      }];
++      return YES;
++    }];
++    canvas->DrawImageInt(gfx::ImageSkiaFromNSImage(image), 0, 0);
++  }
++
++ private:
++  NSButton* __strong native_button_;
++};
++
+ void CollectFocusTargets(views::View& view,
+                          std::vector<views::View*>& targets,
+                          bool stop_at_rows) {
+@@ -248,6 +320,14 @@ std::unique_ptr<views::Label> CreateEmpt
+   return std::make_unique<EmptyStateLabel>(std::move(text));
+ }
+ 
++std::unique_ptr<views::Button> CreatePillButton(
++    std::u16string text,
++    std::u16string accessible_name,
++    base::RepeatingClosure action) {
++  return std::make_unique<NativePillButton>(
++      std::move(text), std::move(accessible_name), std::move(action));
++}
++
+ std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset) {
+   auto separator = std::make_unique<views::Separator>();
+   separator->SetOrientation(views::Separator::Orientation::kHorizontal);
