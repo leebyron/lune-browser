@@ -1,0 +1,1023 @@
+--- a/chrome/browser/ui/browser_window/public/browser_window_features.h
++++ b/chrome/browser/ui/browser_window/public/browser_window_features.h
+@@ -300,4 +300,8 @@ class BrowserWindowFeatures {
+   void InitPostBrowserViewConstruction(BrowserView* browser_view);
+ 
++  ScrimViewController* scrim_view_controller() {
++    return scrim_view_controller_.get();
++  }
++
+   // Called exactly once to tear down state that depends on the window object.
+   void TearDownPreBrowserWindowDestruction();
+--- a/chrome/browser/ui/views/certificate_selector.cc
++++ b/chrome/browser/ui/views/certificate_selector.cc
+@@ -241,5 +241,5 @@ void CertificateSelector::Show() {
+   }
+ 
+-  constrained_window::ShowWebModalDialogViews(this, web_contents_);
++  constrained_window::ShowWebModalDialogViewsAsWindowSheet(this, web_contents_);
+ 
+   // TODO(isandrk): A certificate that was previously provided by *both* the
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -189,4 +189,5 @@
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+ #include "chrome/browser/ui/views/frame/scrim_view.h"
++#include "chrome/browser/ui/views/frame/scrim_view_controller.h"
+ #include "chrome/browser/ui/views/frame/shadow_overlay_view.h"
+ #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
+@@ -226,4 +227,5 @@
+ #include "chrome/browser/ui/views/tab_search_bubble_host.h"
+ #include "chrome/browser/ui/views/tabs/browser_tab_strip_controller.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/new_tab_button.h"
+ #include "chrome/browser/ui/views/tabs/organizer/organizer_panel_view.h"
+@@ -234,5 +236,4 @@
+ #include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+-#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h"
+@@ -4340,7 +4341,10 @@ void BrowserView::OnWidgetShowStateChang
+ void BrowserView::OnWidgetWindowModalVisibilityChanged(views::Widget* widget,
+                                                        bool visible) {
+-#if !BUILDFLAG(IS_MAC)
+-  // MacOS does not need views window scrim. We use sheets to show window modals
+-  // (-[NSWindow beginSheet:]), which natively draw a scrim.
++#if BUILDFLAG(IS_MAC)
++  // AppKit dims the whole window when it presents a native sheet.
++  if (auto* scrim = browser_->GetFeatures().scrim_view_controller()) {
++    scrim->SetWindowModalSheetVisible(visible);
++  }
++#else
+   window_scrim_view_->SetVisible(visible);
+ #endif
+--- a/chrome/browser/ui/views/frame/scrim_view_controller.cc
++++ b/chrome/browser/ui/views/frame/scrim_view_controller.cc
+@@ -11,4 +11,11 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/base/class_property.h"
++
++namespace {
++
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kWindowModalSheetVisibleKey, false)
++
++}  // namespace
+ 
+ ScrimViewController::ScrimViewController(BrowserView* browser_view)
+@@ -22,4 +29,9 @@ ScrimViewController::~ScrimViewControlle
+ }
+ 
++void ScrimViewController::SetWindowModalSheetVisible(bool visible) {
++  browser_view_->SetProperty(kWindowModalSheetVisibleKey, visible);
++  UpdateScrimViews();
++}
++
+ void ScrimViewController::OnTabStripModelChanged(
+     TabStripModel* tab_strip_model,
+@@ -40,4 +52,6 @@ void ScrimViewController::OnSplitTabChan
+ 
+ void ScrimViewController::UpdateScrimViews() {
++  const bool window_modal_sheet_visible =
++      browser_view_->GetProperty(kWindowModalSheetVisibleKey);
+   for (ContentsContainerView* contents_container_view :
+        browser_view_->GetContentsContainerViews()) {
+@@ -51,5 +65,5 @@ void ScrimViewController::UpdateScrimVie
+             tabs::TabInterface::GetFromContents(web_contents)) {
+       contents_container_view->contents_scrim_view()->SetVisible(
+-          tab->IsBlocked());
++          tab->IsBlocked() && !window_modal_sheet_visible);
+     }
+   }
+--- a/chrome/browser/ui/views/frame/scrim_view_controller.h
++++ b/chrome/browser/ui/views/frame/scrim_view_controller.h
+@@ -18,4 +18,6 @@ class ScrimViewController : public TabSt
+   ~ScrimViewController() override;
+ 
++  void SetWindowModalSheetVisible(bool visible);
++
+  private:
+   // TabStripModelObserver implementation.
+--- a/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.cc
++++ b/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.cc
+@@ -24,4 +24,8 @@
+ #include "ui/views/layout/fill_layout.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/native_window_sheet_form_mac.h"
++#endif
++
+ JavaScriptTabModalDialogViewViews::~JavaScriptTabModalDialogViewViews() =
+     default;
+@@ -35,4 +39,9 @@ void JavaScriptTabModalDialogViewViews::
+ 
+ std::u16string JavaScriptTabModalDialogViewViews::GetUserInput() {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    return native_form_->GetFieldValue(0);
++  }
++#endif
+   return std::u16string(message_box_view_->GetInputText());
+ }
+@@ -47,4 +56,9 @@ bool JavaScriptTabModalDialogViewViews::
+ 
+ views::View* JavaScriptTabModalDialogViewViews::GetInitiallyFocusedView() {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    return native_form_;
++  }
++#endif
+   auto* text_box = message_box_view_->GetVisiblePromptField();
+   return text_box ? text_box : views::DialogDelegate::GetInitiallyFocusedView();
+@@ -52,7 +66,9 @@ views::View* JavaScriptTabModalDialogVie
+ 
+ void JavaScriptTabModalDialogViewViews::AddedToWidget() {
+-  auto* bubble_frame_view = static_cast<views::BubbleFrameView*>(
+-      GetWidget()->non_client_view()->frame_view());
+-  bubble_frame_view->SetTitleView(CreateTitleOriginLabel(GetWindowTitle()));
++  if (message_box_view_) {
++    auto* bubble_frame_view = static_cast<views::BubbleFrameView*>(
++        GetWidget()->non_client_view()->frame_view());
++    bubble_frame_view->SetTitleView(CreateTitleOriginLabel(GetWindowTitle()));
++  }
+   if (!message_text_.empty()) {
+     GetWidget()->GetRootView()->GetViewAccessibility().SetDescription(
+@@ -103,7 +119,5 @@ JavaScriptTabModalDialogViewViews::JavaS
+         dialog->dialog_force_closed_callback_ = base::OnceClosure();
+         if (dialog->dialog_callback_) {
+-          std::move(dialog->dialog_callback_)
+-              .Run(true,
+-                   std::u16string(dialog->message_box_view_->GetInputText()));
++          std::move(dialog->dialog_callback_).Run(true, dialog->GetUserInput());
+         }
+       },
+@@ -136,4 +150,19 @@ JavaScriptTabModalDialogViewViews::JavaS
+           base::Unretained(this)));
+ 
++  SetLayoutManager(std::make_unique<views::FillLayout>());
++#if BUILDFLAG(IS_MAC)
++  if (constrained_window::CanShowWebModalDialogViewsAsWindowSheet(
++          parent_web_contents)) {
++    std::vector<NativeWindowSheetFormMac::Field> fields;
++    if (dialog_type == content::JAVASCRIPT_DIALOG_TYPE_PROMPT) {
++      fields.push_back({.value = default_prompt_text});
++    }
++    native_form_ = AddChildView(std::make_unique<NativeWindowSheetFormMac>(
++        *this, message_text, std::u16string_view(), std::move(fields)));
++    constrained_window::ShowWebModalDialogViewsAsWindowSheet(
++        this, parent_web_contents);
++    return;
++  }
++#endif
+   message_box_view_ = new views::MessageBoxView(
+       message_text, /* detect_directionality = */ true);
+@@ -142,5 +171,4 @@ JavaScriptTabModalDialogViewViews::JavaS
+   }
+ 
+-  SetLayoutManager(std::make_unique<views::FillLayout>());
+   AddChildViewRaw(message_box_view_.get());
+ 
+--- a/chrome/browser/ui/views/login_handler_views.cc
++++ b/chrome/browser/ui/views/login_handler_views.cc
+@@ -177,6 +177,13 @@ LoginHandlerViewsDialog::LoginHandlerVie
+   // browser window, so the view may be destroyed after the password manager.
+   // The view listens for model destruction and unobserves accordingly.
+-  login_view_ = new LoginView(authority, explanation, login_model_data);
+-  widget_ = constrained_window::ShowWebModalDialogViews(this, web_contents);
++  if (constrained_window::CanShowWebModalDialogViewsAsWindowSheet(
++          web_contents)) {
++    login_view_ = new LoginView(authority, explanation, login_model_data, this);
++    widget_ = constrained_window::ShowWebModalDialogViewsAsWindowSheet(
++        this, web_contents);
++  } else {
++    login_view_ = new LoginView(authority, explanation, login_model_data);
++    widget_ = constrained_window::ShowWebModalDialogViews(this, web_contents);
++  }
+ }
+ 
+--- a/chrome/browser/ui/views/media_picker_utils.cc
++++ b/chrome/browser/ui/views/media_picker_utils.cc
+@@ -116,6 +116,6 @@ views::Widget* CreateMediaPickerDialogWi
+       }
+     }
+-    widget =
+-        constrained_window::ShowWebModalDialogViews(delegate, web_contents);
++    widget = constrained_window::ShowWebModalDialogViewsAsWindowSheet(
++        delegate, web_contents);
+   } else {
+     // This becomes a top-level window if it does not have a parent.
+--- a/chrome/browser/ui/views/web_apps/web_app_detailed_install_dialog.cc
++++ b/chrome/browser/ui/views/web_apps/web_app_detailed_install_dialog.cc
+@@ -152,6 +152,6 @@ void ShowWebAppDetailedInstallDialog(
+       std::move(dialog_model), ui::mojom::ModalType::kChild);
+   views::Widget* detailed_dialog_widget =
+-      constrained_window::ShowWebModalDialogViews(dialog.release(),
+-                                                  web_contents);
++      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
++                                                               web_contents);
+   if (IsWidgetCurrentSizeSmallerThanPreferredSize(detailed_dialog_widget,
+                                                   kDetailedMaxShrinkage)) {
+--- a/chrome/browser/ui/views/web_apps/web_app_install_flow_dialog_delegate.cc
++++ b/chrome/browser/ui/views/web_apps/web_app_install_flow_dialog_delegate.cc
+@@ -1128,6 +1128,7 @@ WebAppInstallFlowDialogDelegate::Show(
+       std::move(model), ui::mojom::ModalType::kChild);
+ 
+-  views::Widget* widget = constrained_window::ShowWebModalDialogViews(
+-      dialog.release(), web_contents);
++  views::Widget* widget =
++      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
++                                                               web_contents);
+   if (delegate_weak_ptr->use_app_shim_workaround_) {
+     // The app shim can report pre-banner bounds after the final size is set.
+--- a/chrome/browser/ui/views/web_apps/web_app_simple_install_dialog.cc
++++ b/chrome/browser/ui/views/web_apps/web_app_simple_install_dialog.cc
+@@ -160,6 +160,6 @@ void ShowSimpleInstallDialogForWebApps(
+   dialog_delegate = dialog->AsBubbleDialogDelegate();
+   views::Widget* simple_dialog_widget =
+-      constrained_window::ShowWebModalDialogViews(dialog.release(),
+-                                                  web_contents);
++      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
++                                                               web_contents);
+   if (IsWidgetCurrentSizeSmallerThanPreferredSize(simple_dialog_widget,
+                                                   kSimpleMaxShrinkage)) {
+--- a/components/constrained_window/constrained_window_views.cc
++++ b/components/constrained_window/constrained_window_views.cc
+@@ -194,4 +194,20 @@ void ConfigureDesiredBoundsDelegate(view
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++views::Widget* GetWindowSheetParent(content::WebContents* contents) {
++  return views::Widget::GetWidgetForNativeWindow(
++      contents->GetTopLevelNativeWindow());
++}
++
++gfx::Rect GetWindowSheetBounds(views::Widget* widget) {
++  if (!widget->parent()) {
++    return widget->GetWindowBoundsInScreen();
++  }
++  gfx::Rect bounds = widget->parent()->GetWindowBoundsInScreen();
++  bounds.ClampToCenteredSize(widget->GetRootView()->GetPreferredSize({}));
++  return bounds;
++}
++#endif
++
+ }  // namespace
+ 
+@@ -227,4 +243,10 @@ void UpdateWebContentsModalDialogPositio
+     views::Widget* widget,
+     web_modal::WebContentsModalDialogHost* dialog_host) {
++#if BUILDFLAG(IS_MAC)
++  if (widget->widget_delegate()->GetModalType() ==
++      ui::mojom::ModalType::kWindow) {
++    return;
++  }
++#endif
+   gfx::Size size = widget->GetRootView()->GetPreferredSize({});
+   gfx::Size max_size = dialog_host->GetMaximumDialogSize();
+@@ -273,4 +295,41 @@ views::Widget* ShowWebModalDialogViews(
+ }
+ 
++bool CanShowWebModalDialogViewsAsWindowSheet(
++    content::WebContents* initiator_web_contents) {
++#if BUILDFLAG(IS_MAC)
++  return GetWindowSheetParent(GetTopLevelWebContents(initiator_web_contents));
++#else
++  return false;
++#endif
++}
++
++views::Widget* ShowWebModalDialogViewsAsWindowSheet(
++    views::DialogDelegate* dialog,
++    content::WebContents* initiator_web_contents) {
++#if BUILDFLAG(IS_MAC)
++  content::WebContents* contents =
++      GetTopLevelWebContents(initiator_web_contents);
++  auto* parent = GetWindowSheetParent(contents);
++  if (parent) {
++    dialog->SetModalType(ui::mojom::ModalType::kWindow);
++    auto* widget = views::DialogDelegate::CreateDialogWidget(
++        dialog, gfx::NativeWindow(), parent->GetNativeView());
++    widget->SetNativeWindowProperty(
++        views::kWidgetIdentifierKey,
++        const_cast<void*>(kConstrainedWindowWidgetIdentifier));
++    // Size the sheet before showing it. Install prompts in particular check
++    // their size immediately, before AppKit completes the sheet animation.
++    dialog->set_desired_bounds_delegate(
++        base::BindRepeating(&GetWindowSheetBounds, widget));
++    widget->SetBounds(GetWindowSheetBounds(widget));
++    auto weak_widget = widget->GetWeakPtr();
++    ShowModalDialog(widget->GetNativeWindow(), contents);
++    CHECK(weak_widget);
++    return widget;
++  }
++#endif
++  return ShowWebModalDialogViews(dialog, initiator_web_contents);
++}
++
+ std::unique_ptr<views::Widget> ShowWebModalDialogViewsOwned(
+     views::WidgetDelegate* dialog,
+--- a/components/constrained_window/constrained_window_views.h
++++ b/components/constrained_window/constrained_window_views.h
+@@ -51,4 +51,13 @@ views::Widget* ShowWebModalDialogViews(
+     content::WebContents* initiator_web_contents);
+ 
++bool CanShowWebModalDialogViewsAsWindowSheet(
++    content::WebContents* initiator_web_contents);
++
++// Presents the tab-owned dialog as an AppKit sheet in its browser window.
++// Other platforms and contents without a sheet parent use the tab modal.
++views::Widget* ShowWebModalDialogViewsAsWindowSheet(
++    views::DialogDelegate* dialog,
++    content::WebContents* initiator_web_contents);
++
+ // As above, but with an owned widget.
+ // Please use tabs::TabDialogManager on desktop platforms.
+--- a/components/constrained_window/native_web_contents_modal_dialog_manager_views.cc
++++ b/components/constrained_window/native_web_contents_modal_dialog_manager_views.cc
+@@ -7,7 +7,12 @@
+ #include <memory>
+ 
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "build/build_config.h"
+ #include "components/constrained_window/constrained_window_views.h"
+ #include "components/web_modal/web_contents_modal_dialog_host.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/mojom/ui_base_types.mojom-shared.h"
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -32,4 +37,17 @@ using web_modal::ModalDialogHostObserver
+ namespace constrained_window {
+ 
++namespace {
++
++bool IsAppKitSheet(views::Widget& widget) {
++#if BUILDFLAG(IS_MAC)
++  return widget.widget_delegate()->GetModalType() ==
++         ui::mojom::ModalType::kWindow;
++#else
++  return false;
++#endif
++}
++
++}  // namespace
++
+ NativeWebContentsModalDialogManagerViews::
+     NativeWebContentsModalDialogManagerViews(
+@@ -124,4 +142,13 @@ void NativeWebContentsModalDialogManager
+ void NativeWebContentsModalDialogManagerViews::Hide() {
+   views::Widget* widget = GetWidget(dialog());
++  if (IsAppKitSheet(*widget)) {
++    // AppKit owns minimization and visibility of the attached sheet. If its
++    // initiating tab was hidden independently, dismiss the obsolete request.
++    auto* parent = widget->parent();
++    if (parent && parent->IsVisible() && !parent->IsMinimized()) {
++      widget->Close();
++    }
++    return;
++  }
+ #if defined(USE_AURA)
+   auto suspend = std::make_unique<wm::SuspendChildWindowVisibilityAnimations>(
+@@ -188,4 +215,18 @@ void NativeWebContentsModalDialogManager
+     host_->AddObserver(this);
+ 
++    auto* sheet = GetWidget(dialog());
++    if (IsAppKitSheet(*sheet)) {
++      // AppKit keeps a sheet attached to the window that presented it. A tab
++      // move retires the old sheet instead of reparenting it as a child window.
++      if (!sheet->parent() ||
++          native_delegate_->GetWebContents()->GetTopLevelNativeWindow() !=
++              sheet->parent()->GetNativeWindow()) {
++        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++            FROM_HERE,
++            base::BindOnce(&views::Widget::Close, sheet->GetWeakPtr()));
++      }
++      return;
++    }
++
+     for (views::Widget* widget : observed_widgets_) {
+       views::Widget::ReparentNativeView(widget->GetNativeView(),
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -604,4 +604,24 @@ source_set("login_view") {
+     "//ui/base",
+   ]
++  if (is_mac) {
++    deps += [ ":native_window_sheet_form_mac" ]
++  }
++}
++
++if (is_mac) {
++  source_set("native_window_sheet_form_mac") {
++    public = [ "native_window_sheet_form_mac.h" ]
++    sources = [ "native_window_sheet_form_mac.mm" ]
++    public_deps = [
++      "//base",
++      "//ui/base/metadata",
++      "//ui/views",
++    ]
++    deps = [
++      "//ui/base/mojom",
++      "//ui/events",
++      "//ui/gfx",
++    ]
++  }
+ }
+ 
+@@ -1058,4 +1078,7 @@ source_set("javascript_tab_modal_dialog_
+     "//ui/strings:ui_strings",
+   ]
++  if (is_mac) {
++    deps += [ ":native_window_sheet_form_mac" ]
++  }
+ }
+ 
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -837,4 +837,5 @@ source_set("browser_view") {
+     ":safe_invoke",
+     ":scrim_view",
++    ":scrim_view_controller_impl",
+     ":shadow_overlay_view",
+     ":tab_modal_dialog_host",
+@@ -1194,4 +1195,5 @@ source_set("scrim_view_controller_impl")
+     "//components/tabs:public",
+     "//content/public/browser",
++    "//ui/base",
+   ]
+ }
+--- a/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.h
++++ b/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.h
+@@ -9,4 +9,5 @@
+ 
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "components/javascript_dialogs/tab_modal_dialog_view.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -16,4 +17,7 @@
+ 
+ class BrowserWindowInterface;
++#if BUILDFLAG(IS_MAC)
++class NativeWindowSheetFormMac;
++#endif
+ 
+ namespace views {
+@@ -81,5 +85,8 @@ class JavaScriptTabModalDialogViewViews
+ 
+   // The message box view whose commands we handle.
+-  raw_ptr<views::MessageBoxView> message_box_view_;
++  raw_ptr<views::MessageBoxView> message_box_view_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  raw_ptr<NativeWindowSheetFormMac> native_form_ = nullptr;
++#endif
+ 
+   // Prevents other features from showing tab-modal UI. Connected to the
+--- a/chrome/browser/ui/views/login_view.cc
++++ b/chrome/browser/ui/views/login_view.cc
+@@ -24,9 +24,39 @@
+ #include "ui/views/layout/table_layout_view.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/native_window_sheet_form_mac.h"
++#include "ui/views/layout/fill_layout.h"
++#endif
++
+ LoginView::LoginView(const std::u16string& authority,
+                      const std::u16string& explanation,
+-                     LoginHandler::LoginModelData* login_model_data)
++                     LoginHandler::LoginModelData* login_model_data,
++                     views::DialogDelegate* native_sheet)
+     : http_auth_manager_(login_model_data ? login_model_data->model.get()
+                                           : nullptr) {
++#if BUILDFLAG(IS_MAC)
++  if (native_sheet) {
++    SetLayoutManager(std::make_unique<views::FillLayout>());
++    std::vector<NativeWindowSheetFormMac::Field> fields = {
++        {.label = l10n_util::GetStringUTF16(IDS_LOGIN_DIALOG_USERNAME_FIELD)},
++        {.label = l10n_util::GetStringUTF16(IDS_LOGIN_DIALOG_PASSWORD_FIELD),
++         .secure = true},
++    };
++    native_form_ = AddChildView(std::make_unique<NativeWindowSheetFormMac>(
++        *native_sheet, authority, explanation, std::move(fields)));
++  } else
++#endif
++  {
++    BuildViews(authority, explanation);
++  }
++
++  if (http_auth_manager_) {
++    http_auth_manager_->SetObserverAndDeliverCredentials(
++        this, *login_model_data->form);
++  }
++}
++
++void LoginView::BuildViews(const std::u16string& authority,
++                           const std::u16string& explanation) {
+   ChromeLayoutProvider* provider = ChromeLayoutProvider::Get();
+   SetLayoutManager(std::make_unique<views::BoxLayout>(
+@@ -89,9 +119,4 @@ LoginView::LoginView(const std::u16strin
+   password_field_->GetViewAccessibility().SetName(*password_label);
+   password_field_->SetTextInputType(ui::TEXT_INPUT_TYPE_PASSWORD);
+-
+-  if (http_auth_manager_) {
+-    http_auth_manager_->SetObserverAndDeliverCredentials(
+-        this, *login_model_data->form);
+-  }
+ }
+ 
+@@ -102,13 +127,28 @@ LoginView::~LoginView() {
+ }
+ 
+-std::u16string_view LoginView::GetUsername() const {
+-  return username_field_->GetText();
++std::u16string LoginView::GetUsername() const {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    return native_form_->GetFieldValue(0);
++  }
++#endif
++  return std::u16string(username_field_->GetText());
+ }
+ 
+-std::u16string_view LoginView::GetPassword() const {
+-  return password_field_->GetText();
++std::u16string LoginView::GetPassword() const {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    return native_form_->GetFieldValue(1);
++  }
++#endif
++  return std::u16string(password_field_->GetText());
+ }
+ 
+ views::View* LoginView::GetInitiallyFocusedView() {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    return native_form_;
++  }
++#endif
+   return username_field_;
+ }
+@@ -116,4 +156,13 @@ views::View* LoginView::GetInitiallyFocu
+ void LoginView::OnAutofillDataAvailable(std::u16string_view username,
+                                         std::u16string_view password) {
++#if BUILDFLAG(IS_MAC)
++  if (native_form_) {
++    if (native_form_->GetFieldValue(0).empty()) {
++      native_form_->SetFieldValue(0, username);
++      native_form_->SetFieldValue(1, password);
++    }
++    return;
++  }
++#endif
+   if (username_field_->GetText().empty()) {
+     username_field_->SetText(username);
+@@ -128,5 +177,5 @@ void LoginView::OnLoginModelDestroying()
+ 
+ BEGIN_METADATA(LoginView)
+-ADD_READONLY_PROPERTY_METADATA(std::u16string_view, Username)
+-ADD_READONLY_PROPERTY_METADATA(std::u16string_view, Password)
++ADD_READONLY_PROPERTY_METADATA(std::u16string, Username)
++ADD_READONLY_PROPERTY_METADATA(std::u16string, Password)
+ END_METADATA
+--- a/chrome/browser/ui/views/login_view.h
++++ b/chrome/browser/ui/views/login_view.h
+@@ -10,4 +10,5 @@
+ 
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/login/login_handler.h"
+ #include "components/password_manager/core/browser/http_auth_observer.h"
+@@ -15,5 +16,10 @@
+ #include "ui/views/view.h"
+ 
++#if BUILDFLAG(IS_MAC)
++class NativeWindowSheetFormMac;
++#endif
++
+ namespace views {
++class DialogDelegate;
+ class Textfield;
+ }
+@@ -35,5 +41,6 @@ class LoginView : public views::View,
+   LoginView(const std::u16string& authority,
+             const std::u16string& explanation,
+-            LoginHandler::LoginModelData* login_model_data);
++            LoginHandler::LoginModelData* login_model_data,
++            views::DialogDelegate* native_sheet = nullptr);
+   LoginView(const LoginView&) = delete;
+   LoginView& operator=(const LoginView&) = delete;
+@@ -41,6 +48,6 @@ class LoginView : public views::View,
+ 
+   // Access the data in the username/password text fields.
+-  std::u16string_view GetUsername() const;
+-  std::u16string_view GetPassword() const;
++  std::u16string GetUsername() const;
++  std::u16string GetPassword() const;
+ 
+   // password_manager::HttpAuthObserver:
+@@ -53,7 +60,12 @@ class LoginView : public views::View,
+ 
+  private:
+-  // Non-owning refs to the input text fields.
+-  raw_ptr<views::Textfield> username_field_;
+-  raw_ptr<views::Textfield> password_field_;
++  void BuildViews(const std::u16string& authority,
++                  const std::u16string& explanation);
++
++  raw_ptr<views::Textfield> username_field_ = nullptr;
++  raw_ptr<views::Textfield> password_field_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  raw_ptr<NativeWindowSheetFormMac> native_form_ = nullptr;
++#endif
+ 
+   // If not null, points to a model we need to notify of our own destruction
+--- /dev/null
++++ b/chrome/browser/ui/views/native_window_sheet_form_mac.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_NATIVE_WINDOW_SHEET_FORM_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_NATIVE_WINDOW_SHEET_FORM_MAC_H_
++
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/controls/native/native_view_host.h"
++
++namespace views {
++class DialogDelegate;
++}
++
++class NativeWindowSheetFormMac : public views::NativeViewHost {
++  METADATA_HEADER(NativeWindowSheetFormMac, views::NativeViewHost)
++
++ public:
++  struct Field {
++    std::u16string label;
++    std::u16string value;
++    bool secure = false;
++  };
++
++  NativeWindowSheetFormMac(views::DialogDelegate& dialog,
++                           std::u16string_view message,
++                           std::u16string_view details,
++                           std::vector<Field> fields);
++  ~NativeWindowSheetFormMac() override;
++
++  std::u16string GetFieldValue(size_t index) const;
++  void SetFieldValue(size_t index, std::u16string_view value);
++
++  void AddedToWidget() override;
++  void OnFocus() override;
++
++ private:
++  struct Controls;
++  void RunAction(bool accept);
++
++  const raw_ref<views::DialogDelegate> dialog_;
++  std::unique_ptr<Controls> controls_;
++  base::WeakPtrFactory<NativeWindowSheetFormMac> weak_factory_{this};
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_NATIVE_WINDOW_SHEET_FORM_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/native_window_sheet_form_mac.mm
+@@ -0,0 +1,328 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/native_window_sheet_form_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <utility>
++
++#include "base/apple/owned_objc.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/strings/sys_string_conversions.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/events/event.h"
++#include "ui/events/event_utils.h"
++#include "ui/views/bubble/bubble_frame_view.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/window/dialog_client_view.h"
++#include "ui/views/window/dialog_delegate.h"
++
++@interface LuneWindowSheetFormView : NSView
++- (instancetype)initWithAction:(base::RepeatingCallback<void(bool)>)action;
++- (void)accept:(id)sender;
++- (void)cancel:(id)sender;
++@end
++
++@implementation LuneWindowSheetFormView {
++  base::RepeatingCallback<void(bool)> _action;
++}
++
++- (instancetype)initWithAction:(base::RepeatingCallback<void(bool)>)action {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _action = std::move(action);
++  }
++  return self;
++}
++
++- (void)accept:(id)sender {
++  auto action = _action;
++  action.Run(true);
++}
++
++- (void)cancel:(id)sender {
++  auto action = _action;
++  action.Run(false);
++}
++
++@end
++
++namespace {
++
++constexpr CGFloat kFormWidth = 258;
++constexpr CGFloat kFormInset = 16;
++
++void AddSheetMaterial(NSView* root) {
++  NSView* material;
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* glass =
++        [[NSGlassEffectView alloc] initWithFrame:root.bounds];
++    glass.style = NSGlassEffectViewStyleRegular;
++    // The titled sheet clips the host window at this radius.
++    glass.cornerRadius = 16;
++    glass.tintColor = NSColor.underPageBackgroundColor;
++    material = glass;
++  } else {
++    NSVisualEffectView* effect =
++        [[NSVisualEffectView alloc] initWithFrame:root.bounds];
++    effect.material = NSVisualEffectMaterialSheet;
++    effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++    material = effect;
++  }
++  material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  [root addSubview:material];
++}
++
++NSTextField* MakeLabel(std::u16string_view text, bool bold) {
++  NSTextField* label =
++      [NSTextField wrappingLabelWithString:base::SysUTF16ToNSString(text)];
++  label.font = bold ? [NSFont boldSystemFontOfSize:NSFont.systemFontSize]
++                    : [NSFont systemFontOfSize:NSFont.systemFontSize];
++  label.preferredMaxLayoutWidth = kFormWidth;
++  [label.widthAnchor constraintEqualToConstant:kFormWidth].active = YES;
++  return label;
++}
++
++// Keep long site-supplied messages readable without expanding the sheet past
++// the browser window.
++NSView* MakeMessage(std::u16string_view message) {
++  NSTextField* label = MakeLabel(message, false);
++  label.selectable = YES;
++  const CGFloat height = std::ceil(
++      [label.cell cellSizeForBounds:NSMakeRect(0, 0, kFormWidth, CGFLOAT_MAX)]
++          .height);
++  constexpr CGFloat kMaxMessageHeight = 190;
++  if (height <= kMaxMessageHeight) {
++    return label;
++  }
++  label.frame = NSMakeRect(0, 0, kFormWidth, height);
++  NSScrollView* scroll = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(0, 0, kFormWidth, kMaxMessageHeight)];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = YES;
++  scroll.autohidesScrollers = YES;
++  scroll.scrollerStyle = NSScrollerStyleOverlay;
++  scroll.documentView = label;
++  [scroll.widthAnchor constraintEqualToConstant:kFormWidth].active = YES;
++  [scroll.heightAnchor constraintEqualToConstant:kMaxMessageHeight].active =
++      YES;
++  [scroll.contentView scrollToPoint:NSMakePoint(0, height - kMaxMessageHeight)];
++  return scroll;
++}
++
++NSButton* MakeButton(views::DialogDelegate& dialog,
++                     ui::mojom::DialogButton choice,
++                     LuneWindowSheetFormView* target,
++                     SEL action) {
++  NSButton* button =
++      [NSButton buttonWithTitle:base::SysUTF16ToNSString(
++                                    dialog.GetDialogButtonLabel(choice))
++                         target:target
++                         action:action];
++  button.bezelStyle = NSBezelStylePush;
++  button.controlSize = NSControlSizeLarge;
++  button.enabled = dialog.IsDialogButtonEnabled(choice);
++  return button;
++}
++
++}  // namespace
++
++struct NativeWindowSheetFormMac::Controls {
++  LuneWindowSheetFormView* __strong content;
++  NSMutableArray<NSTextField*>* __strong fields = [NSMutableArray array];
++  NSButton* __strong accept;
++  id __strong escape_monitor;
++};
++
++NativeWindowSheetFormMac::NativeWindowSheetFormMac(
++    views::DialogDelegate& dialog,
++    std::u16string_view message,
++    std::u16string_view details,
++    std::vector<Field> fields)
++    : dialog_(dialog), controls_(std::make_unique<Controls>()) {
++  controls_->content = [[LuneWindowSheetFormView alloc]
++      initWithAction:base::BindRepeating(&NativeWindowSheetFormMac::RunAction,
++                                         weak_factory_.GetWeakPtr())];
++  AddSheetMaterial(controls_->content);
++  NSStackView* form = [NSStackView
++      stackViewWithViews:@[ MakeLabel(dialog.GetWindowTitle(), true) ]];
++  form.translatesAutoresizingMaskIntoConstraints = NO;
++  form.orientation = NSUserInterfaceLayoutOrientationVertical;
++  form.alignment = NSLayoutAttributeLeading;
++  form.spacing = 8;
++  if (!message.empty()) {
++    [form addArrangedSubview:MakeMessage(message)];
++  }
++  if (!details.empty()) {
++    NSTextField* label = MakeLabel(details, false);
++    label.textColor = NSColor.secondaryLabelColor;
++    [form addArrangedSubview:label];
++  }
++
++  for (const auto& field : fields) {
++    NSTextField* input = field.secure ? [[NSSecureTextField alloc] init]
++                                      : [[NSTextField alloc] init];
++    input.stringValue = base::SysUTF16ToNSString(field.value);
++    input.accessibilityLabel = base::SysUTF16ToNSString(
++        field.label.empty() ? message : std::u16string_view(field.label));
++    input.font = [NSFont systemFontOfSize:NSFont.systemFontSize];
++    input.controlSize = NSControlSizeLarge;
++    input.bezeled = YES;
++    input.bezelStyle = NSTextFieldRoundedBezel;
++    input.drawsBackground = YES;
++    input.editable = YES;
++    input.selectable = YES;
++    input.cell.usesSingleLineMode = YES;
++    input.target = controls_->content;
++    input.action = @selector(accept:);
++    [input.widthAnchor constraintEqualToConstant:kFormWidth].active = YES;
++    [controls_->fields addObject:input];
++    if (!field.label.empty()) {
++      NSTextField* label = MakeLabel(field.label, false);
++      [form addArrangedSubview:label];
++      [form setCustomSpacing:4 afterView:label];
++    }
++    [form addArrangedSubview:input];
++  }
++
++  controls_->accept = MakeButton(dialog, ui::mojom::DialogButton::kOk,
++                                 controls_->content, @selector(accept:));
++  controls_->accept.keyEquivalent = @"\r";
++  NSMutableArray<NSView*>* actions = [NSMutableArray array];
++  if (dialog.buttons() & static_cast<int>(ui::mojom::DialogButton::kCancel)) {
++    [actions addObject:MakeButton(dialog, ui::mojom::DialogButton::kCancel,
++                                  controls_->content, @selector(cancel:))];
++  }
++  [actions addObject:controls_->accept];
++  NSStackView* button_row = [NSStackView stackViewWithViews:actions];
++  button_row.spacing = 8;
++  button_row.distribution = NSStackViewDistributionFillEqually;
++  [button_row.widthAnchor constraintEqualToConstant:kFormWidth].active = YES;
++  [form setCustomSpacing:16 afterView:form.arrangedSubviews.lastObject];
++  [form addArrangedSubview:button_row];
++
++  [controls_->content addSubview:form];
++  [NSLayoutConstraint activateConstraints:@[
++    [form.centerXAnchor
++        constraintEqualToAnchor:controls_->content.centerXAnchor],
++    [form.centerYAnchor
++        constraintEqualToAnchor:controls_->content.centerYAnchor],
++  ]];
++  NSSize preferred = form.fittingSize;
++  preferred.width += 2 * kFormInset;
++  preferred.height += 2 * kFormInset;
++  [controls_->content setFrameSize:preferred];
++  SetPreferredSize(
++      gfx::Size(std::ceil(preferred.width), std::ceil(preferred.height)));
++  SetFocusBehavior(FocusBehavior::ALWAYS);
++  dialog.SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++  dialog.SetShowTitle(false);
++  dialog.set_margins(gfx::Insets());
++}
++
++NativeWindowSheetFormMac::~NativeWindowSheetFormMac() {
++  if (controls_->escape_monitor) {
++    [NSEvent removeMonitor:controls_->escape_monitor];
++  }
++  if (native_view()) {
++    Detach();
++  }
++}
++
++std::u16string NativeWindowSheetFormMac::GetFieldValue(size_t index) const {
++  if (index >= controls_->fields.count) {
++    return {};
++  }
++  NSTextField* field = controls_->fields[index];
++  return base::SysNSStringToUTF16(field.currentEditor.string
++                                      ?: field.stringValue);
++}
++
++void NativeWindowSheetFormMac::SetFieldValue(size_t index,
++                                             std::u16string_view value) {
++  NSTextField* field = controls_->fields[index];
++  field.stringValue = base::SysUTF16ToNSString(value);
++  if (auto* editor = field.currentEditor) {
++    editor.string = field.stringValue;
++    [editor selectAll:nil];
++  }
++}
++
++void NativeWindowSheetFormMac::AddedToWidget() {
++  views::NativeViewHost::AddedToWidget();
++  Attach(gfx::NativeView(controls_->content));
++  auto* frame = static_cast<views::BubbleFrameView*>(
++      GetWidget()->non_client_view()->frame_view());
++  frame->SetBackgroundColor(SK_ColorTRANSPARENT);
++  NSWindow* window = controls_->content.window;
++  window.opaque = NO;
++  window.backgroundColor =
++      [NSColor.windowBackgroundColor colorWithAlphaComponent:0.001];
++  window.hasShadow = YES;
++  window.defaultButtonCell = static_cast<NSButtonCell*>(controls_->accept.cell);
++  NSView* initial_control = controls_->fields.firstObject;
++  window.initialFirstResponder = initial_control ?: controls_->accept;
++  [window recalculateKeyViewLoop];
++
++  // Keep Escape with the sheet, and let the field editor dismiss an active
++  // text composition first, as in the bookmark sheet.
++  __weak LuneWindowSheetFormView* content = controls_->content;
++  controls_->escape_monitor = [NSEvent
++      addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++                                   handler:^NSEvent*(NSEvent* event) {
++                                     LuneWindowSheetFormView* form = content;
++                                     if (!form || event.window != form.window ||
++                                         ![event.charactersIgnoringModifiers
++                                             isEqualToString:@"\033"]) {
++                                       return event;
++                                     }
++                                     NSResponder* responder =
++                                         form.window.firstResponder;
++                                     if ([responder
++                                             isKindOfClass:NSTextView.class] &&
++                                         [(NSTextView*)
++                                                 responder hasMarkedText]) {
++                                       return event;
++                                     }
++                                     [form cancel:nil];
++                                     return nil;
++                                   }];
++}
++
++void NativeWindowSheetFormMac::OnFocus() {
++  if (NSTextField* first = controls_->fields.firstObject) {
++    [first selectText:nil];
++  } else {
++    [controls_->content.window makeFirstResponder:controls_->accept];
++  }
++}
++
++void NativeWindowSheetFormMac::RunAction(bool accept) {
++  if (!GetWidget() || GetWidget()->IsClosed()) {
++    return;
++  }
++  NSEvent* event = NSApp.currentEvent;
++  if (event && event.window == controls_->content.window) {
++    auto action_event = ui::EventFromNative(base::apple::OwnedNSEvent(event));
++    if (action_event &&
++        (dialog_->GetDialogClientView()->IsPossiblyUnintendedInteraction(
++             *action_event,
++             dialog_->ShouldAllowKeyEventsDuringInputProtection()) ||
++         dialog_->ShouldIgnoreButtonPressedEventHandling(this,
++                                                         *action_event))) {
++      return;
++    }
++  }
++  if (accept) {
++    dialog_->AcceptDialog();
++  } else {
++    dialog_->CancelDialog();
++  }
++}
++
++BEGIN_METADATA(NativeWindowSheetFormMac)
++END_METADATA
