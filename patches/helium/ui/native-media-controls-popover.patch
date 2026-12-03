@@ -1,0 +1,1799 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -88,6 +88,7 @@
+ #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
++#include "chrome/browser/ui/views/global_media_controls/media_dialog_view.h"
+ #include "chrome/browser/ui/views/helium/native_popover_components.h"
+ #include "ui/base/class_property.h"
+ #include "ui/views/border.h"
+@@ -155,6 +156,7 @@
+ #include "ui/base/metadata/metadata_utils.h"
+ #include "ui/base/page_transition_types.h"
+ #include "ui/base/theme_provider.h"
++#include "skia/ext/skia_utils_mac.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_manager.h"
+@@ -182,6 +184,7 @@
+ #include "ui/views/cocoa/native_widget_mac_ns_window_host.h"
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/views/controls/button/button.h"
++#include "components/global_media_controls/public/views/media_action_button.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/native/native_view_host.h"
+ #include "ui/views/controls/scroll_view.h"
+@@ -3099,6 +3102,95 @@ void ConfigureExtensionsPopoverContent(v
+   }
+ }
+ 
++gfx::ImageSkia RenderMediaPopoverSymbol(const ui::VectorIconModel& icon,
++                                         const ui::ColorProvider* colors) {
++  static constexpr auto kSymbols =
++      base::MakeFixedFlatMap<std::string_view, const char*>({
++          {"kCastIcon", "airplay.video"},
++          {"kCastOldIcon", "airplay.video"},
++          {"kCastWarningIcon", "airplay.video.badge.exclamationmark"},
++          {"kCastWarningOldIcon", "airplay.video.badge.exclamationmark"},
++          {"kForward10Icon", "goforward.10"},
++          {"kForward10OldIcon", "goforward.10"},
++          {"kGlobeIcon", "globe"},
++          {"kGlobeOldIcon", "globe"},
++          {"kInfoIcon", "info.circle"},
++          {"kInfoOldIcon", "info.circle"},
++          {"kInputIcon", "cable.connector"},
++          {"kInputOldIcon", "cable.connector"},
++          {"kLiveCaptionOnOldIcon", "captions.bubble"},
++          {"kPauseFilledIcon", "pause.fill"},
++          {"kPauseOldIcon", "pause.fill"},
++          {"kPlayArrowFilledFlippableIcon", "play.fill"},
++          {"kPlayArrowOldIcon", "play.fill"},
++          {"kReplay10Icon", "gobackward.10"},
++          {"kReplay10OldIcon", "gobackward.10"},
++          {"kSkipNextIcon", "forward.fill"},
++          {"kSkipNextOldIcon", "forward.fill"},
++          {"kSkipPreviousIcon", "backward.fill"},
++          {"kSkipPreviousOldIcon", "backward.fill"},
++          {"kSpeakerGroupIcon", "hifispeaker.2"},
++          {"kSpeakerGroupOldIcon", "hifispeaker.2"},
++          {"kSpeakerIcon", "hifispeaker"},
++          {"kSpeakerOldIcon", "hifispeaker"},
++          {"kSubtitlesIcon", "captions.bubble"},
++          {"kTvIcon", "tv"},
++          {"kTvOldIcon", "tv"},
++      });
++  const char* name = icon.vector_icon()->name;
++  if (!name) {
++    return {};
++  }
++  auto symbol = kSymbols.find(name);
++  if (symbol == kSymbols.end()) {
++    return {};
++  }
++  const int size = icon.icon_size();
++  const std::string_view symbol_name = symbol->second;
++  const bool seek = symbol_name == "gobackward.10" || symbol_name == "goforward.10";
++  const bool transport = symbol_name == "backward.fill" ||
++                         symbol_name == "forward.fill" ||
++                         seek ||
++                         symbol_name == "play.fill" ||
++                         symbol_name == "pause.fill";
++  const SkColor color = icon.color().ResolveToSkColor(colors);
++  return helium::NativeToolbarSymbolForName(
++      symbol->second, size, color, /*symbol_point_size=*/size - 2,
++      /*centered_artwork_size=*/transport ? size - 4 : 0);
++}
++
++SkColor ResolveMediaPopoverColor(NSColor* color) {
++  return skia::NSDeviceColorToSkColor(
++      [color colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace]);
++}
++
++void ConfigureMediaPopoverContent(views::View* view) {
++  if (auto* label = views::AsViewClass<views::Label>(view)) {
++    label->SetSubpixelRenderingEnabled(false);
++    label->SetAutoColorReadabilityEnabled(false);
++    if (label->GetTextStyle() == views::style::STYLE_BODY_2_BOLD) {
++      NSFont* font = [NSFont systemFontOfSize:NSFont.systemFontSize
++                                       weight:NSFontWeightSemibold];
++      label->SetFontList(gfx::FontList(gfx::Font((__bridge CTFontRef)font)));
++    }
++  }
++  if (views::IsViewClass<global_media_controls::MediaActionButton>(view)) {
++    helium::ConfigureNativePopoverHighlight(*view, /*is_icon_button=*/true);
++    views::InkDrop::Get(view)->SetBaseColorCallback(base::BindRepeating(
++        [](views::View* button) {
++          NSView* native = button->GetWidget()->GetNativeView().GetNativeNSView();
++          __block SkColor fill = SK_ColorTRANSPARENT;
++          [native.effectiveAppearance performAsCurrentDrawingAppearance:^{
++            fill = ResolveMediaPopoverColor(NSColor.quaternaryLabelColor);
++          }];
++          return fill;
++        }, base::Unretained(view)));
++  }
++  for (views::View* child : view->children()) {
++    ConfigureMediaPopoverContent(child);
++  }
++}
++
+ bool PaintPopoverSeparator(const views::Separator& separator,
+                            gfx::Canvas& canvas) {
+   const auto bounds = separator.GetContentsBounds();
+@@ -3405,8 +3497,8 @@ class ToolbarPopoverWidget : public view
+     } else {
+       button_rect = [positioning_view convertRect:anchor.bounds fromView:anchor];
+     }
+-    // Downloads and Extensions use toolbar button rects. Site Info anchors
+-    // directly to the native address bar control.
++    // The toolbar popovers use button rects. Site Info anchors directly to
++    // the native address bar control.
+     const CGFloat gap = anchor_rect_ ? 4 : 2;
+     const CGFloat downward_offset = positioning_view.isFlipped ? gap : -gap;
+     const NSRect positioning_rect =
+@@ -3658,6 +3750,49 @@ void ExtensionsMenuView::OnBeforeBubbleW
+       base::BindRepeating(ConfigureExtensionsPopoverContent));
+ }
+ 
++global_media_controls::MediaItemUIUpdatedView::PopoverColors
++MediaDialogView::GetToolbarPopoverColors() const {
++  NSView* anchor = anchor_widget()
++                       ? anchor_widget()->GetNativeView().GetNativeNSView()
++                       : nil;
++  NSAppearance* appearance = anchor.effectiveAppearance ?: NSApp.effectiveAppearance;
++  __block global_media_controls::MediaItemUIUpdatedView::PopoverColors colors;
++  [appearance performAsCurrentDrawingAppearance:^{
++    colors = {
++        .label = ResolveMediaPopoverColor(NSColor.labelColor),
++        .secondary_label = ResolveMediaPopoverColor(NSColor.secondaryLabelColor),
++        .disabled_label =
++            ResolveMediaPopoverColor(NSColor.disabledControlTextColor),
++        .fill = ResolveMediaPopoverColor(NSColor.quaternaryLabelColor),
++        .progress = SkColorSetA(ResolveMediaPopoverColor(NSColor.labelColor),
++                                SK_AlphaOPAQUE),
++        .track = SkColorSetA(ResolveMediaPopoverColor(NSColor.systemGrayColor),
++                             SK_AlphaOPAQUE),
++        .focus =
++            ResolveMediaPopoverColor(NSColor.keyboardFocusIndicatorColor),
++    };
++  }];
++  return colors;
++}
++
++void MediaDialogView::OnBeforeBubbleWidgetInit(
++    views::Widget::InitParams* params, views::Widget* widget) const {
++  if (!UsesToolbarPopover() || !anchor_widget() || GetAnchorRect().IsEmpty()) {
++    return;
++  }
++  NSView* anchor = anchor_widget()->GetNativeView().GetNativeNSView();
++  if (!anchor.window || anchor.hiddenOrHasHiddenAncestor) {
++    return;
++  }
++  auto* bubble = params->delegate->AsBubbleDialogDelegate();
++  bubble->SetArrow(views::BubbleBorder::NONE);
++  bubble->SetBackgroundColor(SK_ColorTRANSPARENT);
++  bubble->set_close_on_deactivate(false);
++  params->native_widget = new ToolbarPopoverWidget(
++      widget, anchor, GetAnchorRect(), /*reveal_top=*/true,
++      base::BindRepeating(ConfigureMediaPopoverContent), RenderMediaPopoverSymbol);
++}
++
+ // Focus-loss dismissal may precede delivery to the native button. Preserve
+ // that dismissal across its tracking loop, including asynchronous destruction.
+ class HeliumSiteInfoObserver : public views::WidgetObserver {
+--- a/chrome/browser/ui/views/global_media_controls/media_dialog_view.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_dialog_view.cc
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_dialog_view_observer.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_item_ui_helper.h"
++#include "chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/global_media_controls/public/constants.h"
+ #include "components/global_media_controls/public/media_item_manager.h"
+@@ -68,6 +69,10 @@
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_popover_components.h"
++#endif
++
+ #if BUILDFLAG(IS_OZONE)
+ #include "ui/ozone/public/ozone_platform.h"
+ #endif
+@@ -445,10 +450,20 @@ void MediaDialogView::OnMediaItemUISizeC
+ }
+ 
+ void MediaDialogView::OnMediaItemUIMetadataChanged() {
++#if BUILDFLAG(IS_MAC)
++  if (UsesToolbarPopover()) {
++    UpdateBubbleSize();
++  }
++#endif
+   observers_.Notify(&MediaDialogViewObserver::OnMediaSessionMetadataUpdated);
+ }
+ 
+ void MediaDialogView::OnMediaItemUIActionsChanged() {
++#if BUILDFLAG(IS_MAC)
++  if (UsesToolbarPopover()) {
++    UpdateBubbleSize();
++  }
++#endif
+   observers_.Notify(&MediaDialogViewObserver::OnMediaSessionActionsChanged);
+ }
+ 
+@@ -521,6 +536,11 @@ MediaDialogView::MediaDialogView(
+                           base::Unretained(this)));
+ 
+   media_color_theme_ = GetMediaColorTheme();
++#if BUILDFLAG(IS_MAC)
++  if (UsesToolbarPopover()) {
++    active_sessions_view_->UseUpdatedItemSeparators();
++  }
++#endif
+ }
+ 
+ MediaDialogView::~MediaDialogView() {
+@@ -529,6 +549,13 @@ MediaDialogView::~MediaDialogView() {
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++bool MediaDialogView::UsesToolbarPopover() const {
++  return entry_point_ == GlobalMediaControlsEntryPoint::kToolbarIcon &&
++         views::IsViewClass<MediaToolbarButtonView>(GetAnchorView());
++}
++#endif
++
+ void MediaDialogView::Init() {
+   // Remove margins.
+   set_margins(gfx::Insets());
+@@ -540,6 +567,15 @@ void MediaDialogView::Init() {
+                        views::BoxLayout::Orientation::kVertical))
+       ->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+ 
++#if BUILDFLAG(IS_MAC)
++  if (UsesToolbarPopover()) {
++    static_cast<views::BoxLayout*>(GetLayoutManager())
++        ->set_cross_axis_alignment(
++            views::BoxLayout::CrossAxisAlignment::kStretch);
++    AddChildView(helium::popover_row::CreateFooterSeparator(
++        helium::popover_row::kPanelInset));
++  }
++#endif
+   InitializeLiveCaptionSection();
+   if (media::IsLiveTranslateEnabled()) {
+     InitializeLiveTranslateSection();
+@@ -810,11 +846,18 @@ MediaDialogView::BuildMediaItemUIUpdated
+     base::WeakPtr<media_message_center::MediaNotificationItem> item) {
+   bool show_devices =
+       entry_point_ == GlobalMediaControlsEntryPoint::kPresentation;
++  std::optional<global_media_controls::MediaItemUIUpdatedView::PopoverColors>
++      popover_colors;
++#if BUILDFLAG(IS_MAC)
++  if (UsesToolbarPopover()) {
++    popover_colors = GetToolbarPopoverColors();
++  }
++#endif
+   return std::make_unique<global_media_controls::MediaItemUIUpdatedView>(
+       id, item, media_color_theme_,
+       BuildDeviceSelector(id, item, service_, service_, profile_, entry_point_,
+                           media_color_theme_, show_devices),
+-      BuildFooter(id, item, profile_, media_color_theme_));
++      BuildFooter(id, item, profile_, media_color_theme_), popover_colors);
+ }
+ 
+ BEGIN_METADATA(MediaDialogView)
+--- a/chrome/browser/ui/views/global_media_controls/media_dialog_view.h
++++ b/chrome/browser/ui/views/global_media_controls/media_dialog_view.h
+@@ -11,10 +11,14 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/observer_list.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/global_media_controls/live_translate_combobox_model.h"
+ #include "components/global_media_controls/public/constants.h"
+ #include "components/global_media_controls/public/media_dialog_delegate.h"
+ #include "components/global_media_controls/public/media_item_ui_observer.h"
++#if BUILDFLAG(IS_MAC)
++#include "components/global_media_controls/public/views/media_item_ui_updated_view.h"
++#endif
+ #include "components/media_message_center/notification_theme.h"
+ #include "components/soda/constants.h"
+ #include "components/soda/soda_installer.h"
+@@ -142,6 +146,13 @@ class MediaDialogView : public views::Bu
+   // views::BubbleDialogDelegateView implementation.
+   void Init() override;
+   void WindowClosing() override;
++#if BUILDFLAG(IS_MAC)
++  void OnBeforeBubbleWidgetInit(views::Widget::InitParams* params,
++                                views::Widget* widget) const override;
++  bool UsesToolbarPopover() const;
++  global_media_controls::MediaItemUIUpdatedView::PopoverColors
++  GetToolbarPopoverColors() const;
++#endif
+ 
+   // views::Button::PressedCallback
+   void OnLiveCaptionButtonPressed();
+--- a/chrome/browser/ui/views/global_media_controls/media_toolbar_button_contextual_menu.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_toolbar_button_contextual_menu.cc
+@@ -11,9 +11,11 @@
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/feedback/show_feedback_page.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/global_media_controls/media_notification_service.h"
+ #include "chrome/browser/ui/global_media_controls/media_notification_service_factory.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
++#include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/global_media_controls/public/media_item_manager.h"
+@@ -25,6 +27,13 @@
+ #endif
+ 
+ namespace {
++
++// Standard toolbar items use the menu model's zero-based indexes. The original
++// Cast items use browser command IDs.
++constexpr int kFirstToolbarCommand = 1;
++static_assert(IDC_MEDIA_TOOLBAR_CONTEXT_SHOW_OTHER_SESSIONS >
++              kFirstToolbarCommand + 4);
++
+ global_media_controls::MediaItemManager* GetItemManagerFromProfile(
+     Profile* profile) {
+   auto* service = MediaNotificationServiceFactory::GetForProfile(profile);
+@@ -39,7 +48,8 @@ MediaToolbarButtonContextualMenu::MediaT
+ MediaToolbarButtonContextualMenu::~MediaToolbarButtonContextualMenu() = default;
+ 
+ std::unique_ptr<ui::SimpleMenuModel>
+-MediaToolbarButtonContextualMenu::CreateMenuModel() {
++MediaToolbarButtonContextualMenu::CreateMenuModel(
++    BrowserWindowInterface* browser) {
+   auto menu_model = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model->AddCheckItemWithStringId(
+       IDC_MEDIA_TOOLBAR_CONTEXT_SHOW_OTHER_SESSIONS,
+@@ -52,9 +62,51 @@ MediaToolbarButtonContextualMenu::Create
+         IDS_MEDIA_TOOLBAR_CONTEXT_REPORT_CAST_ISSUE);
+   }
+ #endif
++  if (browser) {
++    toolbar_menu_ = std::make_unique<PinnedActionToolbarButtonMenuModel>(
++        browser, kActionMediaControls, /*use_native_style=*/true);
++    menu_model->AddSeparator(ui::NORMAL_SEPARATOR);
++    for (size_t index = 0; index < toolbar_menu_->GetItemCount(); ++index) {
++      const auto element = toolbar_menu_->GetElementIdentifierAt(index);
++      if (!element) {
++        menu_model->AddSeparator(toolbar_menu_->GetSeparatorTypeAt(index));
++        continue;
++      }
++      menu_model->AddItem(kFirstToolbarCommand + static_cast<int>(index),
++                          std::u16string());
++      menu_model->SetElementIdentifierAt(menu_model->GetItemCount() - 1,
++                                         element);
++    }
++  }
+   return menu_model;
+ }
+ 
++std::optional<size_t> MediaToolbarButtonContextualMenu::GetToolbarMenuIndex(
++    int command_id) const {
++  if (!toolbar_menu_ || command_id < kFirstToolbarCommand) {
++    return std::nullopt;
++  }
++  const auto index = static_cast<size_t>(command_id - kFirstToolbarCommand);
++  return index < toolbar_menu_->GetItemCount() ? std::optional<size_t>(index)
++                                               : std::nullopt;
++}
++
++bool MediaToolbarButtonContextualMenu::IsItemForCommandIdDynamic(
++    int command_id) const {
++  return GetToolbarMenuIndex(command_id).has_value();
++}
++
++std::u16string MediaToolbarButtonContextualMenu::GetLabelForCommandId(
++    int command_id) const {
++  return toolbar_menu_->GetLabelAt(GetToolbarMenuIndex(command_id).value());
++}
++
++bool MediaToolbarButtonContextualMenu::IsCommandIdVisible(
++    int command_id) const {
++  const auto index = GetToolbarMenuIndex(command_id);
++  return !index || toolbar_menu_->IsVisibleAt(*index);
++}
++
+ bool MediaToolbarButtonContextualMenu::IsCommandIdChecked(
+     int command_id) const {
+   PrefService* pref_service = profile_->GetPrefs();
+@@ -70,6 +122,9 @@ bool MediaToolbarButtonContextualMenu::I
+ 
+ bool MediaToolbarButtonContextualMenu::IsCommandIdEnabled(
+     int command_id) const {
++  if (const auto index = GetToolbarMenuIndex(command_id)) {
++    return toolbar_menu_->IsEnabledAt(*index);
++  }
+   PrefService* pref_service = profile_->GetPrefs();
+   switch (command_id) {
+     case IDC_MEDIA_TOOLBAR_CONTEXT_SHOW_OTHER_SESSIONS:
+@@ -85,6 +140,10 @@ bool MediaToolbarButtonContextualMenu::I
+ 
+ void MediaToolbarButtonContextualMenu::ExecuteCommand(int command_id,
+                                                       int event_flags) {
++  if (const auto index = GetToolbarMenuIndex(command_id)) {
++    toolbar_menu_->ActivatedAt(*index, event_flags);
++    return;
++  }
+   switch (command_id) {
+     case IDC_MEDIA_TOOLBAR_CONTEXT_SHOW_OTHER_SESSIONS:
+       ToggleShowOtherSessions();
+--- a/chrome/browser/ui/views/global_media_controls/media_toolbar_button_contextual_menu.h
++++ b/chrome/browser/ui/views/global_media_controls/media_toolbar_button_contextual_menu.h
+@@ -6,15 +6,18 @@
+ #define CHROME_BROWSER_UI_VIEWS_GLOBAL_MEDIA_CONTROLS_MEDIA_TOOLBAR_BUTTON_CONTEXTUAL_MENU_H_
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "build/branding_buildflags.h"
+ #include "ui/menus/simple_menu_model.h"
+ 
++class BrowserWindowInterface;
++class PinnedActionToolbarButtonMenuModel;
+ class Profile;
+ 
+-// The contextual menu of the media toolbar button has two items, both of which
+-// are related to Cast.
++// The media toolbar context menu keeps the Cast commands and can include the
++// standard toolbar customization commands for the macOS Views toolbar.
+ class MediaToolbarButtonContextualMenu : public ui::SimpleMenuModel::Delegate {
+  public:
+   explicit MediaToolbarButtonContextualMenu(Profile* profile);
+@@ -24,12 +27,16 @@ class MediaToolbarButtonContextualMenu :
+       const MediaToolbarButtonContextualMenu&) = delete;
+   ~MediaToolbarButtonContextualMenu() override;
+ 
+-  std::unique_ptr<ui::SimpleMenuModel> CreateMenuModel();
++  std::unique_ptr<ui::SimpleMenuModel> CreateMenuModel(
++      BrowserWindowInterface* browser = nullptr);
+ 
+  private:
+   friend class MediaToolbarButtonContextualMenuTest;
+ 
+   // ui::SimpleMenuModel::Delegate:
++  bool IsItemForCommandIdDynamic(int command_id) const override;
++  std::u16string GetLabelForCommandId(int command_id) const override;
++  bool IsCommandIdVisible(int command_id) const override;
+   bool IsCommandIdChecked(int command_id) const override;
+   bool IsCommandIdEnabled(int command_id) const override;
+   void ExecuteCommand(int command_id, int event_flags) override;
+@@ -42,6 +49,9 @@ class MediaToolbarButtonContextualMenu :
+   void ReportIssue();
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ 
++  std::optional<size_t> GetToolbarMenuIndex(int command_id) const;
++
+   const raw_ptr<Profile> profile_;
++  std::unique_ptr<PinnedActionToolbarButtonMenuModel> toolbar_menu_;
+ };
+ #endif  // CHROME_BROWSER_UI_VIEWS_GLOBAL_MEDIA_CONTROLS_MEDIA_TOOLBAR_BUTTON_CONTEXTUAL_MENU_H_
+--- a/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
+@@ -29,15 +29,25 @@
+ MediaToolbarButtonView::MediaToolbarButtonView(
+     BrowserView* browser_view,
+     std::unique_ptr<MediaToolbarButtonContextualMenu> context_menu)
+-    : ToolbarButton(base::BindRepeating(&MediaToolbarButtonView::ButtonPressed,
+-                                        base::Unretained(this)),
+-                    context_menu ? context_menu->CreateMenuModel() : nullptr,
+-                    /** tab_strip_model*/ nullptr,
+-                    /** trigger_menu_on_long_press */ false),
++    : ToolbarButton(
++          base::BindRepeating(&MediaToolbarButtonView::ButtonPressed,
++                              base::Unretained(this)),
++#if BUILDFLAG(IS_MAC)
++          nullptr,
++#else
++          context_menu ? context_menu->CreateMenuModel() : nullptr,
++#endif
++          /** tab_strip_model*/ nullptr,
++          /** trigger_menu_on_long_press */ false),
+       browser_(browser_view->browser()),
+       service_(MediaNotificationServiceFactory::GetForProfile(
+           browser_view->browser()->GetProfile())),
+       context_menu_(std::move(context_menu)) {
++#if BUILDFLAG(IS_MAC)
++  if (context_menu_) {
++    SetNativeContextMenuModel(context_menu_->CreateMenuModel(browser_));
++  }
++#endif
+   button_controller()->set_notify_action(
+       views::ButtonController::NotifyAction::kOnPress);
+   SetFlipCanvasOnPaintForRTLUI(false);
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -1740,7 +1740,7 @@ DEFINE_UI_CLASS_PROPERTY_KEY(int, kNativ
+ 
+ namespace {
+ 
+-constexpr int kDownloadToolbarArtworkSize = 17;
++constexpr int kToolbarRingArtworkSize = 17;
+ constexpr int kNativeDownloadToolbarSymbolPointSize = 15;
+ 
+ enum class DownloadBadge { kNone, kComplete, kPaused, kError };
+@@ -1755,20 +1755,55 @@ gfx::ImageSkia RenderToolbarSymbol(const
+ // Fit visible artwork into the hover circle. SF Symbols have different
+ // transparent side bearings and baseline padding in their AppKit canvases.
+ 
+-NSRect ToolbarDrawingRect(NSImage* artwork, NSSize canvas, CGFloat maximum) {
++enum class ToolbarArtworkCenter { kBounds, kInk, kRing };
++
++NSRect ToolbarDrawingRect(
++    NSImage* artwork,
++    NSSize canvas,
++    CGFloat maximum,
++    ToolbarArtworkCenter alignment = ToolbarArtworkCenter::kBounds) {
+   const auto mask = gfx::ImageSkiaFromNSImage(artwork);
+   if (mask.isNull()) {
+     return {NSZeroPoint, canvas};
+   }
+   const auto& bitmap = mask.GetRepresentation(2).GetBitmap();
+   int left = bitmap.width(), top = bitmap.height(), right = 0, bottom = 0;
++  CGFloat alpha_sum = 0, weighted_x = 0, weighted_y = 0;
++  int widest_span = 0;
++  CGFloat ring_midpoints = 0;
++  int ring_rows = 0;
+   for (int y = 0; y < bitmap.height(); ++y) {
++    int row_left = bitmap.width(), row_right = 0;
+     for (int x = 0; x < bitmap.width(); ++x) {
+-      if (SkColorGetA(bitmap.getColor(x, y)) >= 32) {
+-        left = std::min(left, x);
+-        right = std::max(right, x + 1);
+-        top = std::min(top, y);
+-        bottom = std::max(bottom, y + 1);
++      const auto alpha = SkColorGetA(bitmap.getColor(x, y));
++      if (alpha < 32) {
++        continue;
++      }
++      row_left = std::min(row_left, x);
++      row_right = std::max(row_right, x + 1);
++      if (alignment == ToolbarArtworkCenter::kInk) {
++        alpha_sum += alpha;
++        weighted_x += alpha * (x + 0.5);
++        weighted_y += alpha * (y + 0.5);
++      }
++    }
++    if (row_right <= row_left) {
++      continue;
++    }
++    left = std::min(left, row_left);
++    right = std::max(right, row_right);
++    top = std::min(top, y);
++    bottom = y + 1;
++    if (alignment == ToolbarArtworkCenter::kRing) {
++      const int span = row_right - row_left;
++      if (span > widest_span) {
++        widest_span = span;
++        ring_midpoints = 0;
++        ring_rows = 0;
++      }
++      if (span == widest_span) {
++        ring_midpoints += (row_left + row_right) / 2.0;
++        ++ring_rows;
+       }
+     }
+   }
+@@ -1776,8 +1811,20 @@ NSRect ToolbarDrawingRect(NSImage* artwo
+     return {NSZeroPoint, canvas};
+   }
+   const CGFloat scale = maximum / std::max(right - left, bottom - top);
+-  return NSMakeRect((canvas.width - (left + right) * scale) / 2,
+-                    (canvas.height - (2 * bitmap.height() - top - bottom) * scale) / 2,
++  CGFloat center_x = (left + right) / 2.0;
++  CGFloat center_y = (top + bottom) / 2.0;
++  if (alignment == ToolbarArtworkCenter::kInk) {
++    center_x = weighted_x / alpha_sum;
++    center_y = weighted_y / alpha_sum;
++  } else if (alignment == ToolbarArtworkCenter::kRing) {
++    // The arrowhead opens the top of the ring. Use its horizontal diameter and
++    // lower edge to find the circle center without that arrowhead or the digits.
++    center_x = ring_midpoints / ring_rows;
++    center_y = bottom - widest_span / 2.0;
++  }
++  // Translate the top-origin bitmap center into AppKit's bottom-origin rect.
++  return NSMakeRect(canvas.width / 2.0 - center_x * scale,
++                    canvas.height / 2.0 - (bitmap.height() - center_y) * scale,
+                     bitmap.width() * scale, bitmap.height() * scale);
+ }
+ 
+@@ -1805,13 +1852,15 @@ NSImage* DownloadBadgeArtwork(DownloadBa
+   return [artwork imageWithSymbolConfiguration:configuration];
+ }
+ 
+-gfx::ImageSkia RenderDownloadToolbarIcon(
+-    int size,
+-    SkColor color,
+-    int percent,
+-    DownloadBadge badge = DownloadBadge::kNone) {
+-  const CGFloat diameter = std::min(size, kDownloadToolbarArtworkSize);
+-  const CGFloat stroke = diameter * 1.3 / kDownloadToolbarArtworkSize;
++enum class ToolbarRingGlyph { kDownload, kPlay };
++
++gfx::ImageSkia RenderToolbarRingIcon(int size,
++                                    SkColor color,
++                                    ToolbarRingGlyph glyph,
++                                    int percent = 100,
++                                    DownloadBadge badge = DownloadBadge::kNone) {
++  const CGFloat diameter = std::min(size, kToolbarRingArtworkSize);
++  const CGFloat stroke = diameter * 1.3 / kToolbarRingArtworkSize;
+   const CGFloat radius = (diameter - stroke) / 2;
+   const CGFloat progress = std::clamp(percent, 0, 100) / 100.0;
+   const NSPoint center = NSMakePoint(size / 2.0, size / 2.0);
+@@ -1832,6 +1881,15 @@ gfx::ImageSkia RenderDownloadToolbarIcon
+                                         NSWidth(badge_circle)),
+                      NSMinX(badge_circle), NSMinY(badge_circle))
+       : NSZeroRect;
++  NSImage* play = glyph == ToolbarRingGlyph::kPlay
++                      ? [NSImage imageWithSystemSymbolName:@"play.fill"
++                                   accessibilityDescription:nil]
++                      : nil;
++  const NSRect play_rect = play
++      ? NSOffsetRect(ToolbarDrawingRect(play, NSMakeSize(size, size),
++                                        diameter * 0.40),
++                     diameter * 0.035, 0)
++      : NSZeroRect;
+   NSImage* image = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
+     [NSGraphicsContext saveGraphicsState];
+@@ -1860,6 +1918,12 @@ gfx::ImageSkia RenderDownloadToolbarIcon
+       [arc stroke];
+     }
+ 
++    if (glyph == ToolbarRingGlyph::kPlay) {
++      [play drawInRect:play_rect];
++      [NSGraphicsContext restoreGraphicsState];
++      return YES;
++    }
++
+     const CGFloat arrow_tip = center.y - diameter * 0.20;
+     const CGFloat arrow_wing = diameter * 0.18;
+     NSBezierPath* arrow = [NSBezierPath bezierPath];
+@@ -1884,6 +1948,15 @@ gfx::ImageSkia RenderDownloadToolbarIcon
+       gfx::ImageSkiaFromNSImage(image), color);
+ }
+ 
++gfx::ImageSkia RenderDownloadToolbarIcon(
++    int size,
++    SkColor color,
++    int percent,
++    DownloadBadge badge = DownloadBadge::kNone) {
++  return RenderToolbarRingIcon(size, color, ToolbarRingGlyph::kDownload, percent,
++                               badge);
++}
++
+ }  // namespace
+ 
+ static gfx::ImageSkia ToolbarSymbolForIcon(const char* icon_name_or_null,
+@@ -1977,6 +2050,9 @@ static gfx::ImageSkia ToolbarSymbolForIc
+   } else if (icon_name == "kQueueMusicIcon" ||
+              icon_name == "kMediaToolbarButtonChromeRefreshOldIcon" ||
+              icon_name == "kMediaToolbarButtonTouchOldIcon") {
++    if (fit_toolbar) {
++      return RenderToolbarRingIcon(size, color, ToolbarRingGlyph::kPlay);
++    }
+     name = @"play.circle";
+   }
+   if (icon_name == "kArrowBackIcon" ||
+@@ -2164,9 +2240,27 @@ gfx::ImageSkia RenderToolbarSymbol(const
+     symbol = configured;
+   }
+   const NSSize canvas = NSMakeSize(size, size);
+-  const NSRect toolbar_rect = artwork_size > 0
+-      ? ToolbarDrawingRect(symbol, canvas, std::min(size, artwork_size))
+-      : NSZeroRect;
++  // Balance the visible ink of the smaller transport symbols. Keep the
++  // Play triangle slightly right of its bounding-box center.
++  const std::string_view name_view(symbol_name);
++  const bool seek = name_view == "gobackward.10" || name_view == "goforward.10";
++  const bool backward_track = name_view == "backward.fill";
++  const bool track = backward_track || name_view == "forward.fill";
++  const auto alignment = seek    ? ToolbarArtworkCenter::kRing
++                         : track ? ToolbarArtworkCenter::kInk
++                                 : ToolbarArtworkCenter::kBounds;
++  const CGFloat raster_lift = seek ? 0.375 : 0;
++  const CGFloat optical_x = name_view == "play.fill" ? 1.25
++                            : backward_track         ? 0.125
++                            : seek || track          ? 0.375
++                                                     : 0;
++  const NSRect toolbar_rect =
++      artwork_size > 0
++          ? NSOffsetRect(ToolbarDrawingRect(symbol, canvas,
++                                           std::min(size, artwork_size),
++                                           alignment),
++                         optical_x, raster_lift)
++          : NSZeroRect;
+   NSImage* image = [NSImage imageWithSize:NSMakeSize(size, size) flipped:NO
+       drawingHandler:^BOOL(NSRect bounds) {
+     if (artwork_size > 0) {
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button_menu_model.cc
+@@ -48,13 +48,14 @@ namespace {
+ bool IsPinStateManagedByPrefs(actions::ActionId action_id) {
+   return action_id == kActionSplitTab || action_id == kActionForward ||
+          action_id == kActionHome || action_id == kActionExtensions ||
+-         action_id == kActionAvatar || action_id == kActionAppMenuRoot;
++         action_id == kActionAvatar || action_id == kActionAppMenuRoot ||
++         action_id == kActionMediaControls;
+ }
+ 
+ // Helper function to get the pref name for a given action id.
+ // Only valid for actions that have their pin state managed by prefs.
+ std::string_view GetPrefForActionId(actions::ActionId action_id) {
+-  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 6>
++  static constexpr base::fixed_flat_map<actions::ActionId, std::string_view, 7>
+       action_id_to_pref =
+           base::MakeFixedFlatMap<actions::ActionId, std::string_view>(
+               {{kActionSplitTab, prefs::kPinSplitTabButton},
+@@ -62,7 +63,8 @@ std::string_view GetPrefForActionId(acti
+                {kActionHome, prefs::kShowHomeButton},
+                {kActionExtensions, prefs::kShowExtensionsButton},
+                {kActionAvatar, prefs::kShowAvatarButton},
+-               {kActionAppMenuRoot, prefs::kShowMenuButton}});
++               {kActionAppMenuRoot, prefs::kShowMenuButton},
++               {kActionMediaControls, prefs::kShowMediaButton}});
+ 
+   return action_id_to_pref.at(action_id);
+ }
+--- a/components/global_media_controls/public/views/media_action_button.cc
++++ b/components/global_media_controls/public/views/media_action_button.cc
+@@ -7,6 +7,9 @@
+ #include "services/media_session/public/mojom/media_session.mojom.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/cubic_bezier.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+@@ -17,6 +20,9 @@ namespace {
+ 
+ using media_session::mojom::MediaSessionAction;
+ 
++// Match the PiP bounds keyframes: shrink, then grow, with equal eased halves.
++constexpr base::TimeDelta kPlaybackSymbolSwapDuration = base::Milliseconds(240);
++
+ }  // namespace
+ 
+ MediaActionButton::MediaActionButton(PressedCallback callback,
+@@ -25,12 +31,15 @@ MediaActionButton::MediaActionButton(Pre
+                                      int icon_size,
+                                      const gfx::VectorIcon& vector_icon,
+                                      gfx::Size button_size,
+-                                     ui::ColorId foreground_color_id,
+-                                     ui::ColorId foreground_disabled_color_id,
++                                     ui::ColorVariant foreground_color,
++                                     ui::ColorVariant foreground_disabled_color,
+                                      ui::ColorId focus_ring_color_id)
+     : ImageButton(std::move(callback)),
++      playback_symbol_animation_(kPlaybackSymbolSwapDuration,
++                                 gfx::LinearAnimation::kDefaultFrameRate,
++                                 this),
+       icon_size_(icon_size),
+-      foreground_disabled_color_id_(foreground_disabled_color_id) {
++      foreground_disabled_color_(foreground_disabled_color) {
+   views::ConfigureVectorImageButton(this);
+ 
+   bool enable_flip_canvas =
+@@ -46,7 +55,7 @@ MediaActionButton::MediaActionButton(Pre
+   SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
+   views::FocusRing::Get(this)->SetColorId(focus_ring_color_id);
+ 
+-  Update(button_id, vector_icon, tooltip_text_id, foreground_color_id);
++  Update(button_id, vector_icon, tooltip_text_id, foreground_color);
+ }
+ 
+ MediaActionButton::~MediaActionButton() = default;
+@@ -54,15 +63,31 @@ MediaActionButton::~MediaActionButton()
+ void MediaActionButton::Update(int button_id,
+                                const gfx::VectorIcon& vector_icon,
+                                int tooltip_text_id,
+-                               ui::ColorId foreground_color_id) {
++                               ui::ColorVariant foreground_color) {
++  const bool animate = animate_playback_symbol_ && GetID() != button_id &&
++                       GetWidget() && IsDrawn() &&
++                       gfx::Animation::ShouldRenderRichAnimation();
++  if (animate) {
++    const bool running = playback_symbol_animation_.is_animating();
++    outgoing_playback_scale_ = running ? GetPlaybackSymbolScale() : 1;
++    if (!running || playback_symbol_animation_.GetCurrentValue() >= 0.5) {
++      outgoing_playback_symbol_ = GetImageToPaint();
++    }
++  }
+   if (button_id != kEmptyMediaActionButtonId) {
+     SetID(button_id);
+   }
+-  foreground_color_id_ = foreground_color_id;
++  foreground_color_ = foreground_color;
+   SetTooltipText(l10n_util::GetStringUTF16(tooltip_text_id));
+-  views::SetImageFromVectorIconWithColor(
+-      this, vector_icon, {foreground_color_id_, foreground_disabled_color_id_},
+-      icon_size_);
++  SetActionIcon(vector_icon);
++  if (animate) {
++    playback_symbol_animation_.Stop();
++    playback_symbol_animation_.Start();
++  } else if (animate_playback_symbol_ &&
++             !gfx::Animation::ShouldRenderRichAnimation()) {
++    playback_symbol_animation_.Stop();
++    outgoing_playback_symbol_ = {};
++  }
+ }
+ 
+ void MediaActionButton::UpdateText(int tooltip_text_id) {
+@@ -70,9 +95,74 @@ void MediaActionButton::UpdateText(int t
+ }
+ 
+ void MediaActionButton::UpdateIcon(const gfx::VectorIcon& vector_icon) {
+-  views::SetImageFromVectorIconWithColor(
+-      this, vector_icon, {foreground_color_id_, foreground_disabled_color_id_},
+-      icon_size_);
++  SetActionIcon(vector_icon);
++}
++
++void MediaActionButton::EnablePlaybackSymbolTransition() {
++  animate_playback_symbol_ = true;
++}
++
++void MediaActionButton::PaintButtonContents(gfx::Canvas* canvas) {
++  if (!playback_symbol_animation_.is_animating()) {
++    ImageButton::PaintButtonContents(canvas);
++    return;
++  }
++  const auto image = playback_symbol_animation_.GetCurrentValue() < 0.5
++                         ? outgoing_playback_symbol_
++                         : GetImageToPaint();
++  const float scale = GetPlaybackSymbolScale();
++  if (image.isNull() || scale <= 0) {
++    return;
++  }
++  gfx::ScopedCanvas scoped(canvas);
++  const gfx::Point center = GetContentsBounds().CenterPoint();
++  canvas->Translate(center.OffsetFromOrigin());
++  canvas->Scale(scale, scale);
++  canvas->DrawImageInt(image, -image.width() / 2, -image.height() / 2);
++}
++
++void MediaActionButton::AnimationProgressed(const gfx::Animation* animation) {
++  if (animation == &playback_symbol_animation_) {
++    SchedulePaint();
++    return;
++  }
++  ImageButton::AnimationProgressed(animation);
++}
++
++void MediaActionButton::AnimationEnded(const gfx::Animation* animation) {
++  if (animation == &playback_symbol_animation_) {
++    outgoing_playback_symbol_ = {};
++    SchedulePaint();
++    return;
++  }
++  ImageButton::AnimationEnded(animation);
++}
++
++double MediaActionButton::GetPlaybackSymbolScale() const {
++  // Core Animation's ease-in/ease-out curve, used by PiP for both halves.
++  static const gfx::CubicBezier ease(0.42, 0, 0.58, 1);
++  const double progress = playback_symbol_animation_.GetCurrentValue();
++  return progress < 0.5
++             ? outgoing_playback_scale_ * (1 - ease.Solve(progress * 2))
++             : ease.Solve(progress * 2 - 1);
++}
++
++void MediaActionButton::SetActionIcon(const gfx::VectorIcon& vector_icon) {
++  if (foreground_color_.IsLogical()) {
++    views::SetImageFromVectorIconWithColor(
++        this, vector_icon, {foreground_color_, foreground_disabled_color_},
++        icon_size_);
++    return;
++  }
++
++  const auto image =
++      ui::ImageModel::FromVectorIcon(vector_icon, foreground_color_, icon_size_);
++  SetImageModel(STATE_NORMAL, image);
++  SetImageModel(STATE_HOVERED, image);
++  SetImageModel(STATE_PRESSED, image);
++  SetImageModel(STATE_DISABLED, ui::ImageModel::FromVectorIcon(
++                                    vector_icon, foreground_disabled_color_,
++                                    icon_size_));
+ }
+ 
+ BEGIN_METADATA(MediaActionButton)
+--- a/components/global_media_controls/public/views/media_action_button.h
++++ b/components/global_media_controls/public/views/media_action_button.h
+@@ -5,6 +5,8 @@
+ #ifndef COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_ACTION_BUTTON_H_
+ #define COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_ACTION_BUTTON_H_
+ 
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+ namespace global_media_controls {
+@@ -26,8 +28,8 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+                     int icon_size,
+                     const gfx::VectorIcon& vector_icon,
+                     gfx::Size button_size,
+-                    ui::ColorId foreground_color_id,
+-                    ui::ColorId foreground_disabled_color_id,
++                    ui::ColorVariant foreground_color,
++                    ui::ColorVariant foreground_disabled_color,
+                     ui::ColorId focus_ring_color_id);
+   MediaActionButton(const MediaActionButton&) = delete;
+   MediaActionButton& operator=(const MediaActionButton&) = delete;
+@@ -37,7 +39,7 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   void Update(int button_id,
+               const gfx::VectorIcon& vector_icon,
+               int tooltip_text_id,
+-              ui::ColorId foreground_color_id);
++              ui::ColorVariant foreground_color);
+ 
+   // Update the button tooltip text.
+   void UpdateText(int tooltip_text_id);
+@@ -45,10 +47,26 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // Update the button icon.
+   void UpdateIcon(const gfx::VectorIcon& vector_icon);
+ 
++  // Animate Play/Pause glyph changes while keeping the button and focus in place.
++  void EnablePlaybackSymbolTransition();
++
++ protected:
++  void PaintButtonContents(gfx::Canvas* canvas) override;
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
+  private:
++  void SetActionIcon(const gfx::VectorIcon& vector_icon);
++  double GetPlaybackSymbolScale() const;
++
++  bool animate_playback_symbol_ = false;
++  gfx::ImageSkia outgoing_playback_symbol_;
++  double outgoing_playback_scale_ = 1;
++  gfx::LinearAnimation playback_symbol_animation_;
++
+   const int icon_size_;
+-  ui::ColorId foreground_color_id_;
+-  const ui::ColorId foreground_disabled_color_id_;
++  ui::ColorVariant foreground_color_;
++  const ui::ColorVariant foreground_disabled_color_;
+ };
+ 
+ }  // namespace global_media_controls
+--- a/components/global_media_controls/public/views/media_item_ui_list_view.cc
++++ b/components/global_media_controls/public/views/media_item_ui_list_view.cc
+@@ -9,6 +9,7 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/scrollbar/overlay_scroll_bar.h"
++#include "ui/views/controls/separator.h"
+ #include "ui/views/layout/box_layout.h"
+ 
+ namespace global_media_controls {
+@@ -83,6 +84,12 @@ void MediaItemUIListView::ShowUpdatedIte
+   CHECK(!updated_items_.contains(id));
+   CHECK(item.get());
+ 
++  if (use_updated_item_separators_ && !updated_items_.empty()) {
++    auto* separator =
++        contents()->AddChildView(std::make_unique<views::Separator>());
++    separator->SetOrientation(views::Separator::Orientation::kHorizontal);
++    separator->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 6)));
++  }
+   updated_items_[id] = contents()->AddChildView(std::move(item));
+ 
+   contents()->InvalidateLayout();
+@@ -94,6 +101,10 @@ void MediaItemUIListView::HideUpdatedIte
+     return;
+   }
+ 
++  if (use_updated_item_separators_ && updated_items_.size() > 1) {
++    const size_t index = contents()->GetIndexOf(updated_items_[id]).value();
++    contents()->RemoveChildViewT(contents()->children()[index ? index - 1 : 1]);
++  }
+   contents()->RemoveChildViewT(updated_items_[id]);
+   updated_items_.erase(id);
+ 
+@@ -106,6 +117,11 @@ MediaItemUIUpdatedView* MediaItemUIListV
+   return updated_items_[id];
+ }
+ 
++void MediaItemUIListView::UseUpdatedItemSeparators() {
++  CHECK(empty());
++  use_updated_item_separators_ = true;
++}
++
+ base::WeakPtr<MediaItemUIListView> MediaItemUIListView::GetWeakPtr() {
+   return weak_factory_.GetWeakPtr();
+ }
+--- a/components/global_media_controls/public/views/media_item_ui_list_view.h
++++ b/components/global_media_controls/public/views/media_item_ui_list_view.h
+@@ -52,6 +52,10 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // Gets the given MediaItemUIUpdatedView from the list.
+   MediaItemUIUpdatedView* GetUpdatedItem(const std::string& id);
+ 
++  // Use hairline separators between sessions in the toolbar popover. Call
++  // this before adding items.
++  void UseUpdatedItemSeparators();
++
+   bool empty() { return items_.empty() && updated_items_.empty(); }
+ 
+   base::WeakPtr<MediaItemUIListView> GetWeakPtr();
+@@ -73,6 +77,8 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   std::map<const std::string, raw_ptr<MediaItemUIUpdatedView, CtnExperimental>>
+       updated_items_;
+ 
++  bool use_updated_item_separators_ = false;
++
+   base::WeakPtrFactory<MediaItemUIListView> weak_factory_{this};
+ };
+ 
+--- a/components/global_media_controls/public/views/media_item_ui_updated_view.cc
++++ b/components/global_media_controls/public/views/media_item_ui_updated_view.cc
+@@ -19,6 +19,7 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/background.h"
+@@ -35,6 +36,12 @@ using media_session::mojom::MediaSession
+ namespace {
+ 
+ constexpr int kFixedWidth = 400;
++constexpr int kPopoverWidth = 324;
++constexpr int kPopoverControlSize = 28;
++constexpr int kPopoverPlaySize = 40;
++constexpr int kPopoverSecondaryTransportSize = 28;
++constexpr int kPopoverSecondarySymbolSize = 14;
++constexpr gfx::Size kPopoverArtworkSize(52, 52);
+ 
+ constexpr gfx::Insets kBackgroundInsets = gfx::Insets::VH(16, 12);
+ constexpr gfx::Insets kArtworkRowInsets = gfx::Insets::TLBR(0, 4, 0, 0);
+@@ -78,15 +85,23 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+     base::WeakPtr<media_message_center::MediaNotificationItem> item,
+     media_message_center::MediaColorTheme media_color_theme,
+     std::unique_ptr<MediaItemUIDeviceSelector> device_selector_view,
+-    std::unique_ptr<MediaItemUIFooter> footer_view)
+-    : id_(id), item_(std::move(item)), media_color_theme_(media_color_theme) {
++    std::unique_ptr<MediaItemUIFooter> footer_view,
++    std::optional<PopoverColors> popover_colors)
++    : popover_colors_(popover_colors),
++      id_(id),
++      item_(std::move(item)),
++      media_color_theme_(media_color_theme) {
+   CHECK(item_);
+ 
+-  SetBackground(views::CreateRoundedRectBackground(
+-      media_color_theme_.background_color_id, kBackgroundCornerRadius));
++  const bool popover = popover_colors_.has_value();
++  if (!popover) {
++    SetBackground(views::CreateRoundedRectBackground(
++        media_color_theme_.background_color_id, kBackgroundCornerRadius));
++  }
+   SetLayoutManager(std::make_unique<views::BoxLayout>(
+-      views::BoxLayout::Orientation::kVertical, kBackgroundInsets,
+-      kBackgroundSeparator));
++      views::BoxLayout::Orientation::kVertical,
++      popover ? gfx::Insets::VH(6, 6) : kBackgroundInsets,
++      popover ? 8 : kBackgroundSeparator));
+ 
+   views::FocusRing::Install(this);
+   views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
+@@ -98,14 +113,21 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+   // |artwork_row| holds everything above the |progress_row|, starting with the
+   // media artwork along with some media information and media buttons.
+   auto* artwork_row = AddChildView(std::make_unique<views::BoxLayoutView>());
+-  artwork_row->SetInsideBorderInsets(kArtworkRowInsets);
+-  artwork_row->SetBetweenChildSpacing(kArtworkRowSeparator);
++  artwork_row->SetInsideBorderInsets(popover ? gfx::Insets()
++                                             : kArtworkRowInsets);
++  artwork_row->SetBetweenChildSpacing(popover ? 10 : kArtworkRowSeparator);
++  if (popover) {
++    popover_header_ = artwork_row;
++    artwork_row->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStart);
++  }
+ 
+   artwork_view_ =
+       artwork_row->AddChildView(std::make_unique<views::ImageView>());
+-  artwork_view_->SetPreferredSize(kArtworkSize);
++  const gfx::Size artwork_size = popover ? kPopoverArtworkSize : kArtworkSize;
++  artwork_view_->SetPreferredSize(artwork_size);
+   artwork_view_->SetClipPath(SkPath::RRect(
+-      SkRRect::MakeRectXY(RectToSkRect(gfx::Rect(kArtworkSize)),
++      SkRRect::MakeRectXY(RectToSkRect(gfx::Rect(artwork_size)),
+                           kArtworkCornerRadius, kArtworkCornerRadius)));
+   artwork_view_->SetVisible(false);
+ 
+@@ -114,7 +136,7 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+   auto* info_column =
+       artwork_row->AddChildView(std::make_unique<views::BoxLayoutView>());
+   info_column->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-  info_column->SetBetweenChildSpacing(kInfoColumnSeparator);
++  info_column->SetBetweenChildSpacing(popover ? 3 : kInfoColumnSeparator);
+   artwork_row->SetFlexForView(info_column, 1);
+ 
+   // |source_row| inside |info_column| holds the media favicon view, media
+@@ -147,48 +169,60 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+   source_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+   source_label_->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
+   source_label_->SetElideBehavior(gfx::ELIDE_HEAD);
+-  source_label_->SetEnabledColor(
+-      media_color_theme_.secondary_foreground_color_id);
++  source_label_->SetEnabledColor(PopoverColor(
++      media_color_theme_.secondary_foreground_color_id,
++      &PopoverColors::secondary_label));
+   favicon_source->SetFlexForView(source_label_, 1);
+ 
+-  // Create the save video frame button.
+-  save_video_frame_button_ = CreateMediaActionButton(
+-      source_row, static_cast<int>(MediaSessionAction::kSaveVideoFrame),
+-      vector_icons::kVideoFrameSaveIcon,
+-      IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_SAVE_VIDEO_FRAME);
++  views::View* accessory_row = source_row;
++  if (popover) {
++    auto* accessories =
++        artwork_row->AddChildView(std::make_unique<views::BoxLayoutView>());
++    accessory_row = accessories;
++  }
++
++  if (!popover) {
++    save_video_frame_button_ = CreateMediaActionButton(
++        accessory_row, static_cast<int>(MediaSessionAction::kSaveVideoFrame),
++        vector_icons::kVideoFrameSaveIcon,
++        IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_SAVE_VIDEO_FRAME);
++  }
+ 
+   // Create the start casting button.
+   start_casting_button_ = CreateMediaActionButton(
+-      source_row, kEmptyMediaActionButtonId,
++      accessory_row, kEmptyMediaActionButtonId,
+       features::IsRoundedIconsEnabled() ? vector_icons::kCastIcon
+                                         : vector_icons::kCastOldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_SHOW_DEVICE_LIST);
+   start_casting_button_->SetVisible(false);
+ 
+-  // Create the picture-in-picture button.
+-  picture_in_picture_button_ = CreateMediaActionButton(
+-      source_row, static_cast<int>(MediaSessionAction::kEnterPictureInPicture),
+-      features::IsRoundedIconsEnabled()
+-          ? vector_icons::kPictureInPictureAltIcon
+-          : vector_icons::kPictureInPictureAltOldIcon,
+-      IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_ENTER_PIP);
++  if (!popover) {
++    picture_in_picture_button_ = CreateMediaActionButton(
++        accessory_row, static_cast<int>(MediaSessionAction::kEnterPictureInPicture),
++        features::IsRoundedIconsEnabled()
++            ? vector_icons::kPictureInPictureAltIcon
++            : vector_icons::kPictureInPictureAltOldIcon,
++        IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_ENTER_PIP);
++  }
+ 
+   // Create the casting indicator view which is visible when footer view is
+   // shown.
+   casting_indicator_view_ =
+-      source_row->AddChildView(std::make_unique<views::ImageView>());
++      accessory_row->AddChildView(std::make_unique<views::ImageView>());
+   casting_indicator_view_->SetPreferredSize(kMediaActionButtonSize);
+   casting_indicator_view_->SetImage(ui::ImageModel::FromVectorIcon(
+       features::IsRoundedIconsEnabled() ? vector_icons::kCastIcon
+                                         : vector_icons::kCastOldIcon,
+-      media_color_theme_.device_selector_foreground_color_id,
+-      kMediaActionButtonIconSize));
++      PopoverColor(media_color_theme_.device_selector_foreground_color_id,
++                   &PopoverColors::label),
++      popover ? 16 : kMediaActionButtonIconSize));
+ 
+   // |metadata_row| inside |info_column| holds the |metadata_column| and
+   // |play_pause_button_container|.
+   auto* metadata_row =
+       info_column->AddChildView(std::make_unique<views::BoxLayoutView>());
+-  metadata_row->SetInsideBorderInsets(kMetadataRowInsets);
++  metadata_row->SetInsideBorderInsets(popover ? gfx::Insets()
++                                              : kMetadataRowInsets);
+   metadata_row->SetBetweenChildSpacing(kMetadataRowSeparator);
+   metadata_row->SetCrossAxisAlignment(
+       views::BoxLayout::CrossAxisAlignment::kEnd);
+@@ -196,7 +230,8 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+   auto* metadata_column =
+       metadata_row->AddChildView(std::make_unique<views::BoxLayoutView>());
+   metadata_column->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-  metadata_column->SetBetweenChildSpacing(kMetadataColumnSeparator);
++  metadata_column->SetBetweenChildSpacing(popover ? 1
++                                                  : kMetadataColumnSeparator);
+   metadata_row->SetFlexForView(metadata_column, 1);
+ 
+   // |metadata_column| inside |metadata_row| holds the media title label and
+@@ -206,96 +241,133 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+       views::style::STYLE_BODY_2_BOLD));
+   title_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+   title_label_->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
+-  title_label_->SetEnabledColor(media_color_theme_.primary_foreground_color_id);
++  title_label_->SetEnabledColor(PopoverColor(
++      media_color_theme_.primary_foreground_color_id, &PopoverColors::label));
+ 
+   artist_label_ = metadata_column->AddChildView(std::make_unique<views::Label>(
+       std::u16string(), views::style::CONTEXT_LABEL,
+-      views::style::STYLE_BODY_2));
++      popover ? views::style::STYLE_BODY_5 : views::style::STYLE_BODY_2));
+   artist_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+   artist_label_->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
+-  artist_label_->SetEnabledColor(
+-      media_color_theme_.primary_foreground_color_id);
+-
+-  // |play_pause_button_container| inside |metadata_row| holds the play pause
+-  // button.
+-  auto* play_pause_button_container =
+-      metadata_row->AddChildView(std::make_unique<views::BoxLayoutView>());
++  artist_label_->SetEnabledColor(PopoverColor(
++      media_color_theme_.primary_foreground_color_id,
++      &PopoverColors::secondary_label));
++
++  views::BoxLayoutView* transport_row = nullptr;
++  views::View* play_pause_button_container = metadata_row;
++  if (popover) {
++    info_column->ReorderChildView(metadata_row, 0);
++    popover_transport_row_ =
++        AddChildView(std::make_unique<views::BoxLayoutView>());
++    transport_row = popover_transport_row_;
++    transport_row->SetMainAxisAlignment(
++        views::BoxLayout::MainAxisAlignment::kCenter);
++    transport_row->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    transport_row->SetBetweenChildSpacing(8);
++    play_pause_button_container = transport_row;
++  } else {
++    play_pause_button_container =
++        metadata_row->AddChildView(std::make_unique<views::BoxLayoutView>());
++  }
+   play_pause_button_ = CreateMediaActionButton(
+       play_pause_button_container, static_cast<int>(MediaSessionAction::kPlay),
+       features::IsRoundedIconsEnabled()
+           ? vector_icons::kPlayArrowFilledFlippableIcon
+           : vector_icons::kPlayArrowOldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_PLAY);
++  if (popover) {
++    play_pause_button_->EnablePlaybackSymbolTransition();
++  }
+   play_pause_button_->SetBackground(views::CreatePillBackground(
+-      media_color_theme_.play_button_container_color_id));
++      PopoverColor(media_color_theme_.play_button_container_color_id,
++                   &PopoverColors::fill)));
+ 
+-  // |progress_row| holds some media action buttons, the progress view and the
+-  // progress timestamp views.
++  // The toolbar popover gives the scrubber and clocks their own row.
+   auto* progress_row = AddChildView(std::make_unique<views::BoxLayoutView>());
++  if (popover) {
++    popover_timeline_row_ = progress_row;
++    progress_row->SetVisible(false);
++    progress_row->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++  } else {
++    transport_row = progress_row;
++  }
+ 
+   // Create the current timestamp label before the progress view.
+   current_timestamp_label_ =
+       progress_row->AddChildView(std::make_unique<views::Label>(
+           std::u16string(), views::style::CONTEXT_LABEL,
+           views::style::STYLE_BODY_5));
+-  current_timestamp_label_->SetEnabledColor(
+-      media_color_theme_.secondary_foreground_color_id);
++  current_timestamp_label_->SetEnabledColor(PopoverColor(
++      media_color_theme_.secondary_foreground_color_id,
++      &PopoverColors::secondary_label));
+ 
+   // Create the previous track button.
+   CreateMediaActionButton(
+-      progress_row, static_cast<int>(MediaSessionAction::kPreviousTrack),
++      transport_row, static_cast<int>(MediaSessionAction::kPreviousTrack),
+       features::IsRoundedIconsEnabled() ? vector_icons::kSkipPreviousIcon
+                                         : vector_icons::kSkipPreviousOldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_PREVIOUS_TRACK);
+ 
+   // Create the replay 10 button.
+   CreateMediaActionButton(
+-      progress_row, static_cast<int>(MediaSessionAction::kSeekBackward),
++      transport_row, static_cast<int>(MediaSessionAction::kSeekBackward),
+       features::IsRoundedIconsEnabled() ? vector_icons::kReplay10Icon
+                                         : vector_icons::kReplay10OldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_REPLAY_10);
+ 
++  if (popover) {
++    transport_row->ReorderChildView(play_pause_button_, 2);
++  }
++
+   // Create the progress view.
+-  progress_view_ =
+-      progress_row->AddChildView(std::make_unique<MediaProgressView>(
+-          /*use_squiggly_line=*/false,
+-          media_color_theme_.playing_progress_foreground_color_id,
+-          media_color_theme_.playing_progress_background_color_id,
+-          media_color_theme_.paused_progress_foreground_color_id,
+-          media_color_theme_.paused_progress_background_color_id,
+-          media_color_theme_.focus_ring_color_id,
+-          base::BindRepeating(
+-              &MediaItemUIUpdatedView::OnProgressDragStateChange,
+-              base::Unretained(this)),
+-          base::BindRepeating(
+-              &MediaItemUIUpdatedView::OnPlaybackStateChangeForProgressDrag,
+-              base::Unretained(this)),
+-          base::BindRepeating(&MediaItemUIUpdatedView::SeekTo,
+-                              base::Unretained(this)),
+-          base::BindRepeating(
+-              &MediaItemUIUpdatedView::OnProgressViewUpdateProgress,
+-              base::Unretained(this))));
++  progress_view_ = progress_row->AddChildView(std::make_unique<MediaProgressView>(
++      /*use_squiggly_line=*/false,
++      PopoverColor(media_color_theme_.playing_progress_foreground_color_id,
++                   &PopoverColors::progress),
++      PopoverColor(media_color_theme_.playing_progress_background_color_id,
++                   &PopoverColors::track),
++      PopoverColor(media_color_theme_.paused_progress_foreground_color_id,
++                   &PopoverColors::progress),
++      PopoverColor(media_color_theme_.paused_progress_background_color_id,
++                   &PopoverColors::track),
++      PopoverColor(media_color_theme_.focus_ring_color_id,
++                   &PopoverColors::focus),
++      base::BindRepeating(&MediaItemUIUpdatedView::OnProgressDragStateChange,
++                          base::Unretained(this)),
++      base::BindRepeating(
++          &MediaItemUIUpdatedView::OnPlaybackStateChangeForProgressDrag,
++          base::Unretained(this)),
++      base::BindRepeating(&MediaItemUIUpdatedView::SeekTo,
++                          base::Unretained(this)),
++      base::BindRepeating(&MediaItemUIUpdatedView::OnProgressViewUpdateProgress,
++                          base::Unretained(this))));
+   progress_row->SetFlexForView(progress_view_, 1);
++  if (popover) {
++    progress_view_->SetRoundThumb(true, /*track_hover_locally=*/true);
++    progress_view_->SetPreferredSize(gfx::Size(0, 18));
++  }
+ 
+-  // Create the live status view besides the progress view while only either
+-  // |progress_view_| or |live_status_view_| will show.
+-  live_status_view_ =
+-      progress_row->AddChildView(std::make_unique<MediaLiveStatusView>(
+-          media_color_theme_.play_button_foreground_color_id,
+-          media_color_theme_.play_button_container_color_id));
+-  progress_row->SetFlexForView(live_status_view_, 1);
+-  live_status_view_->SetVisible(false);
++  if (!popover) {
++    live_status_view_ =
++        progress_row->AddChildView(std::make_unique<MediaLiveStatusView>(
++            media_color_theme_.play_button_foreground_color_id,
++            media_color_theme_.play_button_container_color_id));
++    progress_row->SetFlexForView(live_status_view_, 1);
++    live_status_view_->SetVisible(false);
++  }
+ 
+   // Create the forward 10 button.
+   CreateMediaActionButton(
+-      progress_row, static_cast<int>(MediaSessionAction::kSeekForward),
++      transport_row, static_cast<int>(MediaSessionAction::kSeekForward),
+       features::IsRoundedIconsEnabled() ? vector_icons::kForward10Icon
+                                         : vector_icons::kForward10OldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_FORWARD_10);
+ 
+   // Create the next track button.
+   CreateMediaActionButton(
+-      progress_row, static_cast<int>(MediaSessionAction::kNextTrack),
++      transport_row, static_cast<int>(MediaSessionAction::kNextTrack),
+       features::IsRoundedIconsEnabled() ? vector_icons::kSkipNextIcon
+                                         : vector_icons::kSkipNextOldIcon,
+       IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_NEXT_TRACK);
+@@ -305,8 +377,9 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+       progress_row->AddChildView(std::make_unique<views::Label>(
+           std::u16string(), views::style::CONTEXT_LABEL,
+           views::style::STYLE_BODY_5));
+-  duration_timestamp_label_->SetEnabledColor(
+-      media_color_theme_.secondary_foreground_color_id);
++  duration_timestamp_label_->SetEnabledColor(PopoverColor(
++      media_color_theme_.secondary_foreground_color_id,
++      &PopoverColors::secondary_label));
+ 
+   // Add the device selector view below the |progress_row| if there is one.
+   UpdateDeviceSelectorView(std::move(device_selector_view));
+@@ -318,11 +391,22 @@ MediaItemUIUpdatedView::MediaItemUIUpdat
+ 
+   // Set the timestamp labels to use fixed width so that they can replace the
+   // media action buttons without changing the progress view's position.
+-  int timestamp_label_width = kMediaActionButtonSize.width() * 2;
+-  current_timestamp_label_->SetMultiLine(true);
+-  current_timestamp_label_->SizeToFit(timestamp_label_width);
+-  duration_timestamp_label_->SetMultiLine(true);
+-  duration_timestamp_label_->SizeToFit(timestamp_label_width);
++  if (popover) {
++    current_timestamp_label_->SetTabularNumbers(true);
++    duration_timestamp_label_->SetTabularNumbers(true);
++    current_timestamp_label_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    duration_timestamp_label_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    current_timestamp_label_->SetDirectionalityMode(
++        gfx::DIRECTIONALITY_FORCE_LTR);
++    duration_timestamp_label_->SetDirectionalityMode(
++        gfx::DIRECTIONALITY_FORCE_LTR);
++  } else {
++    int timestamp_label_width = kMediaActionButtonSize.width() * 2;
++    current_timestamp_label_->SetMultiLine(true);
++    current_timestamp_label_->SizeToFit(timestamp_label_width);
++    duration_timestamp_label_->SetMultiLine(true);
++    duration_timestamp_label_->SizeToFit(timestamp_label_width);
++  }
+ 
+   // Set the timestamp labels to be hidden initially.
+   UpdateTimestampLabelsVisibility();
+@@ -353,8 +437,11 @@ MediaItemUIUpdatedView::~MediaItemUIUpda
+ 
+ gfx::Size MediaItemUIUpdatedView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+-  auto size = GetLayoutManager()->GetPreferredSize(this, {kFixedWidth, {}});
+-  return gfx::Size(kFixedWidth, size.height());
++  const int width = popover_colors_.has_value()
++                        ? kPopoverWidth
++                        : kFixedWidth;
++  auto size = GetLayoutManager()->GetPreferredSize(this, {width, {}});
++  return gfx::Size(width, size.height());
+ }
+ 
+ void MediaItemUIUpdatedView::AddedToWidget() {
+@@ -414,9 +501,11 @@ void MediaItemUIUpdatedView::UpdateWithM
+         features::IsRoundedIconsEnabled() ? vector_icons::kPauseFilledIcon
+                                           : vector_icons::kPauseOldIcon,
+         IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_PAUSE,
+-        media_color_theme_.pause_button_foreground_color_id);
++        PopoverColor(media_color_theme_.pause_button_foreground_color_id,
++                     &PopoverColors::label));
+     play_pause_button_->SetBackground(views::CreatePillBackground(
+-        media_color_theme_.pause_button_container_color_id));
++        PopoverColor(media_color_theme_.pause_button_container_color_id,
++                   &PopoverColors::fill)));
+   } else {
+     play_pause_button_->Update(
+         static_cast<int>(MediaSessionAction::kPlay),
+@@ -424,30 +513,36 @@ void MediaItemUIUpdatedView::UpdateWithM
+             ? vector_icons::kPlayArrowFilledFlippableIcon
+             : vector_icons::kPlayArrowOldIcon,
+         IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_PLAY,
+-        media_color_theme_.play_button_foreground_color_id);
++        PopoverColor(media_color_theme_.play_button_foreground_color_id,
++                     &PopoverColors::label));
+     play_pause_button_->SetBackground(views::CreatePillBackground(
+-        media_color_theme_.play_button_container_color_id));
++        PopoverColor(media_color_theme_.play_button_container_color_id,
++                   &PopoverColors::fill)));
+   }
+ 
+-  in_picture_in_picture_ =
+-      session_info &&
+-      session_info->picture_in_picture_state ==
+-          media_session::mojom::MediaPictureInPictureState::kInPictureInPicture;
+-  if (in_picture_in_picture_) {
+-    picture_in_picture_button_->Update(
+-        static_cast<int>(MediaSessionAction::kExitPictureInPicture),
+-        features::IsRoundedIconsEnabled() ? vector_icons::kPipExitIcon
+-                                          : vector_icons::kPipExitOldIcon,
+-        IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_EXIT_PIP,
+-        media_color_theme_.secondary_foreground_color_id);
+-  } else {
+-    picture_in_picture_button_->Update(
+-        static_cast<int>(MediaSessionAction::kEnterPictureInPicture),
+-        features::IsRoundedIconsEnabled()
+-            ? vector_icons::kPictureInPictureAltIcon
+-            : vector_icons::kPictureInPictureAltOldIcon,
+-        IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_ENTER_PIP,
+-        media_color_theme_.secondary_foreground_color_id);
++  if (picture_in_picture_button_) {
++    in_picture_in_picture_ =
++        session_info &&
++        session_info->picture_in_picture_state ==
++            media_session::mojom::MediaPictureInPictureState::kInPictureInPicture;
++    if (in_picture_in_picture_) {
++      picture_in_picture_button_->Update(
++          static_cast<int>(MediaSessionAction::kExitPictureInPicture),
++          features::IsRoundedIconsEnabled() ? vector_icons::kPipExitIcon
++                                            : vector_icons::kPipExitOldIcon,
++          IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_EXIT_PIP,
++          PopoverColor(media_color_theme_.secondary_foreground_color_id,
++                       &PopoverColors::label));
++    } else {
++      picture_in_picture_button_->Update(
++          static_cast<int>(MediaSessionAction::kEnterPictureInPicture),
++          features::IsRoundedIconsEnabled()
++              ? vector_icons::kPictureInPictureAltIcon
++              : vector_icons::kPictureInPictureAltOldIcon,
++          IDS_MEDIA_MESSAGE_CENTER_MEDIA_NOTIFICATION_ACTION_ENTER_PIP,
++          PopoverColor(media_color_theme_.secondary_foreground_color_id,
++                       &PopoverColors::label));
++    }
+   }
+ 
+   UpdateMediaActionButtonsVisibility();
+@@ -458,6 +553,10 @@ void MediaItemUIUpdatedView::UpdateWithM
+   source_label_->SetText(metadata.source_title);
+   title_label_->SetText(metadata.title);
+   artist_label_->SetText(metadata.artist);
++  if (popover_colors_.has_value()) {
++    artist_label_->SetVisible(!metadata.artist.empty());
++    source_label_->parent()->SetVisible(!metadata.source_title.empty());
++  }
+   for (auto& observer : observers_) {
+     observer.OnMediaItemUIMetadataChanged();
+   }
+@@ -476,14 +575,40 @@ void MediaItemUIUpdatedView::UpdateWithM
+     const media_session::MediaPosition& position) {
+   position_ = position;
+   progress_view_->UpdateProgress(position);
+-  duration_timestamp_label_->SetText(GetFormattedDuration(position.duration()));
++  const auto duration = GetFormattedDuration(position.duration());
++  duration_timestamp_label_->SetText(duration);
+ 
+   // Show either the live status view or the progress view based on whether the
+   // media is live. The media action buttons in the progress row may also change
+   // their visibility.
+   is_live_ = position.duration().is_max();
+-  live_status_view_->SetVisible(is_live_);
++  if (live_status_view_) {
++    live_status_view_->SetVisible(is_live_);
++  }
+   progress_view_->SetVisible(!is_live_);
++  if (popover_timeline_row_) {
++    const bool show_progress = !is_live_ && position.duration().is_positive();
++    // Hold both columns steady as the time changes, including transitions
++    // from minutes to hours in the elapsed clock.
++    if (show_progress) {
++      const int clock_width =
++          current_timestamp_label_->GetUnelidedTextWidth(duration);
++      const gfx::Size clock_size(
++          clock_width + 2,
++          current_timestamp_label_->GetPreferredSize().height());
++      current_timestamp_label_->SetPreferredSize(clock_size);
++      duration_timestamp_label_->SetPreferredSize(clock_size);
++    }
++    const bool visibility_changed =
++        popover_timeline_row_->GetVisible() != show_progress;
++    popover_timeline_row_->SetVisible(show_progress);
++    UpdateTimestampLabelsVisibility();
++    if (visibility_changed) {
++      for (auto& observer : observers_) {
++        observer.OnMediaItemUISizeChanged();
++      }
++    }
++  }
+   UpdateMediaActionButtonsVisibility();
+ }
+ 
+@@ -494,10 +619,17 @@ void MediaItemUIUpdatedView::UpdateWithM
+     artwork_view_->SetVisible(false);
+   } else {
+     artwork_view_->SetVisible(true);
+-    artwork_view_->SetImageSize(
+-        ScaleImageSizeToFitView(image.size(), kArtworkSize));
++    artwork_view_->SetImageSize(ScaleImageSizeToFitView(
++        image.size(), popover_colors_.has_value()
++                          ? kPopoverArtworkSize
++                          : kArtworkSize));
+     artwork_view_->SetImage(ui::ImageModel::FromImageSkia(image));
+   }
++  if (popover_colors_.has_value()) {
++    for (auto& observer : observers_) {
++      observer.OnMediaItemUISizeChanged();
++    }
++  }
+ }
+ 
+ void MediaItemUIUpdatedView::UpdateWithFavicon(const gfx::ImageSkia& icon) {
+@@ -505,7 +637,9 @@ void MediaItemUIUpdatedView::UpdateWithF
+     favicon_view_->SetImage(ui::ImageModel::FromVectorIcon(
+         features::IsRoundedIconsEnabled() ? vector_icons::kGlobeIcon
+                                           : vector_icons::kGlobeOldIcon,
+-        media_color_theme_.primary_foreground_color_id, kFaviconSize.width()));
++        PopoverColor(media_color_theme_.primary_foreground_color_id,
++                     &PopoverColors::secondary_label),
++        kFaviconSize.width()));
+   } else {
+     favicon_view_->SetImageSize(
+         ScaleImageSizeToFitView(icon.size(), kFaviconSize));
+@@ -583,18 +717,38 @@ MediaActionButton* MediaItemUIUpdatedVie
+     int button_id,
+     const gfx::VectorIcon& vector_icon,
+     int tooltip_text_id) {
++  const bool play = button_id == static_cast<int>(MediaSessionAction::kPlay);
++  const bool popover = popover_colors_.has_value();
++  const bool secondary_transport = popover && std::ranges::contains(
++      kProgressRowMediaActions, static_cast<MediaSessionAction>(button_id));
++  int icon_size = play ? kPlayPauseButtonIconSize : kMediaActionButtonIconSize;
++  int target_size = play ? kPlayPauseButtonSize.width()
++                         : kMediaActionButtonSize.width();
++  if (popover) {
++    target_size = play ? kPopoverPlaySize
++                       : secondary_transport ? kPopoverSecondaryTransportSize
++                                             : kPopoverControlSize;
++    // The native renderer uses a two-point margin for optical alignment.
++    if (play) {
++      icon_size = target_size / 2 + 4;
++    } else if (secondary_transport) {
++      icon_size = kPopoverSecondarySymbolSize + 4;
++    } else {
++      icon_size = 16;
++    }
++  }
+   auto button = std::make_unique<MediaActionButton>(
+       views::Button::PressedCallback(), button_id, tooltip_text_id,
+-      (button_id == static_cast<int>(MediaSessionAction::kPlay)
+-           ? kPlayPauseButtonIconSize
+-           : kMediaActionButtonIconSize),
+-      vector_icon,
+-      (button_id == static_cast<int>(MediaSessionAction::kPlay)
+-           ? kPlayPauseButtonSize
+-           : kMediaActionButtonSize),
+-      media_color_theme_.secondary_foreground_color_id,
+-      media_color_theme_.paused_progress_foreground_color_id,
++      icon_size, vector_icon,
++      gfx::Size(target_size, target_size),
++      PopoverColor(media_color_theme_.secondary_foreground_color_id,
++                   &PopoverColors::label),
++      PopoverColor(media_color_theme_.paused_progress_foreground_color_id,
++                   &PopoverColors::disabled_label),
+       media_color_theme_.focus_ring_color_id);
++  if (secondary_transport) {
++    button->SetBackground(views::CreatePillBackground(popover_colors_->fill));
++  }
+   auto* button_ptr = parent->AddChildView(std::move(button));
+ 
+   if (button_id != kEmptyMediaActionButtonId) {
+@@ -683,7 +837,7 @@ void MediaItemUIUpdatedView::UpdateMedia
+                 static_cast<MediaSessionAction>(button->GetID()))) {
+           should_show = false;
+         }
+-      } else {
++      } else if (!popover_colors_) {
+         // For non-live media, the progress row buttons should always be visible
+         // when the user is not dragging the progress view. They should be
+         // disabled if their media actions are not supported.
+@@ -698,14 +852,47 @@ void MediaItemUIUpdatedView::UpdateMedia
+     }
+   }
+ 
++  if (popover_transport_row_) {
++    UpdatePopoverTransportLayout();
++  }
+   if (should_invalidate_layout) {
+     InvalidateLayout();
+   }
+ }
+ 
++void MediaItemUIUpdatedView::UpdatePopoverTransportLayout() {
++  const bool has_secondary_controls = std::ranges::any_of(
++      popover_transport_row_->children(), [this](const views::View* child) {
++        return child != play_pause_button_ && child->GetVisible();
++      });
++  const bool inline_playback =
++      !has_secondary_controls && play_pause_button_->GetVisible();
++  views::BoxLayoutView* destination =
++      inline_playback ? popover_header_.get() : popover_transport_row_.get();
++
++  // Maintain a single button and focus target when available actions change.
++  const bool restore_focus = play_pause_button_->HasFocus();
++  if (play_pause_button_->parent() != destination) {
++    destination->AddChildViewAt(
++        play_pause_button_.get(),
++        inline_playback ? destination->children().size() : 2);
++  }
++  popover_transport_row_->SetVisible(has_secondary_controls);
++  popover_header_->SetCrossAxisAlignment(
++      inline_playback ? views::BoxLayout::CrossAxisAlignment::kCenter
++                      : views::BoxLayout::CrossAxisAlignment::kStart);
++  if (restore_focus && !play_pause_button_->HasFocus() &&
++      play_pause_button_->IsDrawn()) {
++    play_pause_button_->RequestFocus();
++  }
++}
++
+ void MediaItemUIUpdatedView::UpdateTimestampLabelsVisibility() {
+-  current_timestamp_label_->SetVisible(drag_state_ == DragState::kDragStarted);
+-  duration_timestamp_label_->SetVisible(drag_state_ == DragState::kDragStarted);
++  const bool show = popover_timeline_row_
++                        ? popover_timeline_row_->GetVisible()
++                        : drag_state_ == DragState::kDragStarted;
++  current_timestamp_label_->SetVisible(show);
++  duration_timestamp_label_->SetVisible(show);
+ }
+ 
+ void MediaItemUIUpdatedView::OnProgressDragStateChange(DragState drag_state) {
+@@ -864,6 +1051,12 @@ MediaItemUIFooter* MediaItemUIUpdatedVie
+   return footer_view_;
+ }
+ 
++ui::ColorVariant MediaItemUIUpdatedView::PopoverColor(
++    ui::ColorId fallback, SkColor PopoverColors::* role) const {
++  return popover_colors_ ? ui::ColorVariant((*popover_colors_).*role)
++                         : ui::ColorVariant(fallback);
++}
++
+ BEGIN_METADATA(MediaItemUIUpdatedView)
+ END_METADATA
+ 
+--- a/components/global_media_controls/public/views/media_item_ui_updated_view.h
++++ b/components/global_media_controls/public/views/media_item_ui_updated_view.h
+@@ -22,6 +22,7 @@ namespace media_message_center {
+ class MediaNotificationItem;
+ }  // namespace media_message_center
+ namespace views {
++class BoxLayoutView;
+ class Button;
+ class ImageView;
+ class Label;
+@@ -67,12 +68,24 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   METADATA_HEADER(MediaItemUIUpdatedView, views::View)
+ 
+  public:
++  // Native semantic colors resolved by the toolbar popover's presenter.
++  struct PopoverColors {
++    SkColor label;
++    SkColor secondary_label;
++    SkColor disabled_label;
++    SkColor fill;
++    SkColor progress;
++    SkColor track;
++    SkColor focus;
++  };
++
+   MediaItemUIUpdatedView(
+       const std::string& id,
+       base::WeakPtr<media_message_center::MediaNotificationItem> item,
+       media_message_center::MediaColorTheme media_color_theme,
+       std::unique_ptr<MediaItemUIDeviceSelector> device_selector_view,
+-      std::unique_ptr<MediaItemUIFooter> footer_view);
++      std::unique_ptr<MediaItemUIFooter> footer_view,
++      std::optional<PopoverColors> popover_colors = std::nullopt);
+   MediaItemUIUpdatedView(const MediaItemUIUpdatedView&) = delete;
+   MediaItemUIUpdatedView& operator=(const MediaItemUIUpdatedView&) = delete;
+   ~MediaItemUIUpdatedView() override;
+@@ -153,6 +166,7 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // Update the visibility of media action buttons based on which media session
+   // actions are enabled.
+   void UpdateMediaActionButtonsVisibility();
++  void UpdatePopoverTransportLayout();
+ 
+   // Update the visibility of timestamp labels. They are visible only when the
+   // user is dragging the progress view.
+@@ -183,6 +197,8 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   void UpdateCastingState();
+ 
+   void UpdateAccessibleName();
++  ui::ColorVariant PopoverColor(ui::ColorId fallback,
++                                SkColor PopoverColors::* role) const;
+ 
+   // Whether the media is currently in picture-in-picture.
+   bool in_picture_in_picture_ = false;
+@@ -218,6 +234,9 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   raw_ptr<views::Label> current_timestamp_label_ = nullptr;
+   raw_ptr<views::Label> duration_timestamp_label_ = nullptr;
+ 
++  raw_ptr<views::BoxLayoutView> popover_header_ = nullptr;
++  raw_ptr<views::BoxLayoutView> popover_transport_row_ = nullptr;
++  raw_ptr<views::View> popover_timeline_row_ = nullptr;
+   raw_ptr<MediaProgressView> progress_view_ = nullptr;
+   raw_ptr<MediaLiveStatusView> live_status_view_ = nullptr;
+   std::vector<raw_ptr<MediaActionButton>> media_action_buttons_;
+@@ -227,6 +246,7 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   raw_ptr<MediaActionButton> play_pause_button_ = nullptr;
+ 
+   // Init parameters.
++  const std::optional<PopoverColors> popover_colors_;
+   const std::string id_;
+   base::WeakPtr<media_message_center::MediaNotificationItem> item_;
+   media_message_center::MediaColorTheme media_color_theme_;
