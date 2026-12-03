@@ -1,0 +1,194 @@
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -1671,14 +1671,16 @@ void VideoOverlayWindowViews::SetUpViews
+                                                   views::style::STYLE_BODY_4);
+   timestamp->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
+   timestamp->SetBackgroundColor(SK_ColorTRANSPARENT);
+-  timestamp->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  timestamp->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+ #if BUILDFLAG(IS_MAC)
+   progress_view->SetRoundThumb(true);
++  timestamp->SetTabularNumbers(true);
+   timestamp->SetDirectionalityMode(gfx::DIRECTIONALITY_FORCE_LTR);
+   auto remaining_timestamp = std::make_unique<views::Label>(
+       std::u16string(), views::style::CONTEXT_LABEL, views::style::STYLE_BODY_4);
+   remaining_timestamp->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
+   remaining_timestamp->SetBackgroundColor(SK_ColorTRANSPARENT);
++  remaining_timestamp->SetTabularNumbers(true);
+   remaining_timestamp->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+   remaining_timestamp->SetDirectionalityMode(gfx::DIRECTIONALITY_FORCE_LTR);
+ #endif
+@@ -2277,11 +2279,11 @@ void VideoOverlayWindowViews::LayoutMacP
+         std::max(0, (content_width - kMinScrubberWidth) / 2);
+     const int elapsed_width = std::min(
+         max_clock_width,
+-        gfx::GetStringWidth(duration, timestamp_->font_list()) + kClockPadding);
++        timestamp_->GetUnelidedTextWidth(duration) + kClockPadding);
+     const int remaining_width = std::min(
+         max_clock_width,
+-        gfx::GetStringWidth(base::StrCat({u"−", duration}),
+-                            remaining_timestamp_->font_list()) + kClockPadding);
++        remaining_timestamp_->GetUnelidedTextWidth(
++            base::StrCat({u"−", duration})) + kClockPadding);
+     timestamp_->SetBounds(kPillHorizontalPadding, text_y, elapsed_width,
+                           kTimestampHeight);
+     remaining_timestamp_->SetBounds(
+--- a/ui/gfx/render_text.cc
++++ b/ui/gfx/render_text.cc
+@@ -530,6 +530,7 @@ std::unique_ptr<RenderText> RenderText::
+   // |SetText()| must be called before styles are set.
+   render_text->SetText(text);
+   render_text->SetFontList(font_list_);
++  render_text->SetTabularNumbers(tabular_numbers_);
+   render_text->SetDirectionalityMode(directionality_mode_);
+   render_text->SetCursorEnabled(cursor_enabled_);
+   render_text->set_truncate_length(truncate_length_);
+@@ -596,6 +597,15 @@ void RenderText::SetFontList(const FontL
+   cached_bounds_and_offset_valid_ = false;
+   OnLayoutTextAttributeChanged();
+ }
++
++void RenderText::SetTabularNumbers(bool tabular_numbers) {
++  if (tabular_numbers_ == tabular_numbers) {
++    return;
++  }
++  tabular_numbers_ = tabular_numbers;
++  cached_bounds_and_offset_valid_ = false;
++  OnLayoutTextAttributeChanged();
++}
+ 
+ void RenderText::SetCursorEnabled(bool cursor_enabled) {
+   if (cursor_enabled_ != cursor_enabled) {
+--- a/ui/gfx/render_text.h
++++ b/ui/gfx/render_text.h
+@@ -298,6 +298,10 @@ class COMPONENT_EXPORT(GFX) RenderText {
+   const FontList& font_list() const { return font_list_; }
+   void SetFontList(const FontList& font_list);
+ 
++  // Uses the font's tabular figure variants when available.
++  bool tabular_numbers() const { return tabular_numbers_; }
++  void SetTabularNumbers(bool tabular_numbers);
++
+   bool cursor_enabled() const { return cursor_enabled_; }
+   void SetCursorEnabled(bool cursor_enabled);
+ 
+@@ -1076,6 +1080,8 @@ class COMPONENT_EXPORT(GFX) RenderText {
+   // The minimum height a line should have.
+   int min_line_height_ = 0;
+ 
++  bool tabular_numbers_ = false;
++
+   // Whether the text should be broken into multiple lines. Uses the width of
+   // |display_rect_| as the width cap.
+   bool multiline_ = false;
+--- a/ui/gfx/render_text_harfbuzz.cc
++++ b/ui/gfx/render_text_harfbuzz.cc
+@@ -1359,6 +1359,7 @@ struct ShapeRunWithFontInput {
+                         const TextRunHarfBuzz::FontParams& font_params,
+                         Range full_range,
+                         bool obscured,
++                        bool tabular_numbers,
+                         float glyph_width_for_test,
+                         int obscured_glyph_spacing,
+                         bool subpixel_rendering_suppressed)
+@@ -1370,6 +1371,7 @@ struct ShapeRunWithFontInput {
+         glyph_width_for_test(glyph_width_for_test),
+         is_rtl(font_params.is_rtl),
+         obscured(obscured),
++        tabular_numbers(tabular_numbers),
+         subpixel_rendering_suppressed(subpixel_rendering_suppressed) {
+     // hb_buffer_add_utf16 will read the previous and next 5 unicode characters
+     // (which can have a maximum length of 2 uint16_t) as "context" that is used
+@@ -1395,6 +1397,7 @@ struct ShapeRunWithFontInput {
+     hash = base::FastHash(base::as_byte_span(text));
+     hash = base::HashInts(hash, range.start());
+     hash = base::HashInts(hash, range.length());
++    hash = base::HashInts(hash, tabular_numbers);
+   }
+ 
+   bool operator==(const ShapeRunWithFontInput& other) const {
+@@ -1403,6 +1406,7 @@ struct ShapeRunWithFontInput {
+            font_size == other.font_size && range == other.range &&
+            script == other.script && is_rtl == other.is_rtl &&
+            obscured == other.obscured &&
++           tabular_numbers == other.tabular_numbers &&
+            glyph_width_for_test == other.glyph_width_for_test &&
+            obscured_glyph_spacing == other.obscured_glyph_spacing &&
+            subpixel_rendering_suppressed == other.subpixel_rendering_suppressed;
+@@ -1422,6 +1426,7 @@ struct ShapeRunWithFontInput {
+   float glyph_width_for_test;
+   bool is_rtl;
+   bool obscured;
++  bool tabular_numbers;
+   bool subpixel_rendering_suppressed;
+ 
+   // The parts of the input text that may be read by hb_buffer_add_utf16.
+@@ -1469,7 +1474,12 @@ void ShapeRunWithFont(const ShapeRunWith
+   hb_buffer_set_language(buffer, hb_language_get_default());
+ 
+   // Shape the text.
+-  hb_shape(harfbuzz_font, buffer, NULL, 0);
++  constexpr hb_feature_t kTabularNumbers = {
++      HB_TAG('t', 'n', 'u', 'm'), 1, HB_FEATURE_GLOBAL_START,
++      HB_FEATURE_GLOBAL_END};
++  hb_shape(harfbuzz_font, buffer,
++           in.tabular_numbers ? &kTabularNumbers : nullptr,
++           in.tabular_numbers ? 1 : 0);
+ 
+   // Populate the run fields with the resulting glyph data in the buffer.
+   base::span<hb_glyph_info_t> infos = [](hb_buffer_t* buffer) {
+@@ -2586,8 +2596,9 @@ void RenderTextHarfBuzz::ShapeRunsWithFo
+                          run->range.length() <= kMaxRunLengthToCache;
+     bool found_in_cache = false;
+     const internal::ShapeRunWithFontInput cache_key(
+-        text, font_params, run->range, obscured(), glyph_width_for_test_,
+-        obscured_glyph_spacing(), subpixel_rendering_suppressed());
++        text, font_params, run->range, obscured(), tabular_numbers(),
++        glyph_width_for_test_, obscured_glyph_spacing(),
++        subpixel_rendering_suppressed());
+     if (can_use_cache) {
+       auto found = cache.get()->Get(cache_key);
+       if (found != cache.get()->end()) {
+--- a/ui/views/controls/label.cc
++++ b/ui/views/controls/label.cc
+@@ -107,6 +107,25 @@ void Label::SetFontList(const gfx::FontL
+   PreferredSizeChanged();
+ }
+ 
++void Label::SetTabularNumbers(bool tabular_numbers) {
++  if (full_text_->tabular_numbers() == tabular_numbers) {
++    return;
++  }
++  full_text_->SetTabularNumbers(tabular_numbers);
++  ClearDisplayText();
++  PreferredSizeChanged();
++}
++
++int Label::GetUnelidedTextWidth(std::u16string_view text) const {
++  auto render_text = gfx::RenderText::CreateRenderText();
++  render_text->SetFontList(font_list());
++  render_text->SetTabularNumbers(full_text_->tabular_numbers());
++  render_text->SetDirectionalityMode(full_text_->directionality_mode());
++  render_text->SetCursorEnabled(false);
++  render_text->SetText(text);
++  return render_text->GetContentWidth();
++}
++
+ std::u16string_view Label::GetText() const {
+   return full_text_->text();
+ }
+--- a/ui/views/controls/label.h
++++ b/ui/views/controls/label.h
+@@ -108,6 +108,12 @@ class VIEWS_EXPORT Label : public View,
+   // TODO(tapted): Replace this with a private method, e.g., OnFontChanged().
+   virtual void SetFontList(const gfx::FontList& font_list);
+ 
++  // Uses the font's tabular figure variants when available.
++  void SetTabularNumbers(bool tabular_numbers);
++
++  // Measures unwrapped text using this label's typography.
++  int GetUnelidedTextWidth(std::u16string_view text) const;
++
+   // Get or set the label text. Unless GetMnemonicMode() is kNone, GetText()
+   // returns the text without its mnemonic markers.
+   std::u16string_view GetText() const;
