@@ -85,6 +85,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Dock-pinning message bar](dock-infobar.md)
 - [Floating footer prompts](floating-infobars.md)
 - [Glass browser notices](glass-notices.md)
+- [Native site permission dialogs](native-permission-prompts.md)
 - [Startup default](startup-default.md)
 - [Session-restore notice](session-restore-notice.md)
 - [Wider Lune artwork and day/night appearance](day-night-branding.md)
