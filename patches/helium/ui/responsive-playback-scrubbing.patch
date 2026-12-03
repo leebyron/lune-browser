@@ -1,0 +1,441 @@
+--- a/components/global_media_controls/public/views/media_progress_view.cc
++++ b/components/global_media_controls/public/views/media_progress_view.cc
+@@ -94,6 +94,10 @@ constexpr base::TimeDelta kSwitchProgres
+ constexpr base::TimeDelta kProgressDragStartedDelayTime =
+     base::Milliseconds(200);
+ 
++// Allow an asynchronous seek to settle before falling back to media position.
++constexpr auto kSeekPreviewTimeout = base::Milliseconds(500);
++constexpr auto kSeekPreviewTolerance = base::Milliseconds(250);
++
+ // Defines the radius of the focus ring around the progress.
+ constexpr float kFocusRingRadius = 18.0f;
+ 
+@@ -116,22 +120,22 @@ std::u16string GetAccessibleDuration(bas
+ 
+ MediaProgressView::MediaProgressView(
+     bool use_squiggly_line,
+-    ui::ColorId playing_foreground_color_id,
+-    ui::ColorId playing_background_color_id,
+-    ui::ColorId paused_foreground_color_id,
+-    ui::ColorId paused_background_color_id,
+-    ui::ColorId focus_ring_color_id,
++    ui::ColorVariant playing_foreground_color,
++    ui::ColorVariant playing_background_color,
++    ui::ColorVariant paused_foreground_color,
++    ui::ColorVariant paused_background_color,
++    ui::ColorVariant focus_ring_color,
+     base::RepeatingCallback<void(DragState)> drag_state_change_callback,
+     base::RepeatingCallback<void(PlaybackStateChangeForDragging)>
+         playback_state_change_for_dragging_callback,
+     base::RepeatingCallback<void(double)> seek_callback,
+     base::RepeatingCallback<void(base::TimeDelta)> on_update_progress_callback)
+     : use_squiggly_line_(use_squiggly_line),
+-      playing_foreground_color_id_(playing_foreground_color_id),
+-      playing_background_color_id_(playing_background_color_id),
+-      paused_foreground_color_id_(paused_foreground_color_id),
+-      paused_background_color_id_(paused_background_color_id),
+-      focus_ring_color_id_(focus_ring_color_id),
++      playing_foreground_color_(playing_foreground_color),
++      playing_background_color_(playing_background_color),
++      paused_foreground_color_(paused_foreground_color),
++      paused_background_color_(paused_background_color),
++      focus_ring_color_(focus_ring_color),
+       drag_state_change_callback_(std::move(drag_state_change_callback)),
+       playback_state_change_for_dragging_callback_(
+           std::move(playback_state_change_for_dragging_callback)),
+@@ -156,9 +160,11 @@ MediaProgressView::MediaProgressView(
+ 
+ MediaProgressView::~MediaProgressView() = default;
+ 
+-void MediaProgressView::SetRoundThumb(bool round_thumb) {
++void MediaProgressView::SetRoundThumb(bool round_thumb,
++                                      bool track_hover_locally) {
+   CHECK(!round_thumb || !use_squiggly_line_);
+   round_thumb_ = round_thumb;
++  track_hover_locally_ = track_hover_locally;
+   SchedulePaint();
+ }
+ 
+@@ -262,28 +268,43 @@ void MediaProgressView::AddedToWidget()
+ void MediaProgressView::OnPaint(gfx::Canvas* canvas) {
+   const auto* color_provider = GetColorProvider();
+   const float view_width = GetContentsBounds().width() - kWidthInset * 2;
+-  const float view_height = CalculatePreferredSize({}).height();
+-  const float progress_width = view_width * current_value_;
++  const float view_height = round_thumb_ ? GetContentsBounds().height()
++                                         : CalculatePreferredSize({}).height();
++  const float progress_width = view_width * seek_preview_.value_or(current_value_);
+   const float straight_stroke_width =
+       round_thumb_ ? thickness_animation_.CurrentValueBetween(
+                          static_cast<double>(kRoundTrackStrokeWidth),
+                          kLargeStrokeWidth)
+                    : straight_progress_stroke_width_;
+-  const ui::ColorId foreground_color = use_paused_colors_
+-                                          ? paused_foreground_color_id_
+-                                          : playing_foreground_color_id_;
++  const SkColor foreground_color =
++      (use_paused_colors_ ? paused_foreground_color_ : playing_foreground_color_)
++          .ResolveToSkColor(color_provider);
++  const SkColor background_color =
++      (use_paused_colors_ ? paused_background_color_ : playing_background_color_)
++          .ResolveToSkColor(color_provider);
+ 
+   // Create the paint flags which will be reused for painting.
+   cc::PaintFlags flags;
+   flags.setStyle(cc::PaintFlags::kStroke_Style);
+   flags.setStrokeWidth(kStrokeWidth);
+   flags.setAntiAlias(true);
+-  flags.setColor(color_provider->GetColor(foreground_color));
++  flags.setColor(foreground_color);
+ 
+   // Translate the canvas to avoid painting anything in the width inset.
+   canvas->Save();
+   canvas->Translate(gfx::Vector2d(kWidthInset, 0));
+ 
++  // The played portion overlays a continuous track in the round-thumb style.
++  if (round_thumb_ && view_width > 0) {
++    flags.setStyle(cc::PaintFlags::kFill_Style);
++    flags.setColor(background_color);
++    canvas->DrawRoundRect(
++        gfx::RectF(0, (view_height - straight_stroke_width) / 2, view_width,
++                   straight_stroke_width),
++        straight_stroke_width / 2, flags);
++    flags.setColor(foreground_color);
++  }
++
+   canvas->Save();
+   if (use_squiggly_line_) {
+     // Create a foreground squiggly progress path longer than the required
+@@ -337,13 +358,10 @@ void MediaProgressView::OnPaint(gfx::Can
+     indicator_size = gfx::SizeF();
+   }
+   const float background_line_x =
+-      round_thumb_ ? progress_width
+-                   : progress_width + indicator_size.width() / 2 +
+-                         (use_squiggly_line_ ? 0 : kStraightProgressIndicatorGap);
+-  if (background_line_x < view_width) {
+-    flags.setColor(color_provider->GetColor(
+-        use_paused_colors_ ? paused_background_color_id_
+-                           : playing_background_color_id_));
++      progress_width + indicator_size.width() / 2 +
++      (use_squiggly_line_ ? 0 : kStraightProgressIndicatorGap);
++  if (!round_thumb_ && background_line_x < view_width) {
++    flags.setColor(background_color);
+     const float background_progress_stroke_width =
+         use_squiggly_line_ ? kStrokeWidth : straight_stroke_width;
+     canvas->DrawRoundRect(
+@@ -354,7 +372,7 @@ void MediaProgressView::OnPaint(gfx::Can
+         background_progress_stroke_width / 2, flags);
+   }
+   if (!indicator_size.IsEmpty()) {
+-    flags.setColor(color_provider->GetColor(foreground_color));
++    flags.setColor(foreground_color);
+     canvas->DrawRoundRect(
+         gfx::RectF(gfx::PointF(progress_width - indicator_size.width() / 2,
+                               (view_height - indicator_size.height()) / 2),
+@@ -369,7 +387,7 @@ void MediaProgressView::OnPaint(gfx::Can
+     border.setStyle(cc::PaintFlags::kStroke_Style);
+     border.setStrokeWidth(kStrokeWidth);
+     border.setAntiAlias(true);
+-    border.setColor(color_provider->GetColor(focus_ring_color_id_));
++    border.setColor(focus_ring_color_.ResolveToSkColor(color_provider));
+     canvas->DrawRoundRect(
+         gfx::RectF(kStrokeWidth, kStrokeWidth,
+                    GetContentsBounds().width() - kStrokeWidth * 2,
+@@ -389,17 +407,27 @@ void MediaProgressView::OnBlur() {
+ }
+ 
+ void MediaProgressView::OnMouseEntered(const ui::MouseEvent& event) {
+-  if (!round_thumb_) {
++  if (track_hover_locally_) {
++    SetRoundThumbHover(event.location());
++  } else if (!round_thumb_) {
+     thickness_animation_.Show();
+   }
+ }
+ 
+ void MediaProgressView::OnMouseExited(const ui::MouseEvent& event) {
+-  if (!round_thumb_ && !is_dragging_) {
++  if (track_hover_locally_) {
++    SetRoundThumbHover(std::nullopt);
++  } else if (!round_thumb_ && !is_dragging_) {
+     thickness_animation_.Hide();
+   }
+ }
+ 
++void MediaProgressView::OnMouseMoved(const ui::MouseEvent& event) {
++  if (track_hover_locally_) {
++    SetRoundThumbHover(event.location());
++  }
++}
++
+ ui::Cursor MediaProgressView::GetCursor(const ui::MouseEvent& event) {
+   return round_thumb_ ? ui::mojom::CursorType::kPointer
+                       : ui::mojom::CursorType::kHand;
+@@ -425,6 +453,14 @@ void MediaProgressView::OnMouseReleased(
+   OnProgressDragEnded();
+ }
+ 
++void MediaProgressView::OnMouseCaptureLost() {
++  if (round_thumb_ &&
++      (is_dragging_ || progress_drag_started_delay_timer_->IsRunning())) {
++    OnProgressDragEnded();
++    ClearSeekPreview();
++  }
++}
++
+ bool MediaProgressView::OnKeyPressed(const ui::KeyEvent& event) {
+   if (is_live_) {
+     return false;
+@@ -526,6 +562,15 @@ void MediaProgressView::UpdateProgress(
+   current_position_ = media_position.GetPosition();
+   media_duration_ = media_position.duration();
+   is_live_ = media_duration_.is_max();
++  if (seek_preview_ &&
++      (is_live_ || !media_duration_.is_positive() ||
++       (seek_preview_timer_.IsRunning() &&
++        (current_position_ - *seek_preview_ * media_duration_).magnitude() <=
++            kSeekPreviewTolerance))) {
++    seek_preview_timer_.Stop();
++    seek_preview_.reset();
++    SchedulePaint();
++  }
+ 
+   // Update here, not in MaybeNotifyProgressPositionChanged(). That one returns
+   // early unless the position moved a whole second. The duration can change
+@@ -613,14 +658,18 @@ void MediaProgressView::UpdateAccessible
+ }
+ 
+ void MediaProgressView::MaybeNotifyProgressPositionChanged() {
+-  if (current_position_.InSeconds() == last_announced_position_.InSeconds()) {
+-    return;
++  const base::TimeDelta display_position =
++      seek_preview_ ? *seek_preview_ * media_duration_ : current_position_;
++  const bool changed =
++      display_position.InSeconds() != last_announced_position_.InSeconds();
++  if (changed) {
++    last_announced_position_ = display_position;
++    on_update_progress_callback_.Run(display_position);
+   }
+-  last_announced_position_ = current_position_;
+-  on_update_progress_callback_.Run(current_position_);
+ 
+-  // Only announce positions the user asked for.
+-  if (std::exchange(announce_next_position_change_, false)) {
++  // Announce requested seeks once the media position is confirmed.
++  if (!seek_preview_ && (changed || round_thumb_) &&
++      std::exchange(announce_next_position_change_, false)) {
+     GetViewAccessibility().NotifyEvent(ax::mojom::Event::kValueChanged,
+                                        /*send_native_event=*/true);
+   }
+@@ -635,6 +684,7 @@ void MediaProgressView::OnProgressDragSt
+       FROM_HERE, kProgressDragStartedDelayTime,
+       base::BindOnce(&MediaProgressView::DelayedProgressDragStarted,
+                      base::Unretained(this), location));
++  SetSeekPreview(SeekProgressAt(location));
+ }
+ 
+ void MediaProgressView::DelayedProgressDragStarted(double location) {
+@@ -655,9 +705,12 @@ void MediaProgressView::DelayedProgressD
+   }
+   drag_state_change_callback_.Run(DragState::kDragStarted);
+ 
+-  // Seek to the location for the dragging event so that if the user only
+-  // intends to click, we will not do the extra seeking here.
+-  HandleSeeking(location);
++  // The pointer may have moved during the delay.
++  if (seek_preview_) {
++    seek_callback_.Run(*seek_preview_);
++  } else {
++    HandleSeeking(location);
++  }
+ }
+ 
+ void MediaProgressView::OnProgressDragEnded() {
+@@ -685,6 +738,10 @@ void MediaProgressView::OnProgressDragEn
+     }
+     drag_state_change_callback_.Run(DragState::kDragEnded);
+   }
++  if (seek_preview_) {
++    seek_preview_timer_.Start(FROM_HERE, kSeekPreviewTimeout, this,
++                              &MediaProgressView::ClearSeekPreview);
++  }
+ }
+ 
+ void MediaProgressView::PauseForDragging() {
+@@ -698,15 +755,50 @@ void MediaProgressView::UpdateProgressCo
+   use_paused_colors_ = is_paused;
+ }
+ 
++double MediaProgressView::SeekProgressAt(double location) const {
++  const double view_width = GetContentsBounds().width() - kWidthInset * 2;
++  if (view_width <= 0) {
++    return 0;
++  }
++  const double progress =
++      std::clamp((location - kWidthInset) / view_width, 0.0, 1.0);
++  return base::i18n::IsRTL() ? 1.0 - progress : progress;
++}
++
+ void MediaProgressView::HandleSeeking(double location) {
+-  double view_width = GetContentsBounds().width() - kWidthInset * 2;
+-  double seek_to_progress =
+-      std::min(view_width, std::max(0.0, location - kWidthInset)) / view_width;
+-  if (base::i18n::IsRTL()) {
+-    seek_to_progress = 1.0 - seek_to_progress;
++  if (is_live_) {
++    return;
+   }
++  const double progress = SeekProgressAt(location);
++  SetSeekPreview(progress);
+   announce_next_position_change_ = true;
+-  seek_callback_.Run(seek_to_progress);
++  seek_callback_.Run(progress);
++}
++
++void MediaProgressView::SetSeekPreview(double progress) {
++  if (!round_thumb_ || is_live_ || !media_duration_.is_positive() ||
++      media_duration_.is_max()) {
++    return;
++  }
++  seek_preview_timer_.Stop();
++  if (seek_preview_ != progress) {
++    seek_preview_ = progress;
++    SchedulePaint();
++    if (IsDrawn()) {
++      MaybeNotifyProgressPositionChanged();
++    }
++  }
++}
++
++void MediaProgressView::ClearSeekPreview() {
++  seek_preview_timer_.Stop();
++  if (seek_preview_) {
++    seek_preview_.reset();
++    SchedulePaint();
++    if (IsDrawn()) {
++      MaybeNotifyProgressPositionChanged();
++    }
++  }
+ }
+ 
+ double MediaProgressView::CalculateNewValue(base::TimeDelta new_position) {
+--- a/components/global_media_controls/public/views/media_progress_view.h
++++ b/components/global_media_controls/public/views/media_progress_view.h
+@@ -11,7 +11,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+-#include "ui/color/color_id.h"
++#include "ui/color/color_variant.h"
+ #include "ui/gfx/animation/animation_delegate.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -57,11 +57,11 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // the current progress position since it can change after time.
+   explicit MediaProgressView(
+       bool use_squiggly_line,
+-      ui::ColorId playing_foreground_color_id,
+-      ui::ColorId playing_background_color_id,
+-      ui::ColorId paused_foreground_color_id,
+-      ui::ColorId paused_background_color_id,
+-      ui::ColorId focus_ring_color_id,
++      ui::ColorVariant playing_foreground_color,
++      ui::ColorVariant playing_background_color,
++      ui::ColorVariant paused_foreground_color,
++      ui::ColorVariant paused_background_color,
++      ui::ColorVariant focus_ring_color,
+       base::RepeatingCallback<void(DragState)> drag_state_change_callback,
+       base::RepeatingCallback<void(PlaybackStateChangeForDragging)>
+           playback_state_change_for_dragging_callback,
+@@ -86,10 +86,12 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   void OnBlur() override;
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+   void OnMouseExited(const ui::MouseEvent& event) override;
++  void OnMouseMoved(const ui::MouseEvent& event) override;
+   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
+   bool OnKeyPressed(const ui::KeyEvent& event) override;
+   void OnGestureEvent(ui::GestureEvent* event) override;
+ 
+@@ -97,7 +99,7 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   void UpdateProgress(const media_session::MediaPosition& media_position);
+ 
+   // Draws a circular thumb on the straight scrubber.
+-  void SetRoundThumb(bool round_thumb);
++  void SetRoundThumb(bool round_thumb, bool track_hover_locally = false);
+   void SetRoundThumbHover(std::optional<gfx::Point> cursor);
+   gfx::Rect GetTrackBounds() const;
+ 
+@@ -147,8 +149,11 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // paused.
+   void UpdateProgressColors(bool is_paused);
+ 
+-  // Handles the event when user seeks to a new location on the progress view.
++  // Previews pointer input while a seek is in flight.
++  double SeekProgressAt(double location) const;
+   void HandleSeeking(double location);
++  void SetSeekPreview(double progress);
++  void ClearSeekPreview();
+ 
+   // Returns the new current progress value given the new media position.
+   double CalculateNewValue(base::TimeDelta new_position);
+@@ -160,12 +165,13 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+   // Init parameters.
+   bool use_squiggly_line_;
+   bool round_thumb_ = false;
++  bool track_hover_locally_ = false;
+   std::optional<gfx::Point> round_thumb_cursor_;
+-  ui::ColorId playing_foreground_color_id_;
+-  ui::ColorId playing_background_color_id_;
+-  ui::ColorId paused_foreground_color_id_;
+-  ui::ColorId paused_background_color_id_;
+-  ui::ColorId focus_ring_color_id_;
++  ui::ColorVariant playing_foreground_color_;
++  ui::ColorVariant playing_background_color_;
++  ui::ColorVariant paused_foreground_color_;
++  ui::ColorVariant paused_background_color_;
++  ui::ColorVariant focus_ring_color_;
+   const base::RepeatingCallback<void(DragState)> drag_state_change_callback_;
+   const base::RepeatingCallback<void(PlaybackStateChangeForDragging)>
+       playback_state_change_for_dragging_callback_;
+@@ -175,6 +181,8 @@ class COMPONENT_EXPORT(GLOBAL_MEDIA_CONT
+ 
+   // Current progress value in the range from 0.0 to 1.0.
+   double current_value_ = 0.0;
++  std::optional<double> seek_preview_;
++  base::OneShotTimer seek_preview_timer_;
+ 
+   // Current media position and media duration.
+   base::TimeDelta current_position_ = base::TimeDelta::Min();
+--- a/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
++++ b/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
+@@ -1059,8 +1059,13 @@ void NativeWidgetNSWindowBridge::SetTran
+ void NativeWidgetNSWindowBridge::AcquireCapture() {
+   if (HasCapture())
+     return;
+-  if (!window_visible_)
+-    return;  // Capture on hidden windows is disallowed.
++  // A native popover can host the bridged view while its original window
++  // remains hidden. Capture belongs to the window showing the content.
++  NSWindow* presenting_window = bridged_view_.window;
++  if (!window_visible_ &&
++      (presenting_window == window_ || !presenting_window.visible)) {
++    return;
++  }
+ 
+   mouse_capture_ = std::make_unique<CocoaMouseCapture>(this);
+   host_->OnMouseCaptureActiveChanged(true);
+@@ -1071,7 +1076,7 @@ void NativeWidgetNSWindowBridge::Acquire
+   // to flicker, once, on the initial mouseDown.
+   // TODO(tapted): Make this unnecessary by only asking for global mouse capture
+   // for the cases that need it (e.g. menus, but not drag and drop).
+-  [window_ cursorUpdate:[NSApp currentEvent]];
++  [presenting_window ?: window_ cursorUpdate:[NSApp currentEvent]];
+ }
+ 
+ void NativeWidgetNSWindowBridge::ReleaseCapture() {
