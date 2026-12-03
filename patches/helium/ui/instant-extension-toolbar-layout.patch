@@ -1,0 +1,145 @@
+--- src.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ src/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -19,6 +19,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/i18n/rtl.h"
+ #include "base/logging.h"
++#include "base/memory/raw_ref.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
+@@ -313,7 +314,14 @@
+                static_cast<int>(prefs->GetBoolean(prefs::kShowForwardButton)));
+ }
+ 
+-class FloatingToolbarWidget : public views::Widget {
++class FloatingToolbarWidget : public views::Widget, public views::ViewObserver {
++ public:
++  explicit FloatingToolbarWidget(views::View& frame) : frame_(frame) {}
++
++  void ObserveContentsLayout() {
++    contents_observation_.Observe(GetContentsView());
++  }
++
+  protected:
+   void OnDragDropWillStart() override {
+     // Acquire the hold before AppKit enters its drag loop. The pointer can
+@@ -325,6 +333,19 @@
+   void OnDragDropCompleted() override { drag_reveal_hold_.RunAndReset(); }
+ 
+  private:
++  void OnViewLayoutInvalidated(views::View* observed_view) override {
++    // The contents are in a separate widget. Schedule the owning frame's
++    // layout so the glass, address capsule and child window resize together.
++    frame_->InvalidateLayout();
++  }
++
++  void OnViewIsDeleting(views::View* observed_view) override {
++    contents_observation_.Reset();
++  }
++
++  const raw_ref<views::View> frame_;
++  base::ScopedObservation<views::View, views::ViewObserver>
++      contents_observation_{this};
+   base::ScopedClosureRunner drag_reveal_hold_;
+ };
+ 
+@@ -5967,7 +5988,7 @@
+   auto* toolbar = GetBrowserView()->toolbar();
+   if (!floating_toolbar_widget_) {
+     floating_toolbar_owner_.SetView(toolbar);
+-    floating_toolbar_widget_ = std::make_unique<FloatingToolbarWidget>();
++    auto widget = std::make_unique<FloatingToolbarWidget>(*this);
+     views::Widget::InitParams params(
+         views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+         views::Widget::InitParams::TYPE_POPUP);
+@@ -5978,14 +5999,16 @@
+     params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+     params.child = true;
+     params.name = "Floating browser actions";
+-    floating_toolbar_widget_->Init(std::move(params));
+-    floating_toolbar_widget_->SetCanAppearInExistingFullscreenSpaces(true);
+-    floating_toolbar_widget_->SetNativeWindowProperty(
+-        BrowserView::kBrowserViewKey, GetBrowserView());
++    widget->Init(std::move(params));
++    widget->SetCanAppearInExistingFullscreenSpaces(true);
++    widget->SetNativeWindowProperty(BrowserView::kBrowserViewKey,
++                                    GetBrowserView());
+     auto root = std::make_unique<views::View>();
+     root->SetLayoutManager(std::make_unique<FloatingToolbarLayout>());
+     helium::TrackNativeToolbarArtworkActivation(*root);
+-    floating_toolbar_widget_->SetContentsView(std::move(root));
++    widget->SetContentsView(std::move(root));
++    widget->ObserveContentsLayout();
++    floating_toolbar_widget_ = std::move(widget);
+     auto* material_host = GetBrowserView()->AddChildView(
+         std::make_unique<views::NativeViewHost>());
+     floating_toolbar_material_host_.SetView(material_host);
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ src/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -3064,6 +3064,10 @@
+                        std::min(state.original_index, children().size()));
+         if (state.original_bounds_animation_mode) {
+           if (auto* animation = animation_for(state.view)) {
++            if (state.original_animation_duration) {
++              animation->SetAnimationDuration(
++                  *state.original_animation_duration);
++            }
+             animation->SetBoundsAnimationMode(
+                 *state.original_bounds_animation_mode);
+           }
+@@ -3098,6 +3102,10 @@
+     auto* animation = animation_for(control);
+     if (animation) {
+       state.original_bounds_animation_mode = animation->bounds_animation_mode();
++      if (control == extensions_container_) {
++        state.original_animation_duration = animation->animation_duration();
++        animation->SetAnimationDuration(base::TimeDelta());
++      }
+     }
+     floating_controls_state_.push_back(state);
+     // Overflow may have hidden a control without changing its intended
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ src/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -13,6 +13,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/time/time.h"
+ #include "chrome/browser/command_observer.h"
+ #include "chrome/browser/glic/browser_ui/glic_split_button_delegate.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -611,6 +612,7 @@
+     std::optional<gfx::Insets> original_margins;
+     std::optional<views::AnimatingLayoutManager::BoundsAnimationMode>
+         original_bounds_animation_mode;
++    std::optional<base::TimeDelta> original_animation_duration;
+   };
+   std::vector<TransferredControlState> transferred_controls_state_;
+   std::vector<TransferredControlState> floating_controls_state_;
+--- src.orig/ui/views/layout/animating_layout_manager.cc
++++ src/ui/views/layout/animating_layout_manager.cc
+@@ -377,6 +377,13 @@
+   CHECK(child_view->parent(), base::NotFatalUntil::M163);
+   CHECK_EQ(host_view(), child_view->parent(), base::NotFatalUntil::M163);
+ 
++  // The target omits hidden children. With no fade to finish, hide the view
++  // itself immediately as well as clearing its layout visibility.
++  if (animation_duration_.is_zero() && child_view->GetVisible()) {
++    child_view->SetVisible(false);
++    return;
++  }
++
+   // If the view in question is already incapable of being visible, either:
+   // 1. the view wasn't capable of being visible in the first place
+   // 2. the view is already invisible because the layout has chosen to hide it
+@@ -793,7 +800,8 @@
+     return false;
+   }
+ 
+-  if (!cached_layout_size() || !animation_delegate_ ||
++  if (animation_duration_.is_zero() || !cached_layout_size() ||
++      !animation_delegate_ ||
+       !animation_delegate_->ready_to_animate()) {
+     ResetLayoutToTargetSize();
+     return true;
