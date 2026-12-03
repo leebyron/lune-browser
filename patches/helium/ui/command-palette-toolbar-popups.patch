@@ -1,0 +1,480 @@
+--- qr-rebased-quilt.orig/chrome/app/generated_resources.grd
++++ qr-rebased-quilt/chrome/app/generated_resources.grd
+@@ -19429,6 +19429,12 @@ Please help our engineers fix this probl
+       <message name="IDS_QR_CODE_COPIED_TOAST_BODY" desc="Confirmation after copying a QR code image to the clipboard.">
+         QR Code Copied
+       </message>
++      <message name="IDS_COMMAND_BAR_MEDIA_CONTROLS" desc="Command palette action that opens the media controls popover.">
++        Media Controls
++      </message>
++      <message name="IDS_COMMAND_BAR_SITE_INFORMATION" desc="Command palette action that opens the current page's site information popover.">
++        Site Information
++      </message>
+     </if>
+   </messages>
+ </release>
+--- qr-rebased-quilt.orig/chrome/browser/ui/helium/helium_command_bar_commands.cc
++++ qr-rebased-quilt/chrome/browser/ui/helium/helium_command_bar_commands.cc
+@@ -89,9 +89,17 @@ constexpr Entry kCommands[] = {
+      "open settings|preferences|settings", "gearshape"},
+     {IDC_SHOW_HISTORY, "IDC_SHOW_HISTORY", IDS_COMMAND_BAR_SHOW_HISTORY,
+      "show history|history", "clock.arrow.circlepath"},
+-    {IDC_SHOW_DOWNLOADS, "IDC_SHOW_DOWNLOADS", IDS_COMMAND_BAR_SHOW_DOWNLOADS,
+-     "show downloads|downloads", "arrow.down.circle"},
+ #if BUILDFLAG(IS_MAC)
++    {kDownloadsPopover, "IDC_SHOW_DOWNLOADS", IDS_SHOW_DOWNLOADS_MAC,
++     "show downloads|download history", "arrow.down.circle"},
++    {kExtensionsPopover, "IDC_MANAGE_EXTENSIONS", IDS_TOOLTIP_EXTENSIONS_BUTTON,
++     "manage extensions|addons", "puzzlepiece.extension"},
++    {kMediaControlsPopover, "media-controls", IDS_COMMAND_BAR_MEDIA_CONTROLS,
++     "global media controls|now playing", "play.circle"},
++    {kSiteInformationPopover, "site-information", IDS_COMMAND_BAR_SITE_INFORMATION,
++     "site info|page info|page information", "info.circle"},
++    {IDC_TAB_SEARCH, "IDC_TAB_SEARCH", IDS_TAB_SEARCH_SEARCH_TABS,
++     "tab search|find tabs|search open tabs", "magnifyingglass"},
+     {IDC_SHOW_BOOKMARK_SIDE_PANEL, "IDC_SHOW_BOOKMARK_SIDE_PANEL",
+      IDS_COMMAND_BAR_SHOW_BOOKMARKS,
+      "show bookmarks|hide bookmarks|bookmark manager|bookmarks",
+@@ -100,10 +108,12 @@ constexpr Entry kCommands[] = {
+     {IDC_SHOW_BOOKMARK_MANAGER, "IDC_SHOW_BOOKMARK_MANAGER",
+      IDS_COMMAND_BAR_SHOW_BOOKMARKS,
+      "show bookmarks|bookmark manager|bookmarks", symbols::kBookmarks},
+-#endif
++    {IDC_SHOW_DOWNLOADS, "IDC_SHOW_DOWNLOADS", IDS_COMMAND_BAR_SHOW_DOWNLOADS,
++     "show downloads|downloads", "arrow.down.circle"},
+     {IDC_MANAGE_EXTENSIONS, "IDC_MANAGE_EXTENSIONS",
+      IDS_COMMAND_BAR_MANAGE_EXTENSIONS, "manage extensions|extensions|addons",
+      "puzzlepiece.extension"},
++#endif
+     {IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL,
+      "IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL",
+      IDS_SIDE_PANEL_CUSTOMIZE_CHROME_TITLE,
+@@ -211,6 +221,23 @@ constexpr Entry kCommands[] = {
+ 
+ using MediaAction = media_session::mojom::MediaSessionAction;
+ 
++#if BUILDFLAG(IS_MAC)
++std::optional<BrowserView::ToolbarPopover> ToolbarPopoverForCommand(int command) {
++  switch (command) {
++    case kDownloadsPopover:
++      return BrowserView::ToolbarPopover::kDownloads;
++    case kExtensionsPopover:
++      return BrowserView::ToolbarPopover::kExtensions;
++    case kMediaControlsPopover:
++      return BrowserView::ToolbarPopover::kMediaControls;
++    case kSiteInformationPopover:
++      return BrowserView::ToolbarPopover::kSiteInformation;
++    default:
++      return std::nullopt;
++  }
++}
++#endif
++
+ bool IsMediaCommand(int command) {
+   return command <= kMediaPlayPause && command >= kMediaSkipAd;
+ }
+@@ -503,6 +530,17 @@ std::optional<HeliumCommandBarItem> Comm
+   }
+   int label = entry->label;
+ #if BUILDFLAG(IS_MAC)
++  if (const auto popover = ToolbarPopoverForCommand(command);
++      popover && (!view || !view->CanShowToolbarPopover(*popover))) {
++    return std::nullopt;
++  }
++  if (command == kMediaControlsPopover) {
++    auto* service =
++        MediaNotificationServiceFactory::GetForProfile(browser->GetProfile());
++    if (!service || !service->media_item_manager()->HasActiveItems()) {
++      return std::nullopt;
++    }
++  }
+   if (command == IDC_SHOW_BOOKMARK_SIDE_PANEL) {
+     auto* panel = SidePanelUI::From(browser);
+     if (panel && panel->IsSidePanelEntryShowing(
+@@ -740,6 +778,16 @@ bool ExecutePaletteCommand(BrowserWindow
+       return false;
+     }
+   }
++#if BUILDFLAG(IS_MAC)
++  if (const auto popover = ToolbarPopoverForCommand(item.command)) {
++    auto* view = BrowserView::GetBrowserViewForBrowser(browser);
++    if (!view || !view->ShowToolbarPopover(*popover)) {
++      return false;
++    }
++    RecordCommandUse(browser->GetProfile(), item.command);
++    return true;
++  }
++#endif
+   RecordCommandUse(browser->GetProfile(), item.command);
+   if (media_action) {
+     return ExecuteMediaAction(session, *media_action);
+--- qr-rebased-quilt.orig/chrome/browser/ui/helium/helium_command_bar_commands.h
++++ qr-rebased-quilt/chrome/browser/ui/helium/helium_command_bar_commands.h
+@@ -23,6 +23,10 @@ inline constexpr int kMediaSkipAd = -9;
+ inline constexpr int kKeepOlderTab = -10;
+ inline constexpr int kGroupTabs = -11;
+ inline constexpr int kRemoveTabFromGroup = -12;
++inline constexpr int kDownloadsPopover = -13;
++inline constexpr int kExtensionsPopover = -14;
++inline constexpr int kMediaControlsPopover = -15;
++inline constexpr int kSiteInformationPopover = -16;
+ 
+ // A single leading / is reserved only outside an applied engine/tab scope.
+ // A leading // remains ordinary input because it may be a URL prefix.
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ qr-rebased-quilt/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -10,6 +10,7 @@ DEFINE_USER_DATA(DownloadToolbarUIContro
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+@@ -191,6 +192,7 @@ DownloadToolbarUIController::DownloadToo
+ DownloadToolbarUIController::~DownloadToolbarUIController() = default;
+ 
+ void DownloadToolbarUIController::TearDownPreBrowserWindowDestruction() {
++  command_reveal_hold_.RunAndReset();
+   immersive_revealed_lock_.reset();
+   // DownloadDisplayController depends on BrowserView.
+   controller_.reset();
+@@ -598,6 +600,10 @@ void DownloadToolbarUIController::Deacti
+ }
+ 
+ void DownloadToolbarUIController::InvokeUI() {
++  InvokeUI(/*reveal_toolbar=*/false);
++}
++
++void DownloadToolbarUIController::InvokeUI(bool reveal_toolbar) {
+ #if BUILDFLAG(IS_MAC)
+   if (IsShowingDetails()) {
+     CloseDialog(views::Widget::ClosedReason::kCloseButtonClicked);
+@@ -606,6 +612,24 @@ void DownloadToolbarUIController::Invoke
+   }
+ #endif
+   if (!bubble_delegate_ && !bubble_controller_->GetMainView().empty()) {
++    if (reveal_toolbar) {
++      auto* container = GetPinnedToolbarActions(browser_view_);
++      if (!container) {
++        return;
++      }
++      if (!container->IsActionPinnedOrPoppedOut(kActionShowDownloads)) {
++        // Hold an unpinned button for the popover independently of downloads
++        // that may start or complete while it is open.
++        command_anchor_active_ = true;
++        container->UpdateActionState(kActionShowDownloads, true,
++                                     /*hold_chrome=*/false);
++      }
++      auto* frame = browser_view_->browser_widget()->GetFrameView();
++      command_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(
++          browser_view_->GetWidget(),
++          (frame && frame->HasFloatingAddressBar()) ||
++              !browser_view_->IsVerticalAddressBarInSidebar());
++    }
+     button_click_time_ = base::TimeTicks::Now();
+     ShowBubble(DownloadBubbleMode::kComplete);
+   } else {
+@@ -757,14 +781,17 @@ void DownloadToolbarUIController::ShowBu
+ void DownloadToolbarUIController::OnBubbleAnchorAssembled(
+     base::expected<views::BubbleAnchor, GetAnchorFailureReason> anchor) {
+   pending_bubble_ = false;
++  auto reveal_hold = std::move(command_reveal_hold_);
+   // The bubble should not show if the button doesn't exist since it would have
+   // nothing to anchor to.
+   if (!browser_view_ || !anchor.has_value() || anchor->IsNull()) {
++    ReleaseCommandAnchor();
+     return;
+   }
+   std::vector<DownloadUIModel::DownloadUIModelPtr> primary_view_models =
+       GetPrimaryViewModels();
+   if (primary_view_models.empty()) {
++    ReleaseCommandAnchor();
+     return;
+   }
+ 
+@@ -883,6 +910,15 @@ void DownloadToolbarUIController::OnBubb
+   bubble_closer_.reset();
+   UpdateIconDormant();
+   action_item_->SetIsShowingBubble(false);
++  ReleaseCommandAnchor();
++}
++
++void DownloadToolbarUIController::ReleaseCommandAnchor() {
++  if (std::exchange(command_anchor_active_, false) && browser_view_) {
++    if (auto* container = GetPinnedToolbarActions(browser_view_)) {
++      container->UpdateActionState(kActionShowDownloads, false);
++    }
++  }
+ }
+ 
+ void DownloadToolbarUIController::OnPartialViewClosed() {
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ qr-rebased-quilt/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -109,9 +109,10 @@ class DownloadToolbarUIController
+   // Deactivates the automatic closing of the partial bubble.
+   void DeactivateAutoClose();
+ 
+-  // Invoke download UI.  If the download bubble isn't showing, this will show
+-  // it, otherwise it will open chrome://downloads.
++  // Invokes the toolbar Downloads action. The command palette may reveal an
++  // anchor for the popover if a recent download exists.
+   void InvokeUI();
++  void InvokeUI(bool reveal_toolbar);
+ 
+   // If |has_pending_download_started_animation_| is true, shows an animation of
+   // a download icon moving upwards towards the toolbar icon.
+@@ -196,6 +197,7 @@ class DownloadToolbarUIController
+       base::expected<views::BubbleAnchor, GetAnchorFailureReason> anchor);
+ 
+   void OnBubbleClosing();
++  void ReleaseCommandAnchor();
+ 
+   // Show a security page with `content_id` content.
+   void ShowSecurityPage(const offline_items_collection::ContentId& content_id);
+@@ -311,6 +313,9 @@ class DownloadToolbarUIController
+   ui::ScopedUnownedUserData<DownloadToolbarUIController>
+       scoped_unowned_user_data_;
+ 
++  bool command_anchor_active_ = false;
++  base::ScopedClosureRunner command_reveal_hold_;
++
+   base::WeakPtrFactory<DownloadToolbarUIController> weak_factory_{this};
+ };
+ 
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.h
++++ qr-rebased-quilt/chrome/browser/ui/views/frame/browser_frame_view_mac.h
+@@ -100,6 +100,7 @@ class BrowserFrameViewMac : public Brows
+   bool HasFloatingAddressBar() const override;
+   int GetFloatingChromeTopOffset() const override;
+   bool FocusFloatingAddressBar() override;
++  bool ShowFloatingSiteInformation();
+   void UpdateFloatingAddressBar() override;
+   bool IsFloatingChromeDragging() const override;
+   bool IsWindowControlsMenuOpen() const override;
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ qr-rebased-quilt/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -2728,6 +2728,7 @@ static void ConfigureWindowControlsClose
+             typed:(BOOL)typed;
+ - (void)leaveBangRestoringTrigger:(BOOL)restore;
+ - (BOOL)dismissSiteInfo;
++- (void)showSiteInfo:(id)sender;
+ - (void)siteInfoClosing;
+ - (void)updateLeadingIcon;
+ - (void)shutdown;
+@@ -4739,7 +4740,7 @@ CABasicAnimation* AddressFocusAnimation(
+ }
+ 
+ - (void)showSiteInfo:(id)sender {
+-  if (_suppressSiteInfoRelease) {
++  if (sender && _suppressSiteInfoRelease) {
+     _suppressSiteInfoRelease = NO;
+     return;
+   }
+@@ -5835,6 +5836,19 @@ bool BrowserFrameViewMac::FocusFloatingA
+   return floating_address_bar_ != nil;
+ }
+ 
++bool BrowserView::ShowFloatingSiteInformation() {
++  return static_cast<BrowserFrameViewMac*>(GetFrameView())
++      ->ShowFloatingSiteInformation();
++}
++
++bool BrowserFrameViewMac::ShowFloatingSiteInformation() {
++  if (!floating_address_bar_ || floating_address_bar_.hidden) {
++    return false;
++  }
++  [floating_address_bar_ showSiteInfo:nil];
++  return true;
++}
++
+ void BrowserFrameViewMac::UpdateFloatingAddressBar() {
+   auto* browser_view = GetBrowserView();
+   if (!GetWidget() || GetWidget()->IsClosed() || !browser_view->toolbar()) {
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/frame/browser_view.cc
++++ qr-rebased-quilt/chrome/browser/ui/views/frame/browser_view.cc
+@@ -417,6 +417,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
+ #include "chrome/browser/ui/views/frame/immersive_mode_overlay_views_mac.h"
+ #include "components/remote_cocoa/app_shim/application_bridge.h"
+ #include "components/remote_cocoa/browser/application_host.h"
+@@ -2294,6 +2295,65 @@ void BrowserView::ReleaseChromeMenuHold(
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
++bool BrowserView::CanShowToolbarPopover(ToolbarPopover popover) {
++  if (!toolbar_) {
++    return false;
++  }
++  switch (popover) {
++    case ToolbarPopover::kDownloads:
++      return DownloadToolbarUIController::From(browser_) &&
++             GetPinnedToolbarActions();
++    case ToolbarPopover::kExtensions:
++      return ExtensionsContainer::From(*browser_) != nullptr;
++    case ToolbarPopover::kMediaControls:
++      return toolbar_->media_button() &&
++             GetProfile()->GetPrefs()->GetBoolean(prefs::kShowMediaButton);
++    case ToolbarPopover::kSiteInformation: {
++      auto* contents = GetActiveWebContents();
++      auto* entry =
++          contents ? contents->GetController().GetVisibleEntry() : nullptr;
++      return entry && !entry->IsInitialEntry();
++    }
++  }
++}
++
++bool BrowserView::ShowToolbarPopover(ToolbarPopover popover) {
++  if (!CanShowToolbarPopover(popover)) {
++    return false;
++  }
++  if (popover == ToolbarPopover::kDownloads) {
++    DownloadToolbarUIController::From(browser_)->InvokeUI(
++        /*reveal_toolbar=*/true);
++    return true;
++  }
++
++  auto* frame = GetFrameView();
++  const bool floating = frame && frame->HasFloatingAddressBar();
++  auto reveal_hold = HoldChromeRevealForMenu(
++      GetWidget(), floating || !IsVerticalAddressBarInSidebar());
++  switch (popover) {
++    case ToolbarPopover::kExtensions:
++      ExtensionsContainer::From(*browser_)->ToggleExtensionsMenu();
++      return true;
++    case ToolbarPopover::kMediaControls:
++      if (!toolbar_->media_button()->IsVisible()) {
++        return false;
++      }
++      toolbar_->media_button()->OnClicked();
++      return true;
++    case ToolbarPopover::kSiteInformation:
++      if (floating) {
++        return ShowFloatingSiteInformation();
++      }
++      if (auto* location = GetLocationBarView()) {
++        return location->ShowPageInfoDialog();
++      }
++      return false;
++    case ToolbarPopover::kDownloads:
++      NOTREACHED();
++  }
++}
++
+ int BrowserView::GetBookmarksPanelToolbarInset() const {
+   return GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding) +
+          GetSidebarContentPadding(this);
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/frame/browser_view.h
++++ qr-rebased-quilt/chrome/browser/ui/views/frame/browser_view.h
+@@ -485,6 +485,16 @@ class BrowserView : public BrowserWindow
+   static views::BubbleBorder::Arrow GetSidebarBubbleArrow(
+       const views::BubbleAnchor& anchor);
+ #if BUILDFLAG(IS_MAC)
++  enum class ToolbarPopover {
++    kDownloads,
++    kExtensions,
++    kMediaControls,
++    kSiteInformation,
++  };
++  bool CanShowToolbarPopover(ToolbarPopover popover);
++  bool ShowToolbarPopover(ToolbarPopover popover);
++  bool ShowFloatingSiteInformation();
++
+   static views::NativeWidget* CreateDownloadsPopover(
+       views::Widget* widget,
+       gfx::NativeView browser_view,
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/global_media_controls/media_toolbar_button.h
++++ qr-rebased-quilt/chrome/browser/ui/views/global_media_controls/media_toolbar_button.h
+@@ -36,6 +36,9 @@ class MediaToolbarButton {
+   // of the media button in response to media notifications and sessions.
+   virtual MediaToolbarButtonController* GetController() = 0;
+ 
++  // Invokes the same dialog toggle as a toolbar click.
++  virtual void OnClicked() = 0;
++
+  protected:
+   void NotifyMediaDialogOpened();
+   void NotifyMediaButtonShown();
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
++++ qr-rebased-quilt/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h"
+ 
++#include <utility>
++
++#include "base/functional/callback_helpers.h"
+ #include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+@@ -25,12 +28,14 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/controls/button/button_controller.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_delegate.h"
+ 
+ MediaToolbarButtonView::MediaToolbarButtonView(
+     BrowserView* browser_view,
+     std::unique_ptr<MediaToolbarButtonContextualMenu> context_menu)
+     : ToolbarButton(
+-          base::BindRepeating(&MediaToolbarButtonView::ButtonPressed,
++          base::BindRepeating(&MediaToolbarButtonView::OnClicked,
+                               base::Unretained(this)),
+ #if BUILDFLAG(IS_MAC)
+           nullptr,
+@@ -120,12 +125,24 @@ void MediaToolbarButtonView::MaybeShowSt
+   }
+ }
+ 
+-void MediaToolbarButtonView::ButtonPressed() {
++void MediaToolbarButtonView::OnClicked() {
+   if (MediaDialogView::IsShowing()) {
+     MediaDialogView::HideDialog();
+   } else {
++#if BUILDFLAG(IS_MAC)
++    auto* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++    auto reveal_hold = BrowserView::HoldChromeRevealForMenu(
++        browser_view ? browser_view->GetWidget() : nullptr,
++        browser_view && (!browser_view->IsVerticalAddressBarInSidebar() ||
++                         GetWidget() != browser_view->GetWidget()));
++    auto* widget = MediaDialogView::ShowDialogFromToolbar(
++        GetBubbleAnchor(), service_, browser_->GetProfile());
++    widget->widget_delegate()->RegisterWindowClosingCallback(
++        base::BindOnce([](base::ScopedClosureRunner) {}, std::move(reveal_hold)));
++#else
+     MediaDialogView::ShowDialogFromToolbar(GetBubbleAnchor(), service_,
+                                            browser_->GetProfile());
++#endif
+     ClosePromoBubble(/*engaged=*/true);
+     NotifyMediaDialogOpened();
+   }
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h
++++ qr-rebased-quilt/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h
+@@ -43,11 +43,11 @@ class MediaToolbarButtonView : public To
+ 
+   // MediaToolbarButton implementation.
+   bool IsVisible() const override;
++  void OnClicked() override;
+   views::BubbleAnchor GetBubbleAnchor() override;
+   MediaToolbarButtonController* GetController() override;
+ 
+  private:
+-  void ButtonPressed();
+   void ClosePromoBubble(bool engaged);
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+--- qr-rebased-quilt.orig/chrome/browser/ui/views/toolbar/webui_media_toolbar_button.h
++++ qr-rebased-quilt/chrome/browser/ui/views/toolbar/webui_media_toolbar_button.h
+@@ -51,7 +51,7 @@ class WebUIMediaToolbarButton : public M
+   // because it's overflowed), forces it to be displayed, and shows the dialog
+   // once it is. The renderer is responsible for not invoking this for mouse
+   // clicks that just closed the dialog, so that it isn't immediately reopened.
+-  void OnClicked();
++  void OnClicked() override;
+   void HandleContextMenu(const gfx::Rect& screen_rect,
+                          ui::mojom::MenuSourceType source);
+ 
