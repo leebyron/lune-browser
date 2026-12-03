@@ -1,0 +1,482 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19429,6 +19429,12 @@ Please help our engineers fix this probl
+       <message name="IDS_COMMAND_BAR_SITE_INFORMATION" desc="Command palette action that opens the current page's site information popover.">
+         Site Information
+       </message>
++      <message name="IDS_LUNE_NO_RECENT_DOWNLOADS" desc="Empty state in the recent downloads toolbar popover.">
++        No recent downloads
++      </message>
++      <message name="IDS_LUNE_NO_INSTALLED_EXTENSIONS" desc="Empty state in the extensions toolbar popover.">
++        No installed extensions
++      </message>
+     </if>
+   </messages>
+ </release>
+--- a/chrome/browser/ui/download/download_bubble_row_list_view_info.cc
++++ b/chrome/browser/ui/download/download_bubble_row_list_view_info.cc
+@@ -14,8 +14,6 @@ DownloadBubbleRowListViewInfoObserver::
+ 
+ DownloadBubbleRowListViewInfo::DownloadBubbleRowListViewInfo(
+     std::vector<DownloadUIModel::DownloadUIModelPtr> models) {
+-  CHECK(!models.empty());
+-
+   for (DownloadUIModel::DownloadUIModelPtr& model : models) {
+     AddRow(std::move(model));
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_contents_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_contents_view.cc
+@@ -65,7 +65,8 @@ DownloadBubbleContentsView::DownloadBubb
+       navigation_handler_(navigation_handler),
+       bubble_delegate_(bubble_delegate) {
+   SetProperty(views::kElementIdentifierKey, kToolbarDownloadBubbleElementId);
+-  CHECK(!info_->row_list_view_info().rows().empty());
++  CHECK(mode == DownloadBubbleMode::kComplete ||
++        !info_->row_list_view_info().rows().empty());
+   SetLayoutManager(std::make_unique<views::FlexLayout>())
+       ->SetOrientation(views::LayoutOrientation::kVertical);
+ 
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
+@@ -805,7 +805,7 @@ void DownloadBubbleRowView::OnDidChangeF
+     return;
+   }
+   UpdateQuickActionVisibility(Contains(now));
+-  UpdateNativePopoverHighlight(now);
++  helium::popover_row::UpdateRowHighlight(*this, now);
+   UpdateStatusText();
+ }
+ #else
+@@ -835,22 +835,6 @@ void DownloadBubbleRowView::UpdateQuickA
+ #endif
+ }
+ 
+-#if BUILDFLAG(IS_MAC)
+-void DownloadBubbleRowView::UpdateNativePopoverHighlight(
+-    const views::View* focused) {
+-  const bool highlighted = focused == transparent_button_;
+-  if (highlighted == (background() != nullptr)) {
+-    return;
+-  }
+-  SetBackground(highlighted ? views::CreateRoundedRectBackground(
+-                                  kColorHoverButtonBackgroundHovered,
+-                                  gfx::RoundedCornersF(
+-                                      helium::kNativePopoverRowCornerRadius),
+-                                  gfx::Insets::VH(1, 0))
+-                            : nullptr);
+-}
+-#endif
+-
+ void DownloadBubbleRowView::UpdateRowForFocus(
+     bool visible,
+     bool request_focus_on_last_quick_action) {
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.h
+@@ -142,9 +142,6 @@ class DownloadBubbleRowView : public vie
+   std::u16string GetStatusText() const;
+   void UpdateQuickActionVisibility(bool row_interacted);
+   gfx::Size LayoutQuickActions();
+-#if BUILDFLAG(IS_MAC)
+-  void UpdateNativePopoverHighlight(const views::View* focused);
+-#endif
+   void UpdateButtons();
+   void UpdateProgressBar();
+   void UpdateLabels();
+--- a/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_dialog_view.cc
+@@ -230,6 +230,12 @@ DownloadDialogView::DownloadDialogView(
+     AddHeader();
+   }
+   MaybeAddOtrInfoRow(browser_);
++#if BUILDFLAG(IS_MAC)
++  empty_state_ = AddChildView(helium::popover_row::CreateEmptyState(
++      l10n_util::GetStringUTF16(IDS_LUNE_NO_RECENT_DOWNLOADS)));
++  empty_state_->SetVisible(info.rows().empty());
++  rows_observation_.Observe(&info);
++#endif
+   BuildAndAddScrollView(browser_, std::move(bubble_controller),
+                         navigation_handler_, info, DefaultPreferredWidth());
+   AddFooter();
+@@ -237,5 +243,17 @@ DownloadDialogView::DownloadDialogView(
+ 
+ DownloadDialogView::~DownloadDialogView() = default;
+ 
++#if BUILDFLAG(IS_MAC)
++void DownloadDialogView::OnRowAdded(
++    const offline_items_collection::ContentId& id,
++    size_t index) {
++  empty_state_->SetVisible(false);
++}
++
++void DownloadDialogView::OnAnyRowRemoved() {
++  empty_state_->SetVisible(rows_observation_.GetSource()->rows().empty());
++}
++#endif
++
+ BEGIN_METADATA(DownloadDialogView)
+ END_METADATA
+--- a/chrome/browser/ui/views/download/bubble/download_dialog_view.h
++++ b/chrome/browser/ui/views/download/bubble/download_dialog_view.h
+@@ -8,6 +8,8 @@
+ #include <string_view>
+ 
+ #include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/download/download_bubble_row_list_view_info.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_primary_view.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_row_list_view.h"
+@@ -24,7 +26,11 @@ class View;
+ // This view represents the 'main view' that is shown when the user clicks on
+ // the download toolbar button. Unlike the partial view, it does not
+ // automatically close. Its footer links to chrome://downloads.
+-class DownloadDialogView : public DownloadBubblePrimaryView {
++class DownloadDialogView : public DownloadBubblePrimaryView
++#if BUILDFLAG(IS_MAC)
++                         , public DownloadBubbleRowListViewInfoObserver
++#endif
++{
+   METADATA_HEADER(DownloadDialogView, DownloadBubblePrimaryView)
+ 
+  public:
+@@ -51,6 +57,16 @@ class DownloadDialogView : public Downlo
+   base::WeakPtr<DownloadBubbleNavigationHandler> navigation_handler_;
+   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
+   raw_ptr<views::Button> close_button_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  void OnRowAdded(const offline_items_collection::ContentId& id,
++                  size_t index) override;
++  void OnAnyRowRemoved() override;
++
++  raw_ptr<views::View> empty_state_ = nullptr;
++  base::ScopedObservation<const DownloadBubbleRowListViewInfo,
++                          DownloadBubbleRowListViewInfoObserver>
++      rows_observation_{this};
++#endif
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_DOWNLOAD_BUBBLE_DOWNLOAD_DIALOG_VIEW_H_
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -605,36 +605,40 @@ void DownloadToolbarUIController::Invoke
+ 
+ void DownloadToolbarUIController::InvokeUI(bool reveal_toolbar) {
+ #if BUILDFLAG(IS_MAC)
+-  if (IsShowingDetails()) {
+-    CloseDialog(views::Widget::ClosedReason::kCloseButtonClicked);
++  if (bubble_delegate_) {
++    if (IsShowingDetails()) {
++      CloseDialog(views::Widget::ClosedReason::kCloseButtonClicked);
++      controller_->OnButtonPressed();
++    }
++    return;
++  }
++#else
++  if (bubble_delegate_ || bubble_controller_->GetMainView().empty()) {
++    chrome::ShowDownloads(browser_view_->browser());
+     controller_->OnButtonPressed();
+     return;
+   }
+ #endif
+-  if (!bubble_delegate_ && !bubble_controller_->GetMainView().empty()) {
+-    if (reveal_toolbar) {
+-      auto* container = GetPinnedToolbarActions(browser_view_);
+-      if (!container) {
+-        return;
+-      }
+-      if (!container->IsActionPinnedOrPoppedOut(kActionShowDownloads)) {
+-        // Hold an unpinned button for the popover independently of downloads
+-        // that may start or complete while it is open.
+-        command_anchor_active_ = true;
+-        container->UpdateActionState(kActionShowDownloads, true,
+-                                     /*hold_chrome=*/false);
+-      }
+-      auto* frame = browser_view_->browser_widget()->GetFrameView();
+-      command_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(
+-          browser_view_->GetWidget(),
+-          (frame && frame->HasFloatingAddressBar()) ||
+-              !browser_view_->IsVerticalAddressBarInSidebar());
++  if (reveal_toolbar) {
++    auto* container = GetPinnedToolbarActions(browser_view_);
++    if (!container) {
++      return;
+     }
+-    button_click_time_ = base::TimeTicks::Now();
+-    ShowBubble(DownloadBubbleMode::kComplete);
+-  } else {
+-    chrome::ShowDownloads(browser_view_->browser());
++    if (!container->IsActionPinnedOrPoppedOut(kActionShowDownloads)) {
++      // Hold an unpinned button independently of downloads that may start or
++      // complete while the popover is open.
++      command_anchor_active_ = true;
++      container->UpdateActionState(kActionShowDownloads, true,
++                                   /*hold_chrome=*/false);
++    }
++    auto* frame = browser_view_->browser_widget()->GetFrameView();
++    command_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(
++        browser_view_->GetWidget(),
++        (frame && frame->HasFloatingAddressBar()) ||
++            !browser_view_->IsVerticalAddressBarInSidebar());
+   }
++  button_click_time_ = base::TimeTicks::Now();
++  ShowBubble(DownloadBubbleMode::kComplete);
+   controller_->OnButtonPressed();
+ }
+ 
+@@ -790,7 +794,10 @@ void DownloadToolbarUIController::OnBubb
+   }
+   std::vector<DownloadUIModel::DownloadUIModelPtr> primary_view_models =
+       GetPrimaryViewModels();
+-  if (primary_view_models.empty()) {
++  const bool supports_empty =
++      BUILDFLAG(IS_MAC) && primary_view_mode_ == DownloadBubbleMode::kComplete &&
++      !pending_security_content_;
++  if (primary_view_models.empty() && !supports_empty) {
+     ReleaseCommandAnchor();
+     return;
+   }
+@@ -1067,7 +1074,10 @@ DownloadDisplay::IconState DownloadToolb
+ }
+ 
+ void DownloadToolbarUIController::OnAnyRowRemoved() {
+-  if (bubble_contents_->info().row_list_view_info().rows().empty()) {
++  if (bubble_contents_->info().row_list_view_info().rows().empty() &&
++      (!BUILDFLAG(IS_MAC) || primary_view_mode_ == DownloadBubbleMode::kPartial ||
++       bubble_contents_->VisiblePage() ==
++           DownloadBubbleContentsView::Page::kSecurity)) {
+     CloseDialog(views::Widget::ClosedReason::kUnspecified);
+   }
+ }
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -109,8 +109,8 @@ class DownloadToolbarUIController
+   // Deactivates the automatic closing of the partial bubble.
+   void DeactivateAutoClose();
+ 
+-  // Invokes the toolbar Downloads action. The command palette may reveal an
+-  // anchor for the popover if a recent download exists.
++  // Invokes the toolbar Downloads action. The command palette may reveal
++  // an unpinned anchor for the popover.
+   void InvokeUI();
+   void InvokeUI(bool reveal_toolbar);
+ 
+--- a/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
++++ b/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
+@@ -336,15 +336,7 @@ void ExtensionMenuItemView::OnDidChangeF
+     pin_button_->layer()->SetOpacity(Contains(now) ? 1.0f : 0.0f);
+   }
+   UpdateSiteAccessVisibility();
+-  const bool highlighted = now == primary_action_button_;
+-  if (highlighted != (background() != nullptr)) {
+-    SetBackground(highlighted ? views::CreateRoundedRectBackground(
+-                                    kColorHoverButtonBackgroundHovered,
+-                                    gfx::RoundedCornersF(
+-                                        helium::kNativePopoverRowCornerRadius),
+-                                    gfx::Insets::VH(1, 0))
+-                              : nullptr);
+-  }
++  helium::popover_row::UpdateRowHighlight(*this, now);
+ }
+ 
+ void ExtensionMenuItemView::UpdateSiteAccessVisibility() {
+--- a/chrome/browser/ui/views/extensions/extensions_menu_view.cc
++++ b/chrome/browser/ui/views/extensions/extensions_menu_view.cc
+@@ -196,6 +196,8 @@ void ExtensionsMenuView::Populate() {
+   AddChildView(std::move(scroll_view));
+ 
+ #if BUILDFLAG(IS_MAC)
++  empty_state_ = AddChildView(helium::popover_row::CreateEmptyState(
++      l10n_util::GetStringUTF16(IDS_LUNE_NO_INSTALLED_EXTENSIONS)));
+   AddChildView(helium::popover_row::CreateFooterSeparator(helium::popover_row::kPanelInset));
+ #else
+   AddChildView(std::make_unique<views::Separator>());
+@@ -248,9 +250,7 @@ void ExtensionsMenuView::Populate() {
+   }
+ 
+   SortMenuItemsByName();
+-#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
+-#endif
+ 
+   SanityCheck();
+ }
+@@ -400,8 +400,10 @@ void ExtensionsMenuView::InsertMenuItem(
+ #endif
+ }
+ 
+-#if !BUILDFLAG(IS_MAC)
+ void ExtensionsMenuView::UpdateSectionVisibility() {
++#if BUILDFLAG(IS_MAC)
++  empty_state_->SetVisible(extensions_menu_items_.empty());
++#else
+   auto update_section = [](Section* section) {
+     bool should_be_visible = !section->menu_items->children().empty();
+     if (section->container->GetVisible() != should_be_visible) {
+@@ -412,8 +414,8 @@ void ExtensionsMenuView::UpdateSectionVi
+   for (Section* section : GetSections()) {
+     update_section(section);
+   }
+-}
+ #endif
++}
+ 
+ void ExtensionsMenuView::Update() {
+ #if BUILDFLAG(IS_MAC)
+@@ -437,9 +439,7 @@ void ExtensionsMenuView::Update() {
+   }
+ 
+   SortMenuItemsByName();
+-#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
+-#endif
+ 
+   SanityCheck();
+ }
+@@ -502,9 +502,7 @@ void ExtensionsMenuView::OnToolbarAction
+     const ToolbarActionsModel::ActionId& item) {
+   CreateAndInsertNewItem(item);
+   SortMenuItemsByName();
+-#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
+-#endif
+ 
+   SanityCheck();
+ }
+@@ -521,9 +519,7 @@ void ExtensionsMenuView::OnToolbarAction
+   view->parent()->RemoveChildViewT(view);
+   extensions_menu_items_.erase(iter);
+ 
+-#if !BUILDFLAG(IS_MAC)
+   UpdateSectionVisibility();
+-#endif
+ 
+   SanityCheck();
+ }
+--- a/chrome/browser/ui/views/extensions/extensions_menu_view.h
++++ b/chrome/browser/ui/views/extensions/extensions_menu_view.h
+@@ -144,9 +144,9 @@ class ExtensionsMenuView : public views:
+     return std::array{&has_access_, &wants_access_, &cant_access_};
+   }
+ 
+-  void UpdateSectionVisibility();
+ #endif
+ 
++  void UpdateSectionVisibility();
+   void Populate();
+   std::unique_ptr<views::View> CreateExtensionButtonsContainer();
+ 
+@@ -183,6 +183,7 @@ class ExtensionsMenuView : public views:
+ 
+ #if BUILDFLAG(IS_MAC)
+   raw_ptr<views::View> extension_buttons_;
++  raw_ptr<views::View> empty_state_ = nullptr;
+ #else
+   Section has_access_;
+   Section wants_access_;
+--- a/chrome/browser/ui/views/helium/native_popover_components.h
++++ b/chrome/browser/ui/views/helium/native_popover_components.h
+@@ -29,6 +29,7 @@ inline constexpr int kPanelInset = 10;
+ 
+ void StyleTitle(views::Label& label);
+ std::unique_ptr<views::Label> CreateTitle(std::u16string text);
++std::unique_ptr<views::Label> CreateEmptyState(std::u16string text);
+ std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset);
+ void ConfigureFooter(views::LabelButton& button,
+                      const char* symbol,
+@@ -37,6 +38,7 @@ void ConfigureFooter(views::LabelButton&
+ // A marked row has one entry point for vertical navigation. Individual controls
+ // in unmarked rows, including footers, remain individual navigation stops.
+ void SetFocusRow(views::View& row, views::View& primary);
++void UpdateRowHighlight(views::View& row, const views::View* focused);
+ bool AdvanceFocus(views::View& root, ui::KeyboardCode key);
+ void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point);
+ 
+--- a/chrome/browser/ui/views/helium/native_popover_components.mm
++++ b/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -10,13 +10,16 @@
+ #include <vector>
+ 
+ #include "base/functional/bind.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
++#include "skia/ext/skia_utils_mac.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/label.h"
+@@ -25,12 +28,38 @@
+ #include "ui/views/view_tracker.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_targeter.h"
++#include "ui/views/widget/widget.h"
+ 
+ namespace helium::popover_row {
+ namespace {
+ 
+ DEFINE_UI_CLASS_PROPERTY_KEY(views::View*, kPrimaryFocusTarget, nullptr)
+ 
++class EmptyStateLabel : public views::Label {
++ public:
++  explicit EmptyStateLabel(std::u16string text)
++      : Label(text, views::style::CONTEXT_DIALOG_BODY_TEXT) {
++    SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    SetFontList(gfx::FontList(gfx::Font((__bridge CTFontRef)
++        [NSFont systemFontOfSize:NSFont.systemFontSize
++                          weight:NSFontWeightRegular])));
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(14, kPanelInset)));
++    SetSubpixelRenderingEnabled(false);
++    SetAutoColorReadabilityEnabled(false);
++  }
++
++  void OnThemeChanged() override {
++    views::Label::OnThemeChanged();
++    auto* widget = GetWidget();
++    NSView* native = widget ? widget->GetNativeView().GetNativeNSView() : nil;
++    NSAppearance* appearance =
++        native.effectiveAppearance ?: NSApp.effectiveAppearance;
++    [appearance performAsCurrentDrawingAppearance:^{
++      SetEnabledColor(skia::NSDeviceColorToSkColor(NSColor.tertiaryLabelColor));
++    }];
++  }
++};
++
+ void CollectFocusTargets(views::View& view,
+                          std::vector<views::View*>& targets,
+                          bool stop_at_rows) {
+@@ -92,6 +121,19 @@ void SetFocusRow(views::View& row, views
+   row.SetProperty(kPrimaryFocusTarget, &primary);
+ }
+ 
++void UpdateRowHighlight(views::View& row, const views::View* focused) {
++  auto* primary = row.GetProperty(kPrimaryFocusTarget);
++  const bool highlighted = primary && primary == focused;
++  if (highlighted != (row.background() != nullptr)) {
++    row.SetBackground(highlighted ? views::CreateRoundedRectBackground(
++                                        kColorHoverButtonBackgroundHovered,
++                                        gfx::RoundedCornersF(
++                                            kNativePopoverRowCornerRadius),
++                                        gfx::Insets::VH(1, 0))
++                                  : nullptr);
++  }
++}
++
+ bool AdvanceFocus(views::View& root, ui::KeyboardCode key) {
+   auto* manager = root.GetFocusManager();
+   if (!manager) {
+@@ -176,6 +218,10 @@ std::unique_ptr<views::Label> CreateTitl
+   return title;
+ }
+ 
++std::unique_ptr<views::Label> CreateEmptyState(std::u16string text) {
++  return std::make_unique<EmptyStateLabel>(std::move(text));
++}
++
+ std::unique_ptr<views::Separator> CreateFooterSeparator(int horizontal_inset) {
+   auto separator = std::make_unique<views::Separator>();
+   separator->SetOrientation(views::Separator::Orientation::kHorizontal);
