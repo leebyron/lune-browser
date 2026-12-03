@@ -1,0 +1,262 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -3330,7 +3330,7 @@
+       </message>
+       <if expr="is_macosx">
+         <message name="IDS_DOWNLOAD_BUBBLE_RESUME_QUICK_ACTION" desc="Status text shown when hovering the button to resume a download.">
+-          Resume Download
++          Resume download
+         </message>
+       </if>
+       <if expr="not is_macosx">
+--- a/chrome/browser/ui/download/download_bubble_row_view_info.cc
++++ b/chrome/browser/ui/download/download_bubble_row_view_info.cc
+@@ -9,6 +9,7 @@
+ #include "chrome/browser/safe_browsing/advanced_protection/advanced_protection_status_manager_factory.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/download/download_item_mode.h"
++#include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_danger_type.h"
+ #include "components/enterprise/buildflags/buildflags.h"
+ #include "components/prefs/pref_service.h"
+@@ -334,9 +335,15 @@
+       return;
+   }
+ 
+-  primary_button_command_ = model_->CanResume()
+-                                ? DownloadCommands::Command::RESUME
+-                                : DownloadCommands::Command::RETRY;
++  const auto command = model_->CanResume() ? DownloadCommands::Command::RESUME
++                                          : DownloadCommands::Command::RETRY;
++#if BUILDFLAG(IS_MAC)
++  quick_actions_.emplace_back(
++      command, l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_RESUME_QUICK_ACTION),
++      /*icon=*/nullptr);
++#else
++  primary_button_command_ = command;
++#endif
+ }
+ 
+ void DownloadBubbleRowViewInfo::PopulateForTailoredWarning(
+--- a/chrome/browser/ui/download/download_bubble_row_view_info_unittest.cc
++++ b/chrome/browser/ui/download/download_bubble_row_view_info_unittest.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/test/bind.h"
+ #include "base/test/scoped_feature_list.h"
++#include "build/build_config.h"
+ #include "chrome/browser/download/download_item_model.h"
+ #include "chrome/browser/download/download_ui_model.h"
+ #include "chrome/browser/download/offline_item_utils.h"
+@@ -299,7 +300,7 @@
+     bool can_resume;
+     // Test expectations
+     raw_ptr<const gfx::VectorIcon> expected_icon_model_override;
+-    std::optional<DownloadCommands::Command> expected_primary_button_command;
++    std::optional<DownloadCommands::Command> expected_recovery_command;
+   } kTestCases[] = {
+       {{download::DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED},
+        false,
+@@ -356,8 +357,18 @@
+       item().NotifyObserversDownloadUpdated();
+ 
+       EXPECT_EQ(test_case.expected_icon_model_override, info().icon_override());
+-      EXPECT_EQ(test_case.expected_primary_button_command,
++#if BUILDFLAG(IS_MAC)
++      EXPECT_FALSE(info().primary_button_command().has_value());
++      const auto& actions = info().quick_actions();
++      ASSERT_EQ(actions.size(), test_case.expected_recovery_command ? 1u : 0u);
++      if (test_case.expected_recovery_command) {
++        EXPECT_EQ(actions.front().command,
++                  *test_case.expected_recovery_command);
++      }
++#else
++      EXPECT_EQ(test_case.expected_recovery_command,
+                 info().primary_button_command());
++#endif
+       EXPECT_EQ(kColorDownloadItemIconDangerous, info().secondary_color());
+     }
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
+@@ -130,10 +130,31 @@
+           button.GetState() == views::Button::STATE_PRESSED);
+ }
+ 
+-const char* GetNativeDownloadActionSymbol(DownloadCommands::Command command) {
++bool UsesNeutralDownloadFailureAppearance(const DownloadBubbleRowViewInfo& info) {
++  if (info.model()->GetState() != download::DownloadItem::INTERRUPTED ||
++      info.has_subpage()) {
++    return false;
++  }
++  const auto failure = info.model()->GetLastFailState();
++  if (failure == offline_items_collection::FailState::USER_CANCELED ||
++      failure == offline_items_collection::FailState::FILE_VIRUS_INFECTED ||
++      failure == offline_items_collection::FailState::FILE_SECURITY_CHECK_FAILED) {
++    return false;
++  }
++  // The generic interruption artwork identifies transfer failures. Keep
++  // dedicated security and policy warnings on their existing artwork.
++  const auto* icon = info.icon_override();
++  return icon == &vector_icons::kFileDownloadOffIcon ||
++         icon == &vector_icons::kFileDownloadOffChromeRefreshOldIcon;
++}
++
++const char* GetNativeDownloadActionSymbol(DownloadCommands::Command command,
++                                          bool interrupted) {
+   switch (command) {
++    case DownloadCommands::RETRY:
++      return "arrow.clockwise";
+     case DownloadCommands::RESUME:
+-      return "play";
++      return interrupted ? "arrow.clockwise" : "play";
+     case DownloadCommands::PAUSE:
+       return "pause";
+     case DownloadCommands::SHOW_IN_FOLDER:
+@@ -154,7 +175,13 @@
+         command_(command),
+         state_changed_(std::move(state_changed)) {
+     views::ConfigureVectorImageButton(this);
+-    const char* symbol = GetNativeDownloadActionSymbol(command);
++  }
++
++  void SetSymbol(const char* symbol) {
++    if (symbol_ == symbol) {
++      return;
++    }
++    symbol_ = symbol;
+     SetImageModel(STATE_NORMAL, MakeIcon(symbol, /*dimmed=*/true));
+     const auto active_icon = MakeIcon(symbol, /*dimmed=*/false);
+     SetImageModel(STATE_HOVERED, active_icon);
+@@ -201,6 +228,7 @@
+ 
+   const DownloadCommands::Command command_;
+   const base::RepeatingClosure state_changed_;
++  const char* symbol_ = nullptr;
+   helium::popover_row::ActionTarget target_{*this};
+ };
+ #endif
+@@ -379,29 +407,42 @@
+   if (info_->icon_override()) {
+     last_overridden_icon_ = info_->icon_override();
+     has_default_icon_ = false;
+-    const auto fallback = ui::ImageModel::FromVectorIcon(
+-        *info_->icon_override(), info_->secondary_color(),
+-        GetLayoutConstant(LayoutConstant::kDownloadIconSize));
++    const gfx::VectorIcon* vector_icon = info_->icon_override();
++    ui::ColorId color_id = info_->secondary_color();
+ #if BUILDFLAG(IS_MAC)
+     const auto state = info_->model()->GetState();
+-    if (state == download::DownloadItem::CANCELLED ||
++    const bool canceled =
++        state == download::DownloadItem::CANCELLED ||
+         (state == download::DownloadItem::INTERRUPTED &&
+          info_->model()->GetLastFailState() ==
+-             offline_items_collection::FailState::USER_CANCELED)) {
++             offline_items_collection::FailState::USER_CANCELED);
++    const bool neutral_failure = UsesNeutralDownloadFailureAppearance(*info_);
++    if (neutral_failure) {
++      vector_icon = &kWarningFilledIcon;
++      color_id = ui::kColorSecondaryForeground;
++    }
++#endif
++    const auto fallback = ui::ImageModel::FromVectorIcon(
++        *vector_icon, color_id,
++        GetLayoutConstant(LayoutConstant::kDownloadIconSize));
++#if BUILDFLAG(IS_MAC)
++    if (canceled || neutral_failure) {
+       SetIconFromImageModel(ui::ImageModel::FromImageGenerator(
+           base::BindRepeating(
+-              [](ui::ColorId color_id, const ui::ImageModel& fallback,
++              [](bool canceled, ui::ColorId color_id,
++                 const ui::ImageModel& fallback,
+                  const ui::ColorProvider* colors) {
+                 const SkColor color = colors->GetColor(color_id);
+                 auto icon = helium::NativeToolbarSymbolForName(
+-                    "x.circle", kMacFileIconSize, color);
+-                if (icon.isNull()) {
++                    canceled ? "x.circle" : "exclamationmark.triangle",
++                    kMacFileIconSize, color);
++                if (canceled && icon.isNull()) {
+                   icon = helium::NativeToolbarSymbolForName(
+                       "xmark.circle", kMacFileIconSize, color);
+                 }
+                 return icon.isNull() ? fallback.Rasterize(colors) : icon;
+               },
+-              info_->secondary_color(), fallback),
++              canceled, color_id, fallback),
+           gfx::Size(kMacFileIconSize, kMacFileIconSize)));
+       return;
+     }
+@@ -573,12 +614,16 @@
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_SCAN));
+   AddMainPageButton(DownloadCommands::BYPASS_DEEP_SCANNING_AND_OPEN,
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_OPEN_NOW));
++#if !BUILDFLAG(IS_MAC)
+   AddMainPageButton(DownloadCommands::RESUME,
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_RESUME));
++#endif
+   AddMainPageButton(DownloadCommands::REVIEW,
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_REVIEW));
++#if !BUILDFLAG(IS_MAC)
+   AddMainPageButton(DownloadCommands::RETRY,
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_RETRY));
++#endif
+   AddMainPageButton(DownloadCommands::OPEN_WHEN_COMPLETE,
+                     l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_OPEN_ANYWAY));
+ 
+@@ -595,9 +640,11 @@
+   AddQuickAction(DownloadCommands::PAUSE);
+   AddQuickAction(DownloadCommands::SHOW_IN_FOLDER);
+   AddQuickAction(DownloadCommands::CANCEL);
+-  if (!BUILDFLAG(IS_MAC)) {
+-    AddQuickAction(DownloadCommands::OPEN_WHEN_COMPLETE);
+-  }
++#if BUILDFLAG(IS_MAC)
++  AddQuickAction(DownloadCommands::RETRY);
++#else
++  AddQuickAction(DownloadCommands::OPEN_WHEN_COMPLETE);
++#endif
+   quick_action_holder_->SetVisible(false);
+   quick_action_holder_->SetProperty(views::kViewIgnoredByLayoutKey, true);
+   if (!BUILDFLAG(IS_MAC)) {
+@@ -957,7 +1004,12 @@
+       continue;
+     }
+     views::ImageButton* action_button = button->second;
+-#if !BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC)
++    static_cast<DownloadQuickActionButton*>(action_button)->SetSymbol(
++        GetNativeDownloadActionSymbol(
++            action.command,
++            info_->model()->GetState() == download::DownloadItem::INTERRUPTED));
++#else
+     action_button->SetImageModel(
+         views::Button::STATE_NORMAL,
+         ui::ImageModel::FromVectorIcon(
+@@ -1058,7 +1110,13 @@
+         {primary_label_->GetText(), status}, u" "));
+   }
+ 
+-  secondary_label_->SetEnabledColor(info_->secondary_text_color());
++  ui::ColorId color = info_->secondary_text_color();
++#if BUILDFLAG(IS_MAC)
++  if (UsesNeutralDownloadFailureAppearance(*info_)) {
++    color = ui::kColorSecondaryForeground;
++  }
++#endif
++  secondary_label_->SetEnabledColor(color);
+ }
+ 
+ void DownloadBubbleRowView::RecordMetricsOnUpdate() {
+@@ -1179,6 +1237,10 @@
+       return l10n_util::GetStringFUTF16(
+           IDS_DOWNLOAD_BUBBLE_RESUME_QUICK_ACTION_ACCESSIBILITY,
+           info_->model()->GetFileNameToReportUser().LossyDisplayName());
++    case DownloadCommands::RETRY:
++      return l10n_util::GetStringFUTF16(
++          IDS_DOWNLOAD_BUBBLE_RETRY_MAIN_BUTTON_ACCESSIBILITY,
++          info_->model()->GetFileNameToReportUser().LossyDisplayName());
+     case DownloadCommands::PAUSE:
+       return l10n_util::GetStringFUTF16(
+           IDS_DOWNLOAD_BUBBLE_PAUSE_QUICK_ACTION_ACCESSIBILITY,
