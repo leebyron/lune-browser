@@ -21,11 +21,17 @@ Empty areas in all three regions let AppKit drag the window. The separate
 permission prompt identifies the site.
 
 Play/pause uses a white 33-point SF Symbol inside a 72-point translucent button.
-The skip buttons use white 18-point symbols on 40-point buttons. Play/pause,
-both skip buttons, **Open Tab**, and mute share the same glass tint, rim, and
-brighter pressed state. The playback row stays
-vertically centered at all window sizes. Play/pause scales the two symbols
-through zero over 240 ms. Each skip arrow turns once around its circle in the
+The ten-second skips, Previous, and Next use white 18-point symbols on
+40-point glass buttons. Previous and Next sit outside the skips and appear
+independently as the corresponding action becomes available. Each neighboring
+pair of transport buttons has a 10-point gap between circle edges. Previous
+and Next use the same `backward.fill` and `forward.fill` SF Symbols as Media
+Controls. Below 360 points wide, the playback row shows only Play/Pause in a
+centered 40-point button.
+Play/pause, skips, track buttons, **Open Tab**, and mute share the same glass
+tint, rim, and brighter pressed state. The playback row stays vertically
+centered at all window sizes. Play/pause scales the two symbols through zero
+over 240 ms. Each skip arrow turns once around the button's center in the
 direction it points, easing out over 570 ms while both digits stay still.
 The other playback and call controls use medium-weight SF Symbols.
 
@@ -36,7 +42,7 @@ controls appear with a full-window dim that keeps the edge shadows' darkness and
 softens toward the middle. Outside the window, an edge strip reveals
 from up to 16 points away and stays visible within 64 points. A newly approached
 edge takes precedence over retention from the opposite edge. Both hover strips
-are 72 points high, and the footer includes room for track-skip controls.
+are 72 points high.
 Below 216 points tall, the middle band cannot fit the play button, so all
 controls reveal together. During a window resize drag, all controls and their
 shadows fade out. Layout keeps tracking the window, and hover is recomputed
@@ -51,7 +57,10 @@ relevant controls available. The pointer stays visible outside the PiP
 window and while another app is active.
 
 The playback footer groups elapsed time, the seek rail and playhead, and
-minus-prefixed remaining time in one glass pill. The side padding and clock
+minus-prefixed remaining time in one glass pill. Both clocks use tabular
+digits. The elapsed clock is right-aligned in a column that reserves room for
+the full duration.
+The side padding and clock
 spacing leave room for both times and the seek target at the minimum window
 size. Hovering within the seek target animates the rail thickness and grows
 the thumb from zero to 12 points. The seek target extends past both ends of
@@ -103,3 +112,15 @@ for source parity, paired builds, and native pointer checks for [issue #55](http
 See the [glass controls validation](../builds/2026-11-23-pip-glass-controls.json)
 for source parity, paired builds, native button and seek checks, and the
 minimum-size layout.
+
+The December 3 arm64 preview measured all four regular transport gaps at 10
+points. Previous and Next each activated the corresponding Media Session
+action and disappeared independently when that action was removed. The
+preview showed the single centered Play/Pause button at 284 and 359 points
+wide and restored all available buttons at 360 points. The compact Play
+button controlled playback and the scrubber and mute controls remained
+available. The rendered right edge of the elapsed clock stayed within half a
+point from 59:00 to 1:00:00.
+With `tnum` enabled, 1:11:18 and 1:44:48 rendered at equal widths in each
+clock column. Both clocks and the scrubber fit at the minimum window size. See the
+[paired adoption checks](../builds/2026-12-03-media-playback-controls.json).

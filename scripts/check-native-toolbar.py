@@ -10,6 +10,10 @@ parser.add_argument('source', type=Path)
 parser.add_argument('--arch', choices=('arm64', 'x86_64'))
 parser.add_argument('--symbols-only', action='store_true',
                     help='Check symbol rendering and semantic colors without input fixtures')
+parser.add_argument('--matching-media-ring', action='store_true',
+                    help='Require Media Controls and Downloads to share their outer ring')
+parser.add_argument('--centered-media-transport', action='store_true',
+                    help='Check optical alignment of the ten-second playback symbols')
 args = parser.parse_args()
 root = args.source / 'chrome/browser/ui/views/helium'
 source = (root / 'native_frame_materials_mac.mm').read_text()
@@ -19,7 +23,7 @@ enum = header[start:header.index('};', start) + 2]
 start = source.index('\n    switch (role) {')
 end = source.index('    NSColor* color =', start)
 selector = 'NSColor* SelectColor(NativeGlassColorRole role) {\nNSColor* semantic=NSColor.labelColor;\n' + source[start:end] + 'return semantic;\n}\n'
-start = source.rindex('namespace {', 0, source.index('constexpr int kDownloadToolbarArtworkSize'))
+start = source.rindex('namespace {', 0, source.index('constexpr int kNativeDownloadToolbarSymbolPointSize'))
 end = source.index('\ngfx::ImageSkia NativeUBlockToolbarIcon(', start)
 artwork_size = header.index('inline constexpr int kNativeToolbarArtworkSize')
 render_start = source.rindex('gfx::ImageSkia RenderToolbarSymbol(')
@@ -37,7 +41,7 @@ start = action_source.index('const char* NativeToolbarSymbolNameForAction(')
 end = action_source.index('\n}', start) + 2
 action_symbols = ('enum { kActionDevTools, kActionTaskManager, kActionSidePanelShowBookmarks, '
                   'kActionSidePanelShowCustomizeChrome, '
-                  'kActionSidePanelShowCustomizeChromeToolbar };\n' +
+                  'kActionSidePanelShowCustomizeChromeToolbar, kActionTabSearch };\n' +
                   action_source[start:end])
 frame = (args.source / 'chrome/browser/ui/views/frame/browser_frame_view_mac.mm').read_text()
 start = frame.index('constexpr CGFloat kToolbarHoverDiameter')
@@ -416,10 +420,97 @@ int main() {
 if args.symbols_only:
     tests = ('int main() { @autoreleasepool {\n' +
              tests[tests.index('  assert([NSImage imageWithSystemSymbolName:'):])
+if args.matching_media_ring:
+    tests = tests.replace('  views::View view{true};', r'''
+  views::View view{true};
+  for (int scale : {1, 2}) {
+   const auto download =
+       NativeToolbarSymbol(&view, "kDownloadIcon", 20, 0, nullptr)
+           .GetRepresentation(scale);
+   for (const char* name : {"kQueueMusicIcon",
+                            "kMediaToolbarButtonChromeRefreshOldIcon",
+                            "kMediaToolbarButtonTouchOldIcon"}) {
+    const auto media =
+        NativeToolbarSymbol(&view, name, 20, 0, nullptr)
+            .GetRepresentation(scale);
+    int ring_pixels = 0;
+    int different_glyph_pixels = 0;
+    for (int y = 0; y < media.height(); ++y) {
+     for (int x = 0; x < media.width(); ++x) {
+      const auto media_alpha = SkColorGetA(media.getColor(x, y));
+      const auto download_alpha = SkColorGetA(download.getColor(x, y));
+      const double radius =
+          std::hypot((x + 0.5) / scale - 10, (y + 0.5) / scale - 10);
+      if (radius >= 6) {
+       assert(media_alpha == download_alpha);
+       ring_pixels += media_alpha > 32;
+      } else {
+       different_glyph_pixels += media_alpha != download_alpha;
+      }
+     }
+    }
+    assert(ring_pixels > 20 * scale * scale && different_glyph_pixels > 0);
+   }
+  }
+  puts("PASS: Media Controls and Downloads have identical ring pixels at 1x and 2x");
+''')
+if args.centered_media_transport:
+    tests = tests.replace('  views::View view{true};', r'''
+  views::View view{true};
+  for (auto [name, extent] : {std::pair{"backward.fill", 14},
+                              std::pair{"forward.fill", 14},
+                              std::pair{"gobackward.10", 14},
+                              std::pair{"goforward.10", 14}}) {
+   const int canvas_size = ((extent + 1) / 2) * 2 + 4;
+   auto artwork = NativeToolbarSymbolForName(name, canvas_size, 0,
+                                              canvas_size - 2, extent);
+   assert(!artwork.isNull());
+   for (int scale : {1, 2}) {
+    const auto pixels = artwork.GetRepresentation(scale);
+    double weight = 0, x_sum = 0, y_sum = 0, ring_x_sum = 0;
+    int widest_span = 0, ring_rows = 0, bottom = 0;
+    const bool seek = std::string_view(name).ends_with(".10");
+    for (int y = 0; y < pixels.height(); ++y) {
+     int left = pixels.width(), right = 0;
+     for (int x = 0; x < pixels.width(); ++x) {
+      const auto alpha = SkColorGetA(pixels.getColor(x, y));
+      if (alpha < 32) continue;
+      assert(x > 0 && x < pixels.width() - 1 && y > 0 && y < pixels.height() - 1);
+      weight += alpha;
+      x_sum += alpha * (x + 0.5);
+      y_sum += alpha * (y + 0.5);
+      left = std::min(left, x);
+      right = x + 1;
+     }
+     if (right <= left) continue;
+     bottom = y + 1;
+     const int span = right - left;
+     if (span > widest_span) {
+      widest_span = span;
+      ring_x_sum = 0;
+      ring_rows = 0;
+     }
+     if (span == widest_span) {
+      ring_x_sum += (left + right) / 2.0;
+      ++ring_rows;
+     }
+    }
+    assert(weight > 0);
+    const double x = (seek ? ring_x_sum / ring_rows : x_sum / weight) / scale;
+    const double y = (seek ? bottom - widest_span / 2.0 : y_sum / weight) / scale;
+    printf("%s @%dx %s center %.2f,%.2f; target %.2f\n",
+           name, scale, seek ? "ring" : "ink", x, y, canvas_size / 2.0);
+    assert(std::abs(x - canvas_size / 2.0) < 0.5);
+    assert(std::abs(y - canvas_size / 2.0) < 0.5);
+   }
+  }
+''')
 with tempfile.TemporaryDirectory(prefix='lune-toolbar-') as directory:
     path = Path(directory) / 'test.mm'
-    path.write_text(prefix + symbol_constants + action_symbols + enum + selector + symbol + header_button + address_layout +
-                    press_fixture + avatar_fixture + avatar_callbacks + tests)
+    press_source = ('' if args.symbols_only else header_button + address_layout +
+                    press_fixture + avatar_fixture + avatar_callbacks)
+    path.write_text(prefix + symbol_constants + action_symbols + enum + selector + symbol +
+                    press_source + tests)
     binary = path.with_suffix('')
     subprocess.run(['xcrun', 'clang++', *(['-arch', args.arch] if args.arch else []),
                     '-std=c++20', '-fobjc-arc', '-framework', 'AppKit', str(path),

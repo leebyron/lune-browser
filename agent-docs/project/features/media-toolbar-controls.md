@@ -1,5 +1,60 @@
 # Floating Media Controls
 
+## Native popover
+
+The floating Media Controls icon uses the same 17 pt outer ring and semantic
+interaction colors as Downloads. The play glyph distinguishes the two controls.
+The native context menu includes the existing Cast option, the shared toolbar
+pin or unpin command, and **Customize Toolbar**, which opens Customize Lune at
+its Toolbar section. Pin state uses the existing Media Controls visibility
+preference.
+
+The toolbar button opens the shared AppKit popover with no visible heading.
+Each session presents its title, artist, source, and available artwork. SF
+Symbols identify the session's available transport and accessory actions.
+Session metadata and controls resolve AppKit's semantic colors in the
+popover's appearance. Previous and Next use `backward.fill` and
+`forward.fill` SF Symbols. These and the concentric ten-second symbols use
+14 pt artwork in 28 pt circles. Play and Pause use 20 pt
+artwork in a 40 pt circle, with the Play triangle shifted slightly right.
+The two glyphs scale out and in over 240 ms, following
+[Picture-in-Picture](automatic-picture-in-picture.md). A lone Play/Pause
+button sits at the trailing edge, vertically centered on the session
+description.
+
+The elapsed time, scrubber, and duration sit directly on the popover in an
+18 pt row for media with a finite duration. Both clocks use tabular digits.
+The elapsed clock is right-aligned in a column that reserves room for the full
+duration. The scrubber draws a
+continuous opaque AppKit system gray track beneath the played portion and
+playhead, which use an opaque AppKit label color. The playhead and elapsed
+time follow the pointer during a seek and settle to the media session's
+reported position afterward. Live
+sessions and sessions without position information omit the timeline row.
+AppKit hairlines separate multiple sessions. Cast and caption controls remain
+available where supported.
+
+The December 3 arm64 preview passed strict patch replay and source parity,
+browser and ChromeDriver compilation, and the UI and Settings smoke checks.
+The AppKit artwork fixture compared the outer ring pixel for pixel at 1× and
+2× for all three Media Controls icon aliases. Both ten-second rings stayed
+within half a point of the button center at those scales. Right-click exposed
+the Cast setting, **Unpin**, and **Customize Toolbar** in the AppKit menu.
+An open-ended HTTP audio stream omitted the timeline and responded to Pause
+and Play. The same stream and a seekable video appeared together in the
+popover with a horizontal separator. The played portion, playhead, and
+unplayed track kept identical rendered colors over light and dark page
+backgrounds while the surrounding glass changed.
+With the page holding seek acknowledgements, the native thumb followed four
+distinct drag positions and the final seek reached the page.
+The elapsed clock's rendered right edge stayed within half a point from
+59:00 to 1:00:00.
+With `tnum` enabled, 1:11:18 and 1:44:48 rendered at equal widths in both
+clock columns.
+The owner accepted the preview. See the [paired adoption checks](../builds/2026-12-03-media-playback-controls.json).
+
+## Original floating toolbar support
+
 Accepted candidate for [issue #15](https://github.com/leebyron/lune-browser/issues/15),
 based on the reviewed issue #9 stack at
 `83fba93ff1abb4b635f044be36a24d50365200bf`.
