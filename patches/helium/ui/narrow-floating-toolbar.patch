@@ -1,0 +1,853 @@
+--- src.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.h
++++ src/chrome/browser/ui/views/frame/browser_frame_view_mac.h
+@@ -142,9 +142,15 @@
+   void ScheduleFullscreenChromeGeometrySample(base::TimeDelta delay);
+   void SampleFullscreenChromeGeometry();
+   void LayoutWindowControlsOverlay();
++  int GetMinimumWindowWidth() const;
++  std::optional<gfx::Rect> GetMinimumWidthAdjustment() const;
++  void ApplyMinimumWidthAdjustment();
+   void UpdateFloatingWindowControls(bool presented);
+-  void UpdateFloatingToolbar(const gfx::Rect& region, bool presented);
+-  int FloatingToolbarWidth();
++  void UpdateFloatingToolbar(const gfx::Rect& region,
++                             bool presented,
++                             int navigation_width,
++                             int toolbar_width);
++  void EnsureFloatingToolbar();
+   void UpdateFloatingSidebar(bool top_presented,
+                              const gfx::Rect& toolbar_toggle_bounds = {});
+   void ResetFloatingSidebar();
+@@ -242,7 +248,8 @@
+   std::optional<remote_cocoa::mojom::ToolbarVisibilityStyle>
+       current_toolbar_style_;
+ 
+-  base::WeakPtrFactory<BrowserFrameViewMac> page_top_drag_weak_factory_{this};
++  bool minimum_width_resize_pending_ = false;
++  base::WeakPtrFactory<BrowserFrameViewMac> weak_factory_{this};
+   views::ViewTracker bookmarks_toolbar_host_;
+   views::ViewTracker side_panel_divider_host_;
+   HeliumSidebarDivider* __strong side_panel_divider_ = nil;
+--- src.orig/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ src/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -25,6 +25,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "cc/base/region.h"
+@@ -43,6 +44,7 @@
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/cocoa/fullscreen/fullscreen_menubar_tracker.h"
+@@ -109,6 +111,7 @@
+ #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
+ #include "chrome/browser/ui/views/toolbar/reload_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+@@ -205,65 +208,103 @@
+ constexpr int kExpandedAddressBarMaxWidth = 724;
+ constexpr int kAddressResultOutset = kHeliumNativeResultInset + 4;
+ 
+-// Count intended layout visibility, not the previous painted layout. New
+-// actions and zero-width containers can be temporarily hidden by animation or
+-// overflow; consulting GetVisible() would prevent them from receiving space.
+-void CollectFloatingToolbarButtons(views::View* view,
+-                                   std::vector<views::View*>& buttons) {
+-  bool visible = view->GetVisible();
+-  if (auto* parent = view->parent()) {
+-    if (auto* layout = ui::metadata::AsClass<views::LayoutManagerBase>(
+-            parent->GetLayoutManager())) {
+-      visible = layout->CanBeVisible(view);
+-    }
+-  }
+-  if (!visible) {
++constexpr int kPreferredMinimumCapsuleWidth = 400;
++constexpr int kFloatingControlGap = 12;
++
++int WidthWithControlGap(int width) {
++  return width > 0 ? width + kFloatingControlGap : 0;
++}
++
++void CollectVisibleFloatingToolbarButtons(views::View* view,
++                                          std::vector<views::View*>& buttons) {
++  if (!view->GetVisible()) {
+     return;
+   }
+   if (views::Button::AsButton(view)) {
+-    if (!view->GetPreferredSize().IsEmpty()) {
+-      buttons.push_back(view);
+-    }
++    buttons.push_back(view);
+     return;
+   }
+   for (views::View* child : view->children()) {
+-    CollectFloatingToolbarButtons(child, buttons);
++    CollectVisibleFloatingToolbarButtons(child, buttons);
+   }
+ }
+ 
+-// Use the same slots for measuring the child window and laying out its
+-// controls. The widget can still have its previous bounds while a preference
+-// or an animated action changes the width of the row.
+ class FloatingToolbarLayout : public views::LayoutManagerBase {
++ public:
++  int MenuWidth() const {
++    for (views::View* child : host_view()->children()) {
++      if (IsMenu(*child) && IsChildIncludedInLayout(child)) {
++        return ToolbarIconContainerView::FloatingButtonWidth(*child);
++      }
++    }
++    return 0;
++  }
++
++  void SetWidthBudget(int optional_width, bool show_menu) {
++    if (optional_width_ == optional_width && show_menu_ == show_menu) {
++      return;
++    }
++    optional_width_ = optional_width;
++    show_menu_ = show_menu;
++    InvalidateHost(true);
++  }
++
+  protected:
+   views::ProposedLayout CalculateProposedLayout(
+       const views::SizeBounds&) const override {
+     views::ProposedLayout layout;
++    const int height = helium::kNativeToolbarControlHeight;
++    int remaining = optional_width_;
+     int x = 0;
+     for (views::View* child : host_view()->children()) {
+-      if (!IsChildIncludedInLayout(child)) {
++      if (child->GetProperty(views::kViewIgnoredByLayoutKey)) {
+         continue;
+       }
+-      std::vector<views::View*> buttons;
+-      CollectFloatingToolbarButtons(child, buttons);
+-      if (buttons.empty()) {
+-        layout.child_layouts.emplace_back(child, false);
+-        continue;
+-      }
+-      int slots_width = 0;
+-      for (const views::View* button : buttons) {
+-        slots_width += std::max(helium::kNativeToolbarControlHeight,
+-                                button->GetPreferredSize().width());
++      int width = 0;
++      if (IsChildIncludedInLayout(child)) {
++        if (IsMenu(*child)) {
++          width = show_menu_
++                      ? ToolbarIconContainerView::FloatingButtonWidth(*child)
++                      : 0;
++        } else if (remaining > 0) {
++          if (auto* container = views::AsViewClass<ToolbarIconContainerView>(
++                  child)) {
++            auto& manager = *container->GetAnimatingLayoutManager();
++            width = ToolbarIconContainerView::GetFloatingLayout(
++                        *container, manager, remaining).host_size.width();
++            const int preferred_width =
++                ToolbarIconContainerView::GetFloatingLayout(
++                    *container, manager, {}).host_size.width();
++            remaining = width < preferred_width ? 0 : remaining - width;
++          } else if (views::Button::AsButton(child)) {
++            const int preferred_width =
++                ToolbarIconContainerView::FloatingButtonWidth(*child);
++            if (preferred_width <= remaining) {
++              width = preferred_width;
++              remaining -= width;
++            } else {
++              remaining = 0;
++            }
++          }
++        }
+       }
+-      const int width = std::max(slots_width, child->GetPreferredSize().width());
+       layout.child_layouts.emplace_back(
+-          child, true,
+-          gfx::Rect(x, 0, width, helium::kNativeToolbarControlHeight));
++          child, width > 0, gfx::Rect(x, 0, width, height),
++          views::SizeBounds(width, height));
+       x += width;
+     }
+-    layout.host_size = gfx::Size(x, helium::kNativeToolbarControlHeight);
++    layout.host_size = gfx::Size(x, height);
+     return layout;
+   }
++
++ private:
++  static bool IsMenu(const views::View& child) {
++    return child.GetProperty(views::kElementIdentifierKey) ==
++           kToolbarAppMenuButtonElementId;
++  }
++
++  int optional_width_ = 0;
++  bool show_menu_ = false;
+ };
+ 
+ int FloatingNavigationWidth(BrowserView* view) {
+@@ -4688,7 +4729,7 @@
+ }
+ 
+ BrowserFrameViewMac::~BrowserFrameViewMac() {
+-  page_top_drag_weak_factory_.InvalidateWeakPtrs();
++  weak_factory_.InvalidateWeakPtrs();
+   [fullscreen_chrome_geometry_timer_ invalidate];
+   if (page_top_drag_monitor_) {
+     [NSEvent removeMonitor:page_top_drag_monitor_];
+@@ -5182,6 +5223,61 @@
+ 
+ void BrowserFrameViewMac::UpdateMinimumSize() {
+   GetWidget()->OnSizeConstraintsChanged();
++  if (minimum_width_resize_pending_ || !GetMinimumWidthAdjustment()) {
++    return;
++  }
++
++  // Apply window growth after layout. Re-read the minimum then, since opening
++  // a side panel sets its entry width after the initial visibility change.
++  minimum_width_resize_pending_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&BrowserFrameViewMac::ApplyMinimumWidthAdjustment,
++                                weak_factory_.GetWeakPtr()));
++}
++
++int BrowserFrameViewMac::GetMinimumWindowWidth() const {
++  constexpr int kMinimumBrowserWidth = 320;
++  int width = kMinimumBrowserWidth;
++  auto* view = GetBrowserView();
++  if (view->IsZenModeSideChromePinned() &&
++      view->ShouldDrawVerticalTabStrip() && !view->IsVerticalTabStripCollapsed()) {
++    if (const auto* sidebar =
++            static_cast<VerticalTabStripRegionView*>(view->GetSidebarView())) {
++      width += std::max(sidebar->GetMinimumSize().width(),
++                        sidebar->uncollapsed_width());
++    }
++  }
++  if (const auto* panel = view->side_panel(); panel &&
++      (panel->state() == SidePanel::State::kOpening ||
++       panel->state() == SidePanel::State::kOpen)) {
++    width += std::max(panel->GetMinimumSize().width(),
++                      panel->GetPreferredSize().width());
++  }
++  return width;
++}
++
++std::optional<gfx::Rect> BrowserFrameViewMac::GetMinimumWidthAdjustment() const {
++  const auto* widget = GetWidget();
++  if (headless::IsHeadlessMode() || !GetBrowserView()->GetIsNormalType() ||
++      !widget || widget->IsClosed() || !widget->IsVisible() ||
++      widget->IsFullscreen() || widget->IsMaximized() || widget->IsMinimized()) {
++    return std::nullopt;
++  }
++
++  gfx::Rect bounds = widget->GetWindowBoundsInScreen();
++  const int minimum_width = GetMinimumWindowWidth();
++  if (bounds.width() >= minimum_width) {
++    return std::nullopt;
++  }
++  bounds.set_width(minimum_width);
++  return bounds;
++}
++
++void BrowserFrameViewMac::ApplyMinimumWidthAdjustment() {
++  minimum_width_resize_pending_ = false;
++  if (auto bounds = GetMinimumWidthAdjustment()) {
++    GetWidget()->SetBoundsConstrained(*bounds);
++  }
+ }
+ 
+ void BrowserFrameViewMac::WindowControlsOverlayEnabledChanged() {
+@@ -5210,6 +5306,9 @@
+   // width rather than their current width. This 4:3 ratio was chosen
+   // empirically because it looks decent for both tabbed and untabbed browsers.
+   client_size.SetToMax(gfx::Size(0, (client_size.width() * 3) / 4));
++  if (GetBrowserView()->GetIsNormalType()) {
++    client_size.set_width(GetMinimumWindowWidth());
++  }
+ 
+   return client_size;
+ }
+@@ -5390,7 +5489,7 @@
+ 
+ void BrowserFrameViewMac::ScheduleFullscreenChromeGeometrySample(
+     base::TimeDelta delay) {
+-  auto weak = page_top_drag_weak_factory_.GetWeakPtr();
++  auto weak = weak_factory_.GetWeakPtr();
+   fullscreen_chrome_geometry_timer_ =
+       [NSTimer timerWithTimeInterval:delay.InSecondsF()
+                              repeats:NO
+@@ -5507,7 +5606,7 @@
+   }
+   UpdateFullscreenChromeGeometryTimer();
+   if (!page_top_drag_monitor_ && HasFloatingAddressBar()) {
+-    auto weak = page_top_drag_weak_factory_.GetWeakPtr();
++    auto weak = weak_factory_.GetWeakPtr();
+     page_top_drag_monitor_ = [NSEvent
+         addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown |
+                                             NSEventMaskLeftMouseDragged |
+@@ -5554,7 +5653,9 @@
+        !dragging && !resizing && !window_menu_open && !customize_open &&
+        ((!GetWidget()->IsActive() && !command_bar_open && !bubble_open) ||
+         !NSApp.active))) {
+-    UpdateFloatingToolbar(gfx::Rect(), false);
++    UpdateFloatingToolbar(gfx::Rect(), false,
++                          FloatingNavigationWidth(browser_view),
++                          floating_toolbar_target_bounds_.width());
+     UpdateFloatingWindowControls(false);
+     UpdateFloatingSidebar(false);
+     [floating_address_bar_ setPresented:NO];
+@@ -5581,76 +5682,94 @@
+                                               sidebar->GetLocalBounds());
+     }
+   }
+-  // Treat the sidebar's inner edge as a content edge in both pinned and
+-  // revealed states, including when the sidebar overlaps the page.
++  // Use the same sidebar edge for pinned and revealed sidebars, including
++  // when the revealed sidebar overlaps the page.
++  const bool right_sidebar = browser_view->IsVerticalTabStripRightAligned();
++  gfx::Rect header_area = browser_view->GetLocalBounds();
+   if (!side.IsEmpty()) {
+-    if (browser_view->IsVerticalTabStripRightAligned()) {
+-      content.set_width(std::max(
+-          0, std::min(content.right(), side.x()) - content.x()));
++    if (right_sidebar) {
++      header_area.set_width(std::clamp(side.x(), 0, header_area.width()));
+     } else {
+-      const int right = content.right();
+-      content.set_x(std::max(content.x(), side.right()));
+-      content.set_width(std::max(0, right - content.x()));
++      header_area.Inset(gfx::Insets::TLBR(
++          0, std::clamp(side.right(), 0, header_area.width()), 0, 0));
+     }
+   }
+-  const int toolbar_width = FloatingToolbarWidth();
++  content.Intersect(header_area);
+   // Fixed traffic lights have priority when the left sidebar is absent.
+   const int controls_right =
+-      8 + base::ClampCeil(helium::NativeWindowControlsWidth(
+-              GetWidget()->GetNativeWindow().GetNativeNSWindow()));
+-  const int leading =
+-      std::max(content.x() + kGlassControlInset, controls_right + 8);
+-  int trailing =
+-      std::min(content.right() - kGlassControlInset,
+-               browser_view->width() - kGlassControlInset);
++      16 + base::ClampCeil(helium::NativeWindowControlsWidth(
++               GetWidget()->GetNativeWindow().GetNativeNSWindow()));
+   const int top = kGlassControlInset + TopUIFullscreenYOffset();
+-  const int navigation_width = FloatingNavigationWidth(browser_view);
+-  const int address_left =
+-      leading + (navigation_width > 0 ? navigation_width + 12 : 0);
+-  int address_right =
+-      trailing - toolbar_width - (toolbar_width > 0 ? 12 : 0);
+-  constexpr int kMinimumCapsuleWidth = 160;
+-  const bool show_toggle = browser_view->GetProfile()->GetPrefs()->GetBoolean(
+-      prefs::kShowVerticalTabsCollapseButton);
+-  int pill_width = SidebarPillWidth(ShowsNativeTabSearch(browser_view),
+-                                    show_toggle);
+-  const int pill_gap = toolbar_width > 0 ? kGlassControlInset : 12;
+-  const auto fits_pill = [&](int width) {
+-    return trailing - leading >= 2 * kMinimumCapsuleWidth + width + pill_gap &&
+-           address_right - address_left >=
+-               kMinimumCapsuleWidth + width + pill_gap;
++  const int pill_width =
++      right_sidebar && browser_view->ShouldDrawVerticalTabStrip()
++          ? SidebarPillWidth(ShowsNativeTabSearch(browser_view),
++                             browser_view->GetProfile()->GetPrefs()->GetBoolean(
++                                 prefs::kShowVerticalTabsCollapseButton))
++          : 0;
++  const int pill_space = pill_width > 0 ? pill_width + kGlassControlInset : 0;
++  const int height = helium::kNativeToolbarControlHeight;
++  const auto leading_edge = [controls_right](const gfx::Rect& area) {
++    return std::max(area.x() + kGlassControlInset, controls_right);
+   };
+-  if (show_toggle && !fits_pill(pill_width)) {
+-    // Preserve the existing toggle when there is only room for one slot.
+-    pill_width = SidebarPillWidth(false, true);
+-  }
+-  gfx::Rect toolbar_toggle_bounds;
+-  if (pill_width > 0 && browser_view->IsVerticalTabStripRightAligned() &&
+-      browser_view->ShouldDrawVerticalTabStrip() &&
+-      fits_pill(pill_width)) {
+-    toolbar_toggle_bounds =
+-        gfx::Rect(trailing - pill_width, top, pill_width,
+-                  helium::kNativeToolbarControlHeight);
+-    trailing -= pill_width + pill_gap;
+-    address_right -= pill_width + pill_gap;
+-  }
+-  const gfx::Rect bar_region(leading, top, std::max(0, trailing - leading),
+-                             helium::kNativeToolbarControlHeight);
+-  // Reserve the result outset so the expanded capsule fits the width cap.
++  const int header_leading = leading_edge(header_area);
++  int leading = content.IsEmpty() ? header_leading : leading_edge(content);
++  int trailing = content.right() - kGlassControlInset;
++  // Docked DevTools may leave too little space to edit. Borrow only the
++  // space the editor needs so the hidden controls stay hidden as it narrows.
++  constexpr int kUsableCapsuleWidth = 96;
++  const int minimum_header_span =
++      kUsableCapsuleWidth + 2 * kAddressResultOutset + pill_space;
++  if (trailing - leading < minimum_header_span) {
++    trailing = std::min(header_area.right() - kGlassControlInset,
++                        leading + minimum_header_span);
++    leading = std::max(header_leading, trailing - minimum_header_span);
++  }
++  const gfx::Rect toolbar_toggle_bounds(trailing - pill_width, top,
++                                        pill_width, height);
++  const gfx::Rect bar_region(
++      leading, top, std::max(1, trailing - pill_space - leading), height);
++
++  EnsureFloatingToolbar();
++  auto* toolbar_contents = floating_toolbar_widget_->GetContentsView();
++  auto* toolbar_layout =
++      static_cast<FloatingToolbarLayout*>(toolbar_contents->GetLayoutManager());
++  int navigation_width = FloatingNavigationWidth(browser_view);
++  const int menu_width = toolbar_layout->MenuWidth();
++  const int optional_width = bar_region.width() -
++      WidthWithControlGap(navigation_width) - kPreferredMinimumCapsuleWidth -
++      WidthWithControlGap(menu_width) - 2 * kAddressResultOutset;
++  // First reserve navigation and the ellipsis, then spend the remaining
++  // width from the leading end of the action row. If the reserved controls
++  // alone leave less than 400 points, drop both pills in the same layout.
++  if (optional_width < 0) {
++    navigation_width = 0;
++  }
++  const bool dragging_action = floating_toolbar_widget_->dragged_view() != nullptr;
++  if (!dragging_action) {
++    // Without an ellipsis, only spend the inter-pill gap when an action fits.
++    toolbar_layout->SetWidthBudget(
++        std::max(0, optional_width - (menu_width == 0 ? kFloatingControlGap : 0)),
++        optional_width >= 0);
++  }
++  int toolbar_width = toolbar_contents->GetPreferredSize().width();
++  if (dragging_action) {
++    // Drag placeholders must not move the glass or its drop targets.
++    toolbar_width = std::max(toolbar_width,
++                             floating_toolbar_target_bounds_.width());
++  }
++
++  // Reserve the autocomplete outset on both sides before sizing the
++  // collapsed capsule. Opening suggestions keeps the remaining clearance.
++  const int address_left = bar_region.x() + WidthWithControlGap(navigation_width) +
++                           kAddressResultOutset;
++  const int address_right = bar_region.right() - WidthWithControlGap(toolbar_width) -
++                            kAddressResultOutset;
++  // Keep the wide-window half-header limit while letting the address use
++  // more than half when necessary to reach its preferred minimum.
+   const int capsule_width =
+       std::min({kExpandedAddressBarMaxWidth - 2 * kAddressResultOutset,
+-                bar_region.width() / 2, address_right - address_left});
+-  if (capsule_width < kMinimumCapsuleWidth) {
+-    UpdateFloatingToolbar(gfx::Rect(), false);
+-    UpdateFloatingWindowControls(false);
+-    UpdateFloatingSidebar(false);
+-    [floating_address_bar_ setPresented:NO];
+-    floating_address_refresh_timer_->Stop();
+-    if (host) {
+-      host->SetVisible(false);
+-    }
+-    return;
+-  }
++                std::max(kPreferredMinimumCapsuleWidth, bar_region.width() / 2),
++                std::max(1, address_right - address_left)});
+   const int address_outset =
+       floating_address_bar_ ? [floating_address_bar_ horizontalOutset] : 0;
+   const gfx::Rect bounds(
+@@ -5729,7 +5848,7 @@
+           : in_rail || in_sidebar_header || within_retention ||
+                 editing || ([floating_address_bar_ isPresented] &&
+                             (bubble_open || tab_search_open)));
+-  UpdateFloatingToolbar(bar_region, present);
++  UpdateFloatingToolbar(bar_region, present, navigation_width, toolbar_width);
+   UpdateFloatingWindowControls(present);
+   UpdateFloatingSidebar(present, toolbar_toggle_bounds);
+   const bool needs_cursor_poll = browser_view->IsZenModeTopChromePinned()
+@@ -5829,12 +5948,8 @@
+       [floating_window_controls_ hasVisibleControls]);
+ }
+ 
+-int BrowserFrameViewMac::FloatingToolbarWidth() {
++void BrowserFrameViewMac::EnsureFloatingToolbar() {
+   auto* toolbar = GetBrowserView()->toolbar();
+-  if (!HasFloatingAddressBar()) {
+-    ResetFloatingToolbar();
+-    return 0;
+-  }
+   if (!floating_toolbar_widget_) {
+     floating_toolbar_owner_.SetView(toolbar);
+     floating_toolbar_widget_ = std::make_unique<FloatingToolbarWidget>();
+@@ -5876,13 +5991,6 @@
+   }
+   toolbar->SetFloatingNavigation(true);
+   toolbar->SetFloatingControlsHost(floating_toolbar_widget_->GetContentsView());
+-  const int width =
+-      floating_toolbar_widget_->GetContentsView()->GetPreferredSize().width();
+-  if (floating_toolbar_widget_->dragged_view()) {
+-    // Drag placeholders must not move the glass or its drop targets.
+-    return std::max(width, floating_toolbar_target_bounds_.width());
+-  }
+-  return width;
+ }
+ 
+ void BrowserFrameViewMac::ResetFloatingToolbar() {
+@@ -5914,7 +6022,9 @@
+ }
+ 
+ void BrowserFrameViewMac::UpdateFloatingToolbar(const gfx::Rect& region,
+-                                                bool presented) {
++                                                bool presented,
++                                                int navigation_width,
++                                                int width) {
+   auto* view = GetBrowserView();
+   helium::SetNativeToastToolbarPresented(*view, presented,
+                                          TopUIFullscreenYOffset());
+@@ -5950,7 +6060,7 @@
+     floating_navigation_.contentAware = view->GetProfile()->GetPrefs()->GetBoolean(
+         prefs::kHeliumContentAwareChrome);
+     [floating_navigation_ refresh];
+-    const bool has_navigation = FloatingNavigationWidth(view) > 0;
++    const bool has_navigation = navigation_width > 0;
+     if (has_navigation) {
+       [floating_navigation_ setPresented:presented];
+     } else {
+@@ -5965,7 +6075,7 @@
+   }
+   if (!region.IsEmpty() && nav) {
+     nav->SetBoundsRect(gfx::Rect(region.x(), region.y(),
+-                                 FloatingNavigationWidth(view), 36));
++                                 navigation_width, 36));
+     // Cover the gap above controls even while the fullscreen menu bar lowers
+     // them. Only the controls move; the input shield stays at the window top.
+     gfx::Rect drag_bounds(
+@@ -5996,7 +6106,7 @@
+     auto devtools_exclusion = DockedDevToolsHeaderExclusion(view, drag_bounds);
+     devtools_exclusion += -drag_bounds.OffsetFromOrigin();
+     [floating_drag_region_ setDevToolsExclusion:std::move(devtools_exclusion)];
+-    floating_drag_region_.navigationBounds = FloatingNavigationWidth(view) > 0
++    floating_drag_region_.navigationBounds = navigation_width > 0
+         ? [floating_drag_region_ convertRect:floating_navigation_.bounds
+                                    fromView:floating_navigation_]
+         : NSZeroRect;
+@@ -6013,7 +6123,6 @@
+   auto* material_host = floating_toolbar_material_host_.view();
+   NSWindow* window =
+       floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
+-  const int width = FloatingToolbarWidth();
+   if (width == 0) {
+     // Remove both the surface and its input window immediately. Keep the
+     // controls attached so visibility changes can reveal the group again.
+@@ -6061,32 +6170,16 @@
+       floating_toolbar_widget_->SetBounds(bounds);
+       floating_toolbar_target_bounds_ = bounds;
+     }
++    floating_toolbar_widget_->LayoutRootViewIfNecessary();
+     if (layout_changed || !floating_toolbar_presented_) {
++      // Finish the nested layouts against their new slot widths before paint
++      // or pointer feedback sees the previous set of controls.
+       view->toolbar()->AbortToolbarContainerAnimationsForZenReveal();
++      floating_toolbar_widget_->LayoutRootViewIfNecessary();
+     }
+-    // Visibility can change without changing the total width (for example,
+-    // replacing a transient action). Keep hit targets and paint in sync.
+-    floating_toolbar_widget_->LayoutRootViewIfNecessary();
+-    // A nested extension container may retain asymmetric inter-item margins.
+-    // Center the sole button itself, not that container's padded bounds.
+-    auto* contents = floating_toolbar_widget_->GetContentsView();
+     std::vector<views::View*> buttons;
+-    CollectFloatingToolbarButtons(contents, buttons);
+-    if (buttons.size() == 1) {
+-      auto* button = buttons.front();
+-      const gfx::Rect button_bounds = views::View::ConvertRectToTarget(
+-          button, contents, button->GetLocalBounds());
+-      auto* child = button;
+-      while (child->parent() != contents) {
+-        child = child->parent();
+-      }
+-      gfx::Rect child_bounds = child->bounds();
+-      child_bounds.Offset(
+-          std::max(0, (contents->width() - button_bounds.width()) / 2) -
+-              button_bounds.x(),
+-          0);
+-      child->SetBoundsRect(child_bounds);
+-    }
++    CollectVisibleFloatingToolbarButtons(
++        floating_toolbar_widget_->GetContentsView(), buttons);
+     if (!floating_toolbar_presented_) {
+       // Chromium owns NSWindow alpha while waiting for a compositor frame.
+       // Fade the content view so a delayed frame cannot restore a stale zero
+@@ -6723,10 +6816,7 @@
+                            sidebar_bounds.y() + top_offset + kGlassControlInset,
+                            pill_width, helium::kNativeToolbarControlHeight);
+   }
+-  const bool search_fits = !right || toolbar_toggle_bounds.IsEmpty() ||
+-                           toolbar_toggle_bounds.width() >= pill_width;
+-  [floating_sidebar_button_ showSearch:show_search && search_fits
+-                           showToggle:show_toggle];
++  [floating_sidebar_button_ showSearch:show_search showToggle:show_toggle];
+   floating_sidebar_button_.themeTintColor =
+       helium::NativeGlassThemeTintColor(view);
+   floating_sidebar_button_.contentAware =
+@@ -6745,13 +6835,26 @@
+   // A dismissal without toolbar bounds can still fade at the last position.
+   const bool can_present = pill_width > 0 &&
+       (right ? !toolbar_toggle_bounds.IsEmpty() || !top_presented : reveal > 0);
+-  if (can_present) {
+-    [floating_sidebar_button_ setPresented:top_presented];
+-  } else {
++  if (!can_present) {
+     [floating_sidebar_button_ setRevealFraction:0];
++    button_host->SetVisible(false);
++  } else if (top_presented) {
++    // A host created before its sidebar has bounds can be hidden by AppKit
++    // after the glass started revealing. Restore the host independently of
++    // the view's hidden bit so that state cannot keep the controls hidden.
++    const bool interrupted_reveal =
++        floating_sidebar_button_.hidden && [floating_sidebar_button_ isPresented];
++    button_host->SetVisible(true);
++    if (interrupted_reveal) {
++      [floating_sidebar_button_ setRevealFraction:1];
++    } else {
++      [floating_sidebar_button_ setPresented:YES];
++    }
++  } else {
++    [floating_sidebar_button_ setPresented:NO];
++    button_host->SetVisible(!floating_sidebar_button_.hidden);
+   }
+-  const bool button_visible = can_present && !floating_sidebar_button_.hidden;
+-  button_host->SetVisible(button_visible);
++  const bool button_visible = button_host->GetVisible();
+   NSView* parent = floating_sidebar_button_.superview;
+   if (button_visible && parent.subviews.lastObject != floating_sidebar_button_) {
+     // NativeViewHosts attach in creation order. A later drag/material host
+--- src.orig/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container_layout.cc
++++ src/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container_layout.cc
+@@ -9,22 +9,22 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/views/view_class_properties.h"
+ 
+ views::ProposedLayout
+ PinnedToolbarActionsContainerLayout::CalculateProposedLayout(
+     const views::SizeBounds& size_bounds) const {
+-  views::ProposedLayout layout;
++  if (helium::IsFloatingToolbarControl(host_view())) {
++    return ToolbarIconContainerView::GetFloatingLayout(
++        *host_view(), *this, size_bounds.width());
++  }
+ 
+-  const bool floating = helium::IsFloatingToolbarControl(host_view());
+-  const gfx::Insets interior_margin = floating ? gfx::Insets() : interior_margin_;
+-  auto margins_for = [floating](const views::View* child) {
+-    return floating ? gfx::Insets() : *child->GetProperty(views::kMarginsKey);
+-  };
++  views::ProposedLayout layout;
+   const bool size_bounded = size_bounds.is_fully_bounded();
+   int remaining_width =
+-      size_bounded ? (size_bounds.width().value() - interior_margin.width())
++      size_bounded ? (size_bounds.width().value() - interior_margin_.width())
+                    : 0;
+   bool has_found_button_forced_visible = false;
+   int mid_priority_width = 0;
+@@ -35,15 +35,14 @@
+   // needed for medium priority views.
+   if (size_bounded) {
+     for (views::View* child : host_view()->children()) {
+-      if (!IsChildIncludedInLayout(child) ||
+-          (floating && !views::Button::AsButton(child))) {
++      if (!IsChildIncludedInLayout(child)) {
+         continue;
+       }
+       const PinnedToolbarActionFlexPriority priority =
+           static_cast<PinnedToolbarActionFlexPriority>(
+               child->GetProperty(kToolbarButtonFlexPriorityKey));
+       gfx::Size preferred_size = child->GetPreferredSize();
+-      preferred_size.Enlarge(margins_for(child).width(), 0);
++      preferred_size.Enlarge(child->GetProperty(views::kMarginsKey)->width(), 0);
+ 
+       // Include forced visible views.
+       if (priority == PinnedToolbarActionFlexPriority::kHigh) {
+@@ -86,8 +85,7 @@
+   size_t divider_index = 0;
+   int divider_width = 0;
+   for (const auto& i : std::views::reverse(host_view()->children())) {
+-    if (!IsChildIncludedInLayout(i) ||
+-        (floating && !views::Button::AsButton(i))) {
++    if (!IsChildIncludedInLayout(i)) {
+       index--;
+       continue;
+     }
+@@ -96,13 +94,13 @@
+     if (!views::Button::AsButton(i)) {
+       divider_index = index;
+       divider_width = i->GetPreferredSize().width() +
+-                      margins_for(i).width();
++                      i->GetProperty(views::kMarginsKey)->width();
+       index--;
+       continue;
+     }
+     // Get the preferred size and include the divider width if this view is
+     // causing the divider to need to be shown.
+-    const int margin_width = margins_for(i).width();
++    const int margin_width = i->GetProperty(views::kMarginsKey)->width();
+     gfx::Size preferred_size = i->GetPreferredSize();
+     preferred_size.Enlarge(margin_width, 0);
+     if (divider_index > index && !divider_space_preallocated) {
+@@ -145,22 +143,15 @@
+   }
+ 
+   // 4. Create layout based on prior calculations.
+-  int total_width = interior_margin.width();
+-  int left = interior_margin.left();
++  int total_width = interior_margin_.width();
++  int left = interior_margin_.left();
+   index = 0;
+-  int height = GetLayoutConstant(LayoutConstant::kToolbarButtonHeight);
+-  if (floating) {
+-    height = helium::FloatingToolbarButtonSize();
+-    for (const size_t child_index : visible_child_indices) {
+-      height = std::max(
+-          height, host_view()->children()[child_index]->GetPreferredSize().height());
+-    }
+-  }
++  const int height = GetLayoutConstant(LayoutConstant::kToolbarButtonHeight);
+   for (auto view : host_view()->children()) {
+     if (visible_child_indices.size() && index == visible_child_indices.back()) {
+       const gfx::Size preferred_size = view->GetPreferredSize();
+       const int y = (height - preferred_size.height()) / 2;
+-      const gfx::Insets margins = margins_for(view);
++      const gfx::Insets margins = *view->GetProperty(views::kMarginsKey);
+       left += margins.left();
+       layout.child_layouts.emplace_back(views::ChildLayout{
+           view, true,
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ src/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h"
+ 
++#include <algorithm>
+ #include <memory>
+ 
+ #include "base/feature_list.h"
+@@ -15,6 +16,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
+ #include "extensions/common/extension_features.h"
+@@ -31,6 +33,61 @@
+ #include "ui/views/view_observer.h"
+ #include "ui/views/widget/widget.h"
+ 
++namespace {
++
++class ToolbarIconFlexLayout : public views::FlexLayout {
++ protected:
++  views::ProposedLayout CalculateProposedLayout(
++      const views::SizeBounds& size_bounds) const override {
++    if (helium::IsFloatingToolbarControl(host_view())) {
++      return ToolbarIconContainerView::GetFloatingLayout(
++          *host_view(), *this, size_bounds.width());
++    }
++    return FlexLayout::CalculateProposedLayout(size_bounds);
++  }
++};
++
++}  // namespace
++
++int ToolbarIconContainerView::FloatingButtonWidth(const views::View& view) {
++  const gfx::Size size = view.GetPreferredSize();
++  return size.IsEmpty()
++             ? 0
++             : std::max(helium::kNativeToolbarControlHeight, size.width());
++}
++
++views::ProposedLayout ToolbarIconContainerView::GetFloatingLayout(
++    const views::View& host,
++    const views::LayoutManagerBase& manager,
++    views::SizeBound available_width) {
++  views::ProposedLayout layout;
++  const int height = helium::kNativeToolbarControlHeight;
++  int x = 0;
++  for (views::View* child : host.children()) {
++    if (child->GetProperty(views::kViewIgnoredByLayoutKey)) {
++      continue;
++    }
++    const int slot = manager.CanBeVisible(child) && views::Button::AsButton(child)
++                         ? FloatingButtonWidth(*child)
++                         : 0;
++    if (slot == 0 || available_width < x + slot) {
++      layout.child_layouts.emplace_back(child, false);
++      if (slot > 0) {
++        available_width = x;
++      }
++      continue;
++    }
++    const gfx::Size size = child->GetPreferredSize();
++    layout.child_layouts.emplace_back(
++        child, true,
++        gfx::Rect(x + (slot - size.width()) / 2,
++                  (height - size.height()) / 2, size.width(), size.height()));
++    x += slot;
++  }
++  layout.host_size = gfx::Size(x, height);
++  return layout;
++}
++
+ ToolbarIconContainerView::RoundRectBorder::RoundRectBorder(views::View* parent)
+     : parent_(parent) {
+   layer_.set_delegate(this);
+@@ -129,7 +186,7 @@
+       views::AnimatingLayoutManager::FadeInOutMode::kSlideFromTrailingEdge);
+   if (use_default_target_layout) {
+     auto* flex_layout = animating_layout->SetTargetLayoutManager(
+-        std::make_unique<views::FlexLayout>());
++        std::make_unique<ToolbarIconFlexLayout>());
+     flex_layout->SetCollapseMargins(true)
+         .SetIgnoreDefaultMainAxisMargins(true)
+         .SetDefault(
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h
++++ src/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h
+@@ -61,6 +61,14 @@
+   // Provides access to the flex layout in the animating layout manager.
+   views::FlexLayout* GetTargetLayoutManager();
+ 
++  // Floating containers use whole icon slots and keep a contiguous prefix
++  // when the address capsule leaves them only part of their preferred width.
++  static int FloatingButtonWidth(const views::View& view);
++  static views::ProposedLayout GetFloatingLayout(
++      const views::View& host,
++      const views::LayoutManagerBase& layout,
++      views::SizeBound available_width);
++
+  protected:
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+ 
+--- src.orig/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ src/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -3053,7 +3053,14 @@
+         } else {
+           state.view->ClearProperty(views::kMarginsKey);
+         }
+-        AddChildViewAt(state.view->parent()->RemoveChildViewT(state.view.get()),
++        auto* floating_host = state.view->parent();
++        auto* layout = ui::metadata::AsClass<views::LayoutManagerBase>(
++            floating_host->GetLayoutManager());
++        const bool can_be_visible =
++            layout ? layout->CanBeVisible(state.view) : state.view->GetVisible();
++        auto owned_control = floating_host->RemoveChildViewT(state.view.get());
++        owned_control->SetVisible(can_be_visible);
++        AddChildViewAt(std::move(owned_control),
+                        std::min(state.original_index, children().size()));
+         if (state.original_bounds_animation_mode) {
+           if (auto* animation = animation_for(state.view)) {
