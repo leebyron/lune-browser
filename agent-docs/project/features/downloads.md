@@ -13,26 +13,21 @@ hide the header under an open menu. The final release resumes normal retention;
 overlapping menus keep independent holds. Sidebar menus retain their existing
 behavior, and pinning preferences do not change.
 
-The native download control uses a 17 pt medium SF Symbol in a 36 pt target.
-Idle uses `arrow.down.circle`. A new completion adds the checkmark badge,
-pause uses the pause badge, and error uses the xmark badge. Shift the top-right
-badged symbols 1 pt right and up to align the main arrow with the unbadged glyph.
-Missing compound symbols use native SF component artwork.
-Completion attention retains the existing one-minute lifetime and acknowledgment
-behavior. Native status badges replace the old underline and count overlays.
+The floating toolbar draws a centered 17 pt ring and a downward arrow in a
+36 pt target. Both strokes are 1.3 pt. Download progress sweeps clockwise from
+twelve o’clock with rounded ends over a 25% opacity track.
+
+Completion, pause, and interruption layer the filled `checkmark.circle.fill`,
+`pause.circle.fill`, and `xmark.circle.fill` SF Symbols over the upper-right
+corner of the shared base artwork. A circular cutout extends about 1 pt past
+the badge edge so the toolbar background shows through the gap and the
+symbol’s interior cutout. The icon uses the toolbar’s foreground colors.
+Completion attention lasts one minute or until it is acknowledged.
 
 When a download starts, show a 24 pt indicator for 380 ms. It travels up to
 48 pt right with an ease-out and curves up into the toolbar button as it
 fades. Keep the floating toolbar visible for at least one second after the
 start cue, even when Reduce Motion suppresses the animation.
-
-Downloading uses `arrow.down.circle` with no clock. Its original ring is a 25%
-opacity track with an opaque completed portion, clockwise from twelve o'clock,
-and rounded ends. The renderer draws the original configured SF artwork once
-and applies an opacity mask to its unfinished ring. A filled angular sector
-preserves the original ring's full inner and outer edges; a separately stroked
-arc had clipped those edges and was rejected during visual review. At 100%, the
-result matches the original SF symbol exactly.
 
 The physical floating toolbar host identifies native header controls because
 the inherited sidebar-address preference can remain enabled in that layout.
@@ -77,17 +72,29 @@ button. Hovering Finder brings the symbol to full opacity, highlights only that
 button and replaces the status text with **Show in Finder**. This replaces
 the hover tooltip. The button keeps its accessible action name.
 
+Interrupted transfers use an `exclamationmark.triangle` symbol and the normal
+secondary foreground color for both the symbol and the explanation. When the
+transfer can be resumed or retried, reveal an `arrow.clockwise` quick action
+on row hover or keyboard focus. It uses the same size and foreground as the
+other trailing actions. On hover, the subtitle reads **Resume download**. The
+button dispatches Resume when the existing transfer can continue and Retry
+when it needs to restart.
+
 The in-progress row uses 13 pt SF Symbols in 36 pt targets for Pause, Resume
 and Cancel. Overlap their adjacent edges by 8 pt and split pointer input at
 the midpoint. Hovering an action highlights only its circle and replaces the
-status subtitle with **Pause Download**, **Resume Download**, or
+status subtitle with **Pause Download**, **Resume download**, or
 **Cancel Download** in place of a tooltip. Move the
 progress bar 1 pt up within the same row height. Canceled rows use the
 `x.circle` SF Symbol.
 
 The signed platform input `inputs/downloads-popover-2/macos` selects the reviewed native popover, download-start cue, and opening countdown for future main builds. [Downloads and browser chrome validation](../builds/2026-11-24-downloads-popover.json).
 
-## Published source and build inclusion
+The owner approved the revised toolbar artwork and failed row on December 2,
+2026. They are selected by the signed `inputs/downloads-toolbar-artwork-1/macos`
+input. [Paired build and validation evidence](../builds/2026-12-02-downloads-artwork.json).
+
+## November 9 source and validation
 
 The platform branch `downloads-menu-status-icons` contains three signed,
 single-thesis commits, each changing its own patch and series entry:
@@ -98,11 +105,11 @@ single-thesis commits, each changing its own patch and series entry:
 
 The signed permanent input `inputs/downloads-1/macos` selects the final commit.
 The development lock and ordered patch manifest adopt it for both arm64 and
-x86_64. Its parent is the current main input
+x86_64. Its parent was the main input
 `c4f0680e7b37bc5585624b357eba827da88d8647`, preserving the separate Dock-prompt
 removal and older-macOS fixes. Existing frozen release inputs remain unchanged.
 
-## Validation and limits
+### November 9 validation and limits
 
 The patches were refreshed through quilt and unmerged into the platform stack.
 Strict replay with zero fuzz and zero offsets reproduces all 15 accepted source
