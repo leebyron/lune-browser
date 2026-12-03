@@ -1,0 +1,302 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -337,6 +337,11 @@ void HeliumCommandBarController::Show(gf
+ 
+ void HeliumCommandBarController::ShowWithMode(
+     gfx::NativeView parent, const std::u16string& initial_query, Mode mode) {
++#if BUILDFLAG(IS_MAC)
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser_)) {
++    view->DismissToolbarPopover();
++  }
++#endif
+   if (widget_) {
+     widget_->Activate();
+     return;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -162,6 +162,8 @@
+ #include "ui/color/color_provider_manager.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/events/base_event_utils.h"
++#include "ui/events/event.h"
++#include "ui/views/focus/focus_manager.h"
+ #include "ui/events/keycodes/keyboard_code_conversion_mac.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+@@ -3313,12 +3315,76 @@ class SiteInfoSwitchRowHandler : public
+ };
+ 
+ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(SiteInfoSwitchRowHandler, kSiteInfoSwitchRow)
++
++struct ActiveToolbarPopover {
++  explicit ActiveToolbarPopover(base::WeakPtr<views::Widget> popup)
++      : widget(std::move(popup)) {}
++
++  ~ActiveToolbarPopover() {
++    if (shortcut_monitor) {
++      [NSEvent removeMonitor:shortcut_monitor];
++    }
++  }
++
++  base::WeakPtr<views::Widget> widget;
++  id __strong shortcut_monitor = nil;
++};
++
+ }  // namespace
+ 
+ DEFINE_UI_CLASS_PROPERTY_TYPE(SiteInfoSwitchRowHandler*)
++DEFINE_UI_CLASS_PROPERTY_TYPE(ActiveToolbarPopover*)
+ 
+ namespace {
+ 
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(ActiveToolbarPopover, kActiveToolbarPopover)
++
++BrowserView* BrowserForPopoverAnchor(NSWindow* window) {
++  for (; window; window = window.parentWindow) {
++    if (auto* browser =
++            BrowserView::GetBrowserViewForNativeWindow(gfx::NativeWindow(window))) {
++      return browser;
++    }
++  }
++  return nullptr;
++}
++
++bool ForwardUnclaimedPopoverShortcut(views::Widget& popover,
++                                      BrowserView& owner,
++                                      NSEvent* event) {
++  ui::KeyEvent key{gfx::NativeEvent(event)};
++  const auto flags = event.modifierFlags;
++  const bool modified =
++      flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
++               NSEventModifierFlagOption);
++  if (!modified && (key.key_code() < ui::VKEY_F1 ||
++                    key.key_code() > ui::VKEY_F24)) {
++    return false;
++  }
++
++  const auto accelerator = ui::Accelerator(key);
++  if (auto* local = popover.GetFocusManager()) {
++    auto* focused = local->GetFocusedView();
++    if (local->shortcut_handling_suspended() ||
++        (focused && focused->SkipDefaultKeyEventProcessing(key))) {
++      return false;
++    }
++    if (local->ProcessAccelerator(accelerator)) {
++      return true;
++    }
++  }
++  if (auto* browser = owner.GetFocusManager();
++      browser && !browser->shortcut_handling_suspended() &&
++      browser->ProcessAccelerator(accelerator)) {
++    return true;
++  }
++  // Leave the browser's native command dispatcher and application menus in
++  // the normal shortcut path when Views does not recognize the key.
++  NSWindow* browser_window = owner.GetNativeWindow().GetNativeNSWindow();
++  return browser_window != event.window &&
++         [browser_window performKeyEquivalent:event];
++}
++
+ void ConfigureSiteInfoPopoverContent(views::View* view) {
+   if (auto* layout = views::AsViewClass<views::FlexLayoutView>(view)) {
+     ConfigureSiteInfoPopoverHeader(*layout);
+@@ -3438,6 +3504,12 @@ class ToolbarPopoverWidget : public view
+ 
+     // The native popover takes key focus and extends below the hover region.
+     // Keep its anchor and the rest of the floating toolbar visible until close.
++    auto* browser = BrowserForPopoverAnchor(positioning_window);
++    auto owner = browser ? browser->GetAsWeakPtr()
++                         : base::WeakPtr<BrowserView>();
++    if (owner) {
++      owner->SetActiveToolbarPopover(GetWidget());
++    }
+     toolbar_reveal_hold_ = BrowserView::HoldChromeRevealForMenu(
+         views::Widget::GetWidgetForNativeWindow(
+             gfx::NativeWindow(positioning_view.window)),
+@@ -3628,6 +3700,11 @@ class ToolbarPopoverWidget : public view
+               return nil;
+             }
+           }
++          if (accepts_focus && related_window &&
++              event.type == NSEventTypeKeyDown && owner &&
++              ForwardUnclaimedPopoverShortcut(*widget, *owner, event)) {
++            return nil;
++          }
+           if (manages_outside_clicks && event.type != NSEventTypeKeyDown) {
+             const NSPoint screen_point = event.window
+                 ? [event.window convertPointToScreen:event.locationInWindow]
+@@ -3768,6 +3845,59 @@ class ToolbarPopoverWidget : public view
+ 
+ }  // namespace
+ 
++void BrowserView::SetActiveToolbarPopover(views::Widget* popover) {
++  if (const auto* active = GetProperty(kActiveToolbarPopover);
++      active && active->widget.get() == popover) {
++    return;
++  }
++
++  auto alive = GetAsWeakPtr();
++  auto incoming = popover->GetWeakPtr();
++  DismissToolbarPopover();
++  if (!alive || !incoming || incoming->IsClosed()) {
++    return;
++  }
++  if (auto* palette = HeliumCommandBarController::From(browser())) {
++    palette->Hide();
++  }
++  if (!alive || !incoming || incoming->IsClosed()) {
++    return;
++  }
++
++  auto active = std::make_unique<ActiveToolbarPopover>(incoming);
++  __weak NSWindow* native_window = incoming->GetNativeWindow().GetNativeNSWindow();
++  // Views popovers such as Media Controls use their own key window. The native
++  // AppKit presenter handles shortcuts on its moved content separately.
++  active->shortcut_monitor = [NSEvent
++      addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
++      handler:^NSEvent*(NSEvent* event) {
++        if (!alive || !incoming || incoming->IsClosed() ||
++            !native_window.isKeyWindow) {
++          return event;
++        }
++        NSWindow* window = event.window ?: NSApp.keyWindow;
++        if ((window == native_window ||
++             window == alive->GetNativeWindow().GetNativeNSWindow()) &&
++            ForwardUnclaimedPopoverShortcut(*incoming, *alive, event)) {
++          return nil;
++        }
++        return event;
++      }];
++  SetProperty(kActiveToolbarPopover, std::move(active));
++}
++
++void BrowserView::DismissToolbarPopover() {
++  auto* active = GetProperty(kActiveToolbarPopover);
++  if (!active) {
++    return;
++  }
++  auto widget = active->widget;
++  ClearProperty(kActiveToolbarPopover);
++  if (widget && !widget->IsClosed()) {
++    widget->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
++  }
++}
++
+ // static
+ views::NativeWidget* BrowserView::CreateDownloadsPopover(
+     views::Widget* widget,
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -495,6 +495,11 @@ class BrowserView : public BrowserWindow
+   bool ShowToolbarPopover(ToolbarPopover popover);
+   bool ShowFloatingSiteInformation();
+ 
++  // The window owns one toolbar popover at a time. Command and tab search
++  // replace it when they open.
++  void SetActiveToolbarPopover(views::Widget* popover);
++  void DismissToolbarPopover();
++
+   static views::NativeWidget* CreateDownloadsPopover(
+       views::Widget* widget,
+       gfx::NativeView browser_view,
+--- a/chrome/browser/ui/views/global_media_controls/media_dialog_view.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_dialog_view.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_dialog_view_observer.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_item_ui_helper.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h"
+@@ -219,10 +220,12 @@ bool MediaDialogView::has_been_opened_ =
+ views::Widget* MediaDialogView::ShowDialogFromToolbar(
+     views::BubbleAnchor anchor,
+     MediaNotificationService* service,
+-    Profile* profile) {
++    Profile* profile,
++    BrowserWindowInterface* browser) {
+   return ShowDialog(
+       anchor, views::BubbleBorder::TOP_RIGHT, service, profile, nullptr,
+-      global_media_controls::GlobalMediaControlsEntryPoint::kToolbarIcon);
++      global_media_controls::GlobalMediaControlsEntryPoint::kToolbarIcon,
++      browser);
+ }
+ 
+ // static
+@@ -246,7 +249,8 @@ views::Widget* MediaDialogView::ShowDial
+     MediaNotificationService* service,
+     Profile* profile,
+     content::WebContents* contents,
+-    global_media_controls::GlobalMediaControlsEntryPoint entry_point) {
++    global_media_controls::GlobalMediaControlsEntryPoint entry_point,
++    BrowserWindowInterface* toolbar_browser) {
+   CHECK(service, base::NotFatalUntil::M162);
+   // Hide the previous instance if it exists, since there can only be one dialog
+   // instance at a time.
+@@ -259,6 +263,13 @@ views::Widget* MediaDialogView::ShowDial
+ 
+   views::Widget* widget =
+       views::BubbleDialogDelegateView::CreateBubble(instance_);
++#if BUILDFLAG(IS_MAC)
++  if (toolbar_browser) {
++    if (auto* view = BrowserView::GetBrowserViewForBrowser(toolbar_browser)) {
++      view->SetActiveToolbarPopover(widget);
++    }
++  }
++#endif
+   widget->Show();
+ 
+   base::UmaHistogramBoolean("Media.GlobalMediaControls.RepeatUsage",
+--- a/chrome/browser/ui/views/global_media_controls/media_dialog_view.h
++++ b/chrome/browser/ui/views/global_media_controls/media_dialog_view.h
+@@ -27,6 +27,7 @@
+ #include "ui/views/bubble/bubble_anchor.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ 
++class BrowserWindowInterface;
+ class PrefChangeRegistrar;
+ class RichHoverButton;
+ class MediaDialogViewObserver;
+@@ -64,7 +65,8 @@ class MediaDialogView : public views::Bu
+ 
+   static views::Widget* ShowDialogFromToolbar(views::BubbleAnchor anchor,
+                                               MediaNotificationService* service,
+-                                              Profile* profile);
++                                              Profile* profile,
++                                              BrowserWindowInterface* browser = nullptr);
+   static views::Widget* ShowDialogCentered(
+       const gfx::Rect& bounds,
+       MediaNotificationService* service,
+@@ -77,7 +79,8 @@ class MediaDialogView : public views::Bu
+       MediaNotificationService* service,
+       Profile* profile,
+       content::WebContents* contents,
+-      global_media_controls::GlobalMediaControlsEntryPoint entry_point);
++      global_media_controls::GlobalMediaControlsEntryPoint entry_point,
++      BrowserWindowInterface* toolbar_browser = nullptr);
+ 
+   static void HideDialog();
+   static bool IsShowing();
+--- a/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
+@@ -136,7 +136,7 @@ void MediaToolbarButtonView::OnClicked()
+         browser_view && (!browser_view->IsVerticalAddressBarInSidebar() ||
+                          GetWidget() != browser_view->GetWidget()));
+     auto* widget = MediaDialogView::ShowDialogFromToolbar(
+-        GetBubbleAnchor(), service_, browser_->GetProfile());
++        GetBubbleAnchor(), service_, browser_->GetProfile(), browser_);
+     widget->widget_delegate()->RegisterWindowClosingCallback(
+         base::BindOnce([](base::ScopedClosureRunner) {}, std::move(reveal_hold)));
+ #else
+--- a/chrome/browser/ui/views/toolbar/webui_media_toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/webui_media_toolbar_button.cc
+@@ -191,7 +191,7 @@ void WebUIMediaToolbarButton::ShowBubble
+ 
+   views::Widget* const widget = MediaDialogView::ShowDialogFromToolbar(
+       views::BubbleAnchor(element), service_,
+-      delegate_->GetBrowser()->GetProfile());
++      delegate_->GetBrowser()->GetProfile(), delegate_->GetBrowser());
+   dialog_widget_observation_.Observe(widget);
+ 
+   // Note that this is deliberately not done above, when the button is still
