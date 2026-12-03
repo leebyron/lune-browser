@@ -1,0 +1,154 @@
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
+@@ -915,7 +915,8 @@ void DownloadBubbleRowView::OnMainButton
+     return;
+   }
+   if (input_protector_->IsPossiblyUnintendedInteraction(
+-          event, /*allow_key_events=*/false)) {
++          event, /*allow_key_events=*/BUILDFLAG(IS_MAC) && event.IsKeyEvent() &&
++                     !event.AsKeyEvent()->is_repeat())) {
+     return;
+   }
+   if (info_->has_subpage()) {
+@@ -934,7 +935,8 @@ void DownloadBubbleRowView::OnActionButt
+     const ui::Event& event) {
+   if (!bubble_controller_ || !info_->model() ||
+       input_protector_->IsPossiblyUnintendedInteraction(
+-          event, /*allow_key_events=*/false)) {
++          event, /*allow_key_events=*/BUILDFLAG(IS_MAC) && event.IsKeyEvent() &&
++                     !event.AsKeyEvent()->is_repeat())) {
+     return;
+   }
+   bubble_controller_->ProcessDownloadButtonPress(info_->model()->GetWeakPtr(),
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3349,16 +3349,19 @@ BrowserView* BrowserForPopoverAnchor(NSW
+   return nullptr;
+ }
+ 
+-bool ForwardUnclaimedPopoverShortcut(views::Widget& popover,
+-                                      BrowserView& owner,
+-                                      NSEvent* event) {
++bool HandleToolbarPopoverKey(views::Widget& popover,
++                             BrowserView* owner,
++                             NSEvent* event) {
+   ui::KeyEvent key{gfx::NativeEvent(event)};
++  if (helium::popover_row::ActivateFocusedButton(*popover.GetRootView(), key)) {
++    return true;
++  }
+   const auto flags = event.modifierFlags;
+   const bool modified =
+       flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                NSEventModifierFlagOption);
+-  if (!modified && (key.key_code() < ui::VKEY_F1 ||
+-                    key.key_code() > ui::VKEY_F24)) {
++  if (!owner || (!modified && (key.key_code() < ui::VKEY_F1 ||
++                               key.key_code() > ui::VKEY_F24))) {
+     return false;
+   }
+ 
+@@ -3373,14 +3376,14 @@ bool ForwardUnclaimedPopoverShortcut(vie
+       return true;
+     }
+   }
+-  if (auto* browser = owner.GetFocusManager();
++  if (auto* browser = owner->GetFocusManager();
+       browser && !browser->shortcut_handling_suspended() &&
+       browser->ProcessAccelerator(accelerator)) {
+     return true;
+   }
+   // Leave the browser's native command dispatcher and application menus in
+   // the normal shortcut path when Views does not recognize the key.
+-  NSWindow* browser_window = owner.GetNativeWindow().GetNativeNSWindow();
++  NSWindow* browser_window = owner->GetNativeWindow().GetNativeNSWindow();
+   return browser_window != event.window &&
+          [browser_window performKeyEquivalent:event];
+ }
+@@ -3701,8 +3704,8 @@ class ToolbarPopoverWidget : public view
+             }
+           }
+           if (accepts_focus && related_window &&
+-              event.type == NSEventTypeKeyDown && owner &&
+-              ForwardUnclaimedPopoverShortcut(*widget, *owner, event)) {
++              event.type == NSEventTypeKeyDown &&
++              HandleToolbarPopoverKey(*widget, owner.get(), event)) {
+             return nil;
+           }
+           if (manages_outside_clicks && event.type != NSEventTypeKeyDown) {
+@@ -3878,7 +3881,7 @@ void BrowserView::SetActiveToolbarPopove
+         NSWindow* window = event.window ?: NSApp.keyWindow;
+         if ((window == native_window ||
+              window == alive->GetNativeWindow().GetNativeNSWindow()) &&
+-            ForwardUnclaimedPopoverShortcut(*incoming, *alive, event)) {
++            HandleToolbarPopoverKey(*incoming, alive.get(), event)) {
+           return nil;
+         }
+         return event;
+--- a/chrome/browser/ui/views/helium/native_popover_components.h
++++ b/chrome/browser/ui/views/helium/native_popover_components.h
+@@ -17,6 +17,10 @@ namespace gfx {
+ class Point;
+ }  // namespace gfx
+ 
++namespace ui {
++class KeyEvent;
++}  // namespace ui
++
+ namespace views {
+ class Label;
+ class LabelButton;
+@@ -40,6 +44,7 @@ void ConfigureFooter(views::LabelButton&
+ void SetFocusRow(views::View& row, views::View& primary);
+ void UpdateRowHighlight(views::View& row, const views::View* focused);
+ bool AdvanceFocus(views::View& root, ui::KeyboardCode key);
++bool ActivateFocusedButton(views::View& root, const ui::KeyEvent& event);
+ void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point);
+ 
+ // Adjacent circular controls overlap visually and divide that overlap at its
+--- a/chrome/browser/ui/views/helium/native_popover_components.mm
++++ b/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -16,11 +16,14 @@
+ #include "skia/ext/skia_utils_mac.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/accelerators/accelerator.h"
+ #include "ui/color/color_provider.h"
++#include "ui/events/event.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/separator.h"
+@@ -181,6 +184,29 @@ bool AdvanceFocus(views::View& root, ui:
+   }
+   return true;
+ }
++
++bool ActivateFocusedButton(views::View& root, const ui::KeyEvent& event) {
++  if ((event.key_code() != ui::VKEY_RETURN &&
++       event.key_code() != ui::VKEY_SPACE) ||
++      (event.flags() & (ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN |
++                        ui::EF_ALT_DOWN | ui::EF_COMMAND_DOWN))) {
++    return false;
++  }
++  auto* manager = root.GetFocusManager();
++  auto* button =
++      manager ? views::Button::AsButton(manager->GetFocusedView()) : nullptr;
++  if (!button || !root.Contains(button) || !button->IsFocusable() ||
++      button->GetState() == views::Button::STATE_DISABLED) {
++    return false;
++  }
++
++  // Use the button's normal click path for both keys. In particular, macOS
++  // otherwise routes Return to a dialog's default button.
++  if (!event.is_repeat()) {
++    button->AcceleratorPressed(ui::Accelerator(event));
++  }
++  return true;
++}
+ 
+ void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point) {
+   const auto point = views::View::ConvertPointFromScreen(&root, screen_point);
