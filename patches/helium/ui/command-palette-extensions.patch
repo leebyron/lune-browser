@@ -1,0 +1,548 @@
+--- src.orig/chrome/browser/ui/helium/BUILD.gn
++++ src/chrome/browser/ui/helium/BUILD.gn
+@@ -2,6 +2,8 @@
+ # You can use, redistribute, and/or modify this source code under
+ # the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
++import("//extensions/buildflags/buildflags.gni")
++
+ assert(!is_android)
+ 
+ source_set("command_symbols") {
+@@ -82,7 +84,13 @@
+     "helium_command_bar_view.h",
+   ]
+ 
+-  deps = []
++  deps = [ "//extensions/buildflags" ]
++  if (enable_extensions_core) {
++    deps += [
++      "//chrome/browser/ui/extensions",
++      "//chrome/browser/ui/toolbar",
++    ]
++  }
+   if (is_mac) {
+     sources += [ "helium_command_bar_view_mac.mm" ]
+     deps += [
+@@ -101,6 +109,7 @@
+     ]
+   } else {
+     sources += [ "helium_command_bar_view.cc" ]
++    deps += [ "//components/vector_icons" ]
+   }
+ 
+   public_deps = [
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_commands.cc
++++ src/chrome/browser/ui/helium/helium_command_bar_commands.cc
+@@ -40,9 +40,16 @@
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/web_contents.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "services/media_session/public/mojom/constants.mojom.h"
+ #include "ui/base/l10n/l10n_util.h"
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#endif
++
+ namespace helium_command_bar_model {
+ namespace {
+ namespace symbols = helium::command_symbols;
+@@ -408,6 +415,51 @@
+   // by the catalogue rather than query text, URLs or transient tab identities.
+ }
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++ToolbarActionViewModel* ExtensionActionForItem(
++    BrowserWindowInterface* browser,
++    const HeliumCommandBarItem& item) {
++  auto* container = browser ? ExtensionsContainer::From(*browser) : nullptr;
++  auto* action =
++      container ? container->GetActionForId(item.extension_id) : nullptr;
++  return action && action->GetActionName() == item.title ? action : nullptr;
++}
++
++void AppendExtensionCommands(BrowserWindowInterface* browser,
++                             const std::u16string& query,
++                             std::vector<HeliumCommandBarItem>& items) {
++  auto* strip = browser->GetTabStripModel();
++  if (browser->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL ||
++      !strip || !strip->GetActiveWebContents()) {
++    return;
++  }
++  auto* container = ExtensionsContainer::From(*browser);
++  auto* actions = container ? ToolbarActionsModel::Get(browser->GetProfile())
++                            : nullptr;
++  if (!actions) {
++    return;
++  }
++  for (const auto& id : actions->action_ids()) {
++    auto* action = container->GetActionForId(id);
++    auto name = action ? action->GetActionName() : std::u16string();
++    if (name.empty()) {
++      continue;
++    }
++    const int score =
++        query.empty() ? 1 : ScoreText(base::i18n::ToLower(name), query);
++    if (score > 0) {
++      HeliumCommandBarItem item;
++      item.type = HeliumCommandBarItem::Type::kCommand;
++      item.title = std::move(name);
++      item.extension_id = id;
++      item.symbol_name = "puzzlepiece.extension";
++      item.score = score;
++      items.push_back(std::move(item));
++    }
++  }
++}
++#endif
++
+ }  // namespace
+ 
+ bool IsCommandQuery(const std::u16string& query) {
+@@ -611,6 +663,9 @@
+       items.push_back(std::move(*item));
+     }
+   }
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  AppendExtensionCommands(browser, q, items);
++#endif
+   const auto& usage =
+       browser->GetProfile()->GetOriginalProfile()->GetPrefs()->GetDict(
+           prefs::kHeliumCommandBarCommandUsage);
+@@ -619,6 +674,12 @@
+     if (a.score != b.score) {
+       return a.score > b.score;
+     }
++    if (!a.extension_id.empty() || !b.extension_id.empty()) {
++      if (a.extension_id.empty() != b.extension_id.empty()) {
++        return a.extension_id.empty();
++      }
++      return a.title < b.title;
++    }
+     const auto entry_a =
+         std::ranges::find(kCommands, a.command, &Entry::command);
+     const auto entry_b =
+@@ -629,12 +690,34 @@
+   return items;
+ }
+ 
++bool IsPaletteCommandCurrent(BrowserWindowInterface* browser,
++                             const HeliumCommandBarItem& item) {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (!item.extension_id.empty()) {
++    return ExtensionActionForItem(browser, item) != nullptr;
++  }
++#endif
++  auto current = CommandForId(browser, item.command);
++  return current && current->title == item.title &&
++         current->symbol_name == item.symbol_name &&
++         current->media_request_id == item.media_request_id;
++}
++
+ bool ExecutePaletteCommand(BrowserWindowInterface* browser,
+                            const HeliumCommandBarItem& item) {
+-  auto current = CommandForId(browser, item.command);
+-  if (!current || current->title != item.title ||
+-      current->symbol_name != item.symbol_name ||
+-      current->media_request_id != item.media_request_id) {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (!item.extension_id.empty()) {
++    auto* action = ExtensionActionForItem(browser, item);
++    if (!action) {
++      return false;
++    }
++    // Use the toolbar's user action path for popups, click events, panel
++    // toggles, site permissions, and the page-specific context-menu fallback.
++    action->ExecuteUserAction(ToolbarActionViewModel::InvocationSource::kCommand);
++    return true;
++  }
++#endif
++  if (!IsPaletteCommandCurrent(browser, item)) {
+     return false;
+   }
+   // Record the accepted invocation before a handler can destroy its window
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_commands.h
++++ src/chrome/browser/ui/helium/helium_command_bar_commands.h
+@@ -36,6 +36,8 @@
+     const std::u16string& query,
+     bool commands_only);
+ // Revalidates availability and visible toggle state before dispatch.
++bool IsPaletteCommandCurrent(BrowserWindowInterface* browser,
++                             const HeliumCommandBarItem& item);
+ bool ExecutePaletteCommand(BrowserWindowInterface* browser,
+                            const HeliumCommandBarItem& item);
+ }  // namespace helium_command_bar_model
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ src/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -46,6 +46,7 @@
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
++#include "extensions/buildflags/buildflags.h"
+ #include "ui/base/accelerators/accelerator_manager.h"
+ #include "ui/base/base_window.h"
+ #include "ui/base/l10n/time_format.h"
+@@ -56,6 +57,11 @@
+ #include "ui/views/focus/focus_manager.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#endif
++
+ DEFINE_USER_DATA(HeliumCommandBarController);
+ 
+ namespace {
+@@ -83,6 +89,7 @@
+         a[i].symbol_name != b[i].symbol_name ||
+         a[i].shortcut != b[i].shortcut ||
+         a[i].media_request_id != b[i].media_request_id ||
++        a[i].extension_id != b[i].extension_id ||
+         a[i].site_keyword != b[i].site_keyword ||
+         a[i].site_query != b[i].site_query || a[i].command != b[i].command ||
+         a[i].tab_index != b[i].tab_index ||
+@@ -918,7 +925,47 @@
+   }
+   if (!same) {
+     FetchFavicons();
++    ObserveExtensionIcons();
++  }
++}
++
++void HeliumCommandBarController::ObserveExtensionIcons() {
++  extension_icon_subscriptions_.clear();
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  auto* container = ExtensionsContainer::From(*browser_);
++  if (!view_ || !container) {
++    return;
+   }
++  for (size_t i = 0; i < items_.size(); ++i) {
++    const auto& id = items_[i].extension_id;
++    if (id.empty()) {
++      continue;
++    }
++    if (auto* action = container->GetActionForId(id)) {
++      extension_icon_subscriptions_.push_back(
++          action->RegisterIconUpdateObserver(base::BindRepeating(
++              &HeliumCommandBarController::OnExtensionIconChanged,
++              weak_factory_.GetWeakPtr(), items_seq_, i)));
++      OnExtensionIconChanged(items_seq_, i);
++    }
++  }
++#endif
++}
++
++void HeliumCommandBarController::OnExtensionIconChanged(int seq, size_t index) {
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  if (seq != items_seq_ || !view_ || index >= items_.size()) {
++    return;
++  }
++  auto* container = ExtensionsContainer::From(*browser_);
++  auto* action =
++      container ? container->GetActionForId(items_[index].extension_id) : nullptr;
++  auto* strip = browser_->GetTabStripModel();
++  auto* contents = strip ? strip->GetActiveWebContents() : nullptr;
++  if (action && contents) {
++    view_->SetItemImage(index, action->GetCustomIcon(contents));
++  }
++#endif
+ }
+ 
+ void HeliumCommandBarController::FetchFavicons() {
+@@ -1261,11 +1308,8 @@
+       }
+       auto* strip = browser_->GetTabStripModel();
+       auto* active = strip ? strip->GetActiveWebContents() : nullptr;
+-      auto current =
+-          helium_command_bar_model::CommandForId(browser_, item.command);
+-      if (!active || !current || current->title != item.title ||
+-          current->symbol_name != item.symbol_name ||
+-          current->media_request_id != item.media_request_id) {
++      if (!active ||
++          !helium_command_bar_model::IsPaletteCommandCurrent(browser_, item)) {
+         RefreshCommandState();
+         return;
+       }
+@@ -1295,11 +1339,8 @@
+                   self->RefreshCommandState();
+                   return;
+                 }
+-                auto current = helium_command_bar_model::CommandForId(
+-                    self->browser_, command.command);
+-                if (!current || current->title != command.title ||
+-                    current->symbol_name != command.symbol_name ||
+-                    current->media_request_id != command.media_request_id) {
++                if (!helium_command_bar_model::IsPaletteCommandCurrent(
++                        self->browser_, command)) {
+                   self->RefreshCommandState();
+                   return;
+                 }
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_model.cc
++++ src/chrome/browser/ui/helium/helium_command_bar_model.cc
+@@ -220,7 +220,9 @@
+ 
+ bool SameItem(const HeliumCommandBarItem& a, const HeliumCommandBarItem& b) {
+   return a.type == b.type && a.url == b.url && a.tab_index == b.tab_index &&
+-         a.tab_search_id == b.tab_search_id && a.command == b.command && a.media_request_id == b.media_request_id &&
++         a.tab_search_id == b.tab_search_id && a.command == b.command &&
++         a.extension_id == b.extension_id &&
++         a.media_request_id == b.media_request_id &&
+          a.site_keyword == b.site_keyword && a.site_query == b.site_query;
+ }
+ 
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_model.h
++++ src/chrome/browser/ui/helium/helium_command_bar_model.h
+@@ -53,6 +53,8 @@
+   int tab_index = -1;
+   // Set for kCommand.
+   int command = 0;
++  // Set for commands that invoke an extension's toolbar action.
++  std::string extension_id;
+   // Native SF Symbol for commands; empty for other result providers.
+   std::string symbol_name;
+   // Current configured keyboard shortcut, formatted by the shortcut service.
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_view.cc
++++ src/chrome/browser/ui/helium/helium_command_bar_view.cc
+@@ -9,6 +9,7 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "components/vector_icons/vector_icons.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+@@ -46,8 +47,8 @@
+                            kMarkerWidth - kGap - kIconSize - kGap -
+                            kTagWidth - kGap - 2 * kHorizontalPadding;
+ 
+-const char* TagForType(HeliumCommandBarItem::Type type) {
+-  switch (type) {
++const char* TagForItem(const HeliumCommandBarItem& item) {
++  switch (item.type) {
+     case HeliumCommandBarItem::Type::kOpenTab:
+     case HeliumCommandBarItem::Type::kRecentlyClosedTab:
+     case HeliumCommandBarItem::Type::kTab:
+@@ -57,7 +58,7 @@
+     case HeliumCommandBarItem::Type::kHistory:
+       return "History";
+     case HeliumCommandBarItem::Type::kCommand:
+-      return "Command";
++      return item.extension_id.empty() ? "Command" : "Extension";
+     case HeliumCommandBarItem::Type::kUrl:
+       return "Open";
+     case HeliumCommandBarItem::Type::kSearch:
+@@ -83,7 +84,10 @@
+  public:
+   ResultRowView(HeliumCommandBarItem item,
+                 base::RepeatingClosure on_click,
+-                base::RepeatingClosure on_hover) {
++                base::RepeatingClosure on_hover)
++      : fallback_icon_(item.extension_id.empty()
++                           ? &kGlobeIcon
++                           : &vector_icons::kExtensionOldIcon) {
+     auto* layout = static_cast<views::BoxLayout*>(SetLayoutManager(
+         std::make_unique<views::BoxLayout>(
+             views::BoxLayout::Orientation::kHorizontal,
+@@ -99,10 +103,7 @@
+     icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
+     icon_->SetHorizontalAlignment(views::ImageView::Alignment::kCenter);
+     icon_->SetVerticalAlignment(views::ImageView::Alignment::kCenter);
+-    // Default glyph so rows without a favicon (commands, chrome:// pages)
+-    // still show an icon. Replaced when the favicon arrives.
+-    icon_->SetImage(ui::ImageModel::FromVectorIcon(
+-        kGlobeIcon, ui::kColorMenuIcon, kIconSize));
++    SetImage(gfx::Image());
+     auto* text = AddChildView(std::make_unique<views::View>());
+     text->SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical, gfx::Insets(), 1));
+@@ -142,7 +143,7 @@
+             ? item.shortcut
+             : base::UTF8ToUTF16(item.type == HeliumCommandBarItem::Type::kBang
+                                     ? item.site_keyword
+-                                    : TagForType(item.type));
++                                    : TagForItem(item));
+     auto* tag = AddChildView(std::make_unique<views::Label>(
+         tag_text, views::style::CONTEXT_LABEL, views::style::STYLE_SECONDARY));
+     tag->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+@@ -176,8 +177,10 @@
+   }
+ 
+   void SetImage(const gfx::Image& image) {
+-    icon_->SetImage(
+-        ui::ImageModel::FromImageSkia(*image.ToImageSkia()));
++    icon_->SetImage(image.IsEmpty()
++                        ? ui::ImageModel::FromVectorIcon(
++                              *fallback_icon_, ui::kColorMenuIcon, kIconSize)
++                        : ui::ImageModel::FromImageSkia(image.AsImageSkia()));
+   }
+ 
+   bool OnMousePressed(const ui::MouseEvent& event) override {
+@@ -195,6 +198,7 @@
+   }
+ 
+  private:
++  raw_ptr<const gfx::VectorIcon> fallback_icon_;
+   raw_ptr<views::Label> marker_ = nullptr;
+   raw_ptr<views::ImageView> icon_ = nullptr;
+   raw_ptr<views::Label> title_ = nullptr;
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ src/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -81,6 +81,9 @@
+     case HeliumCommandBarItem::Type::kHistory:
+       return @"History";
+     case HeliumCommandBarItem::Type::kCommand:
++      if (!item.extension_id.empty()) {
++        return @"Extension";
++      }
+       return item.shortcut.empty() ? @"Command"
+                                    : base::SysUTF16ToNSString(item.shortcut);
+     case HeliumCommandBarItem::Type::kUrl:
+@@ -828,10 +831,11 @@
+ }
+ 
+ void HeliumCommandBarView::SetItemImage(size_t index, const gfx::Image& image) {
+-  if (index >= native_->pane.rows.count || image.IsEmpty()) {
++  if (index >= native_->pane.rows.count) {
+     return;
+   }
+-  native_->pane.rows[index].resultImage = image.ToNSImage();
++  native_->pane.rows[index].resultImage =
++      image.IsEmpty() ? nil : image.ToNSImage();
+   native_->pane.rows[index].needsDisplay = YES;
+ }
+ void HeliumCommandBarView::MoveSelection(int delta) {
+--- src.orig/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ src/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -664,6 +664,17 @@
+     base::OnceClosure closure) {
+   // TODO(pbos): Highlight popout differently.
+   CHECK(!popped_out_action_.has_value(), base::NotFatalUntil::M162);
++  // The animation needs a visible toolbar before a keyboard-triggered
++  // popup can get an anchor. The popup holds the reveal after it opens.
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser_)) {
++    auto reveal_hold =
++        BrowserView::HoldChromeRevealForMenu(view->GetWidget(), true);
++    closure = base::BindOnce(
++        [](base::ScopedClosureRunner, base::OnceClosure show_popup) {
++          std::move(show_popup).Run();
++        },
++        std::move(reveal_hold), std::move(closure));
++  }
+   popped_out_action_ = action_id;
+   UpdateIconVisibility(action_id);
+   GetAnimatingLayoutManager()->PostOrQueueAction(std::move(closure));
+--- src.orig/chrome/browser/ui/extensions/extension_action_view_model.cc
++++ src/chrome/browser/ui/extensions/extension_action_view_model.cc
+@@ -296,6 +296,30 @@
+   return ui::ImageModel::FromImageSkia(gfx::ImageSkia(std::move(source), size));
+ }
+ 
++gfx::Image ExtensionActionViewModel::GetCustomIcon(
++    content::WebContents* web_contents) {
++  if (!ExtensionIsValid()) {
++    return {};
++  }
++
++  const int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
++  const gfx::Image icon = icon_factory_.GetIcon(tab_id);
++  auto* default_icon = extension_action_->default_icon_image();
++  if (!default_icon && icon == extension_action_->GetPlaceholderIconImage()) {
++    return {};
++  }
++  if (default_icon && !default_icon->did_complete_initial_load() &&
++      icon == default_icon->image()) {
++    // Request the lazy default artwork. The icon observer repaints the row
++    // once the file is decoded.
++    icon.AsImageSkia().EnsureRepsForSupportedScales();
++    return {};
++  }
++  // The Skia image can receive new scale representations asynchronously.
++  // Wrap it again so callers convert the current version, not a cached one.
++  return gfx::Image(icon.AsImageSkia());
++}
++
+ std::u16string ExtensionActionViewModel::GetActionName() const {
+   if (!ExtensionIsValid()) {
+     return std::u16string();
+--- src.orig/chrome/browser/ui/extensions/extension_action_view_model.h
++++ src/chrome/browser/ui/extensions/extension_action_view_model.h
+@@ -75,6 +75,7 @@
+   ui::ImageModel GetIcon(content::WebContents* web_contents,
+                          const gfx::Size& size,
+                          int artwork_size = 0) override;
++  gfx::Image GetCustomIcon(content::WebContents* web_contents) override;
+   std::u16string GetActionName() const override;
+   std::u16string GetActionTitle(
+       content::WebContents* web_contents) const override;
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_controller.h
++++ src/chrome/browser/ui/helium/helium_command_bar_controller.h
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -145,6 +146,7 @@
+     command_state_timer_.Stop();
+     widget_ = nullptr;
+     view_ = nullptr;
++    extension_icon_subscriptions_.clear();
+     // Same per-invocation rule as Hide(): a focus-loss close must not leak
+     // the scope into the next opening either.
+     mode_ = Mode::kNavigation;
+@@ -166,6 +168,8 @@
+                         history::QueryResults results);
+   void PushItems(std::vector<HeliumCommandBarItem> items);
+   void FetchFavicons();
++  void ObserveExtensionIcons();
++  void OnExtensionIconChanged(int seq, size_t index);
+   // Applies the keyword and retained query while keeping the palette open.
+   void EnterScope(const std::string& keyword,
+                   const std::u16string& query = {},
+@@ -216,6 +220,7 @@
+   // Favicon cache keyed by URL spec; avoids refetching while scrolling keys.
+   std::map<std::string, gfx::Image> favicon_cache_;
+   base::CancelableTaskTracker favicon_tracker_;
++  std::vector<base::CallbackListSubscription> extension_icon_subscriptions_;
+   ui::ScopedUnownedUserData<HeliumCommandBarController> scoped_unowned_user_data_;
+   base::WeakPtrFactory<HeliumCommandBarController> weak_factory_{this};
+ };
+--- src.orig/chrome/browser/ui/helium/helium_command_bar_view.h
++++ src/chrome/browser/ui/helium/helium_command_bar_view.h
+@@ -72,7 +72,7 @@
+ #if BUILDFLAG(IS_MAC)
+   void SetTabSearchMode();
+ #endif
+-  // Sets the favicon for a visible row; no-op if the row is gone.
++  // Sets a visible row's artwork. An empty image restores its fallback.
+   void SetItemImage(size_t index, const gfx::Image& image);
+ 
+   // views::TextfieldController:
+--- src.orig/chrome/browser/ui/toolbar/toolbar_action_view_model.h
++++ src/chrome/browser/ui/toolbar/toolbar_action_view_model.h
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/toolbar/toolbar_action_hover_card_types.h"
+ #include "extensions/browser/permissions/site_permissions_helper.h"
+ #include "ui/base/models/image_model.h"
++#include "ui/gfx/image/image.h"
+ 
+ namespace content {
+ class WebContents;
+@@ -127,6 +128,10 @@
+                                  const gfx::Size& size,
+                          int artwork_size = 0) = 0;
+ 
++  // Authored artwork for the active page. An empty image lets the caller
++  // supply its own placeholder while artwork loads or when none is provided.
++  virtual gfx::Image GetCustomIcon(content::WebContents*) { return {}; }
++
+   // Returns the name of the action.
+   virtual std::u16string GetActionName() const = 0;
+ 
