@@ -1,0 +1,112 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3630,8 +3630,15 @@ class ToolbarPopoverWidget : public view
+     __weak NSWindow* weak_popover_window = popover_window;
+     __weak NSWindow* weak_parent_window = positioning_view.window.parentWindow;
+     auto widget = GetWidget()->GetWeakPtr();
++    NSTrackingArea* pointer_boundary = [[NSTrackingArea alloc]
++        initWithRect:NSZeroRect
++             options:NSTrackingMouseEnteredAndExited |
++                     NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
++               owner:controller.view
++            userInfo:nil];
++    [controller.view addTrackingArea:pointer_boundary];
+     NSEventMask events = NSEventMaskKeyDown | NSEventMaskMouseMoved |
+-                         NSEventMaskLeftMouseDown;
++                         NSEventMaskMouseExited | NSEventMaskLeftMouseDown;
+     if (anchor_rect_) {
+       events |= NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                 NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+@@ -3666,31 +3673,40 @@ class ToolbarPopoverWidget : public view
+             widget->CloseWithReason(views::Widget::ClosedReason::kEscKeyPressed);
+             return nil;
+           }
+-          if (event.type == NSEventTypeMouseMoved ||
+-              event.type == NSEventTypeLeftMouseDown) {
++          const bool pointer_left = event.type == NSEventTypeMouseExited &&
++                                    event.trackingArea == pointer_boundary;
++          const bool pointer_moved = event.type == NSEventTypeMouseMoved ||
++                                     pointer_left;
++          if (pointer_moved || event.type == NSEventTypeLeftMouseDown) {
+             const auto point = gfx::ScreenPointFromNSPoint(
+-                event.window
+-                    ? [event.window convertPointToScreen:event.locationInWindow]
+-                    : event.locationInWindow);
++                pointer_moved
++                    ? NSEvent.mouseLocation
++                    : (event.window ? [event.window convertPointToScreen:
++                                                         event.locationInWindow]
++                                    : event.locationInWindow));
+             const bool inside =
+                 widget->GetClientAreaBoundsInScreen().Contains(point);
+             // The AppKit host can deliver input through the owning window.
+             // Repeated events at a stationary pointer preserve keyboard focus.
+-            if (accepts_focus && inside &&
+-                (point != last_pointer ||
+-                 event.type == NSEventTypeLeftMouseDown)) {
++            if (accepts_focus &&
++                (pointer_moved ? point != last_pointer : inside)) {
+               helium::popover_row::FocusAtScreenPoint(*widget->GetRootView(),
+                                                        point);
+             }
+             last_pointer = point;
+-            if (event.type == NSEventTypeMouseMoved || inside) {
++            if (pointer_moved || inside) {
+               return event;
+             }
+           }
++          if (event.type == NSEventTypeMouseExited) {
++            return event;
++          }
+           const bool related_window =
+               event_window == weak_popover_window ||
+               event_window == anchor_window ||
+-              (weak_parent_window && event_window == weak_parent_window);
++              (weak_parent_window && event_window == weak_parent_window) ||
++              NSApp.keyWindow == weak_popover_window ||
++              (owner && BrowserForPopoverAnchor(event_window) == owner.get());
+           if (accepts_focus && related_window &&
+               event.type == NSEventTypeKeyDown &&
+               !(event.modifierFlags &
+--- a/chrome/browser/ui/views/helium/native_popover_components.mm
++++ b/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -282,19 +282,27 @@ bool ActivateFocusedButton(views::View&
+ 
+ void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point) {
+   const auto point = views::View::ConvertPointFromScreen(&root, screen_point);
+-  if (!root.HitTestPoint(point)) {
+-    return;
+-  }
+-  for (auto* view = root.GetEventHandlerForPoint(point); view;
+-       view = view->parent()) {
+-    if (view->IsFocusable()) {
+-      view->RequestFocus();
+-      return;
++  if (root.HitTestPoint(point)) {
++    for (auto* view = root.GetEventHandlerForPoint(point); view;
++         view = view->parent()) {
++      if (view->IsFocusable()) {
++        view->RequestFocus();
++        return;
++      }
++      if (auto* primary = view->GetProperty(kPrimaryFocusTarget);
++          primary && primary->IsFocusable() &&
++          primary->HitTestPoint(
++              views::View::ConvertPointFromScreen(primary, screen_point))) {
++        primary->RequestFocus();
++        return;
++      }
+     }
+-    if (auto* primary = view->GetProperty(kPrimaryFocusTarget);
+-        primary && primary->IsFocusable()) {
+-      primary->RequestFocus();
+-      return;
++  }
++  if (auto* manager = root.GetFocusManager()) {
++    if (auto* focused = manager->GetFocusedView();
++        focused && root.Contains(focused)) {
++      // Leave the popover key so the arrows can select another control.
++      manager->SetFocusedView(nullptr);
+     }
+   }
+ }
