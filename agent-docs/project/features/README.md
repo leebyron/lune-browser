@@ -86,6 +86,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Floating footer prompts](floating-infobars.md)
 - [Glass browser notices](glass-notices.md)
 - [Native site permission dialogs](native-permission-prompts.md)
+- [Centered native window dialogs](native-window-modal-dialogs.md)
 - [Startup default](startup-default.md)
 - [Session-restore notice](session-restore-notice.md)
 - [Wider Lune artwork and day/night appearance](day-night-branding.md)
