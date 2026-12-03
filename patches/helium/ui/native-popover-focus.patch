@@ -1,0 +1,854 @@
+--- a/chrome/browser/ui/views/controls/hover_button.cc
++++ b/chrome/browser/ui/views/controls/hover_button.cc
+@@ -33,6 +33,8 @@
+ 
+ namespace {
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kFocusOnHover, true)
++
+ std::unique_ptr<views::Border> CreateBorderWithVerticalSpacing(
+     int vertical_spacing) {
+   const int horizontal_spacing = ChromeLayoutProvider::Get()->GetDistanceMetric(
+@@ -405,8 +407,17 @@ views::Button::KeyClickAction HoverButto
+   return LabelButton::GetKeyClickActionForEvent(event);
+ }
+ 
++void HoverButton::SetFocusOnHover(bool focus_on_hover) {
++  SetProperty(kFocusOnHover, focus_on_hover);
++  views::InkDrop::Get(this)->GetInkDrop()->SetShowHighlightOnHover(
++      focus_on_hover);
++}
++
+ void HoverButton::StateChanged(ButtonState old_state) {
+   LabelButton::StateChanged(old_state);
++  if (!GetProperty(kFocusOnHover)) {
++    return;
++  }
+ 
+   // |HoverButtons| are designed for use in a list, so ensure only one button
+   // can have a hover background at any time by requesting focus on hover.
+--- a/chrome/browser/ui/views/controls/hover_button.h
++++ b/chrome/browser/ui/views/controls/hover_button.h
+@@ -160,6 +160,10 @@ class HoverButton : public views::LabelB
+     return callback_;
+   }
+ 
++  // Native popovers route pointer focus centrally so synthetic hover cannot
++  // clear keyboard focus.
++  void SetFocusOnHover(bool focus_on_hover);
++
+   views::Label* title() { return title_; }
+   const views::Label* title() const { return title_; }
+ 
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.cc
+@@ -124,12 +124,6 @@ constexpr int kNumColumns = 5;
+ #if BUILDFLAG(IS_MAC)
+ constexpr int kDownloadActionCanvas = 20;
+ 
+-bool IsQuickActionHoveredOrPressed(const views::ImageButton& button) {
+-  return button.IsDrawn() &&
+-         (button.GetState() == views::Button::STATE_HOVERED ||
+-          button.GetState() == views::Button::STATE_PRESSED);
+-}
+-
+ bool UsesNeutralDownloadFailureAppearance(const DownloadBubbleRowViewInfo& info) {
+   if (info.model()->GetState() != download::DownloadItem::INTERRUPTED ||
+       info.has_subpage()) {
+@@ -169,11 +163,8 @@ const char* GetNativeDownloadActionSymbo
+ class DownloadQuickActionButton : public views::ImageButton {
+  public:
+   DownloadQuickActionButton(PressedCallback callback,
+-                            DownloadCommands::Command command,
+-                            base::RepeatingClosure state_changed)
+-      : ImageButton(std::move(callback)),
+-        command_(command),
+-        state_changed_(std::move(state_changed)) {
++                            DownloadCommands::Command command)
++      : ImageButton(std::move(callback)), command_(command) {
+     views::ConfigureVectorImageButton(this);
+   }
+ 
+@@ -183,9 +174,7 @@ class DownloadQuickActionButton : public
+     }
+     symbol_ = symbol;
+     SetImageModel(STATE_NORMAL, MakeIcon(symbol, /*dimmed=*/true));
+-    const auto active_icon = MakeIcon(symbol, /*dimmed=*/false);
+-    SetImageModel(STATE_HOVERED, active_icon);
+-    SetImageModel(STATE_PRESSED, active_icon);
++    SetImageModel(STATE_PRESSED, MakeIcon(symbol, /*dimmed=*/false));
+   }
+ 
+   gfx::Insets SetSharesInsideEdge(bool shares_inside_edge) {
+@@ -219,15 +208,7 @@ class DownloadQuickActionButton : public
+         gfx::Size(kDownloadActionCanvas, kDownloadActionCanvas));
+   }
+ 
+-  void StateChanged(ButtonState old_state) override {
+-    ImageButton::StateChanged(old_state);
+-    if (state_changed_) {
+-      state_changed_.Run();
+-    }
+-  }
+-
+   const DownloadCommands::Command command_;
+-  const base::RepeatingClosure state_changed_;
+   const char* symbol_ = nullptr;
+   helium::popover_row::ActionTarget target_{*this};
+ };
+@@ -573,6 +554,9 @@ DownloadBubbleRowView::DownloadBubbleRow
+   transparent_button_->set_context_menu_controller(this);
+   transparent_button_->SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON);
+   transparent_button_->SetProperty(views::kViewIgnoredByLayoutKey, true);
++#if BUILDFLAG(IS_MAC)
++  helium::popover_row::SetFocusRow(*this, *transparent_button_);
++#endif
+ 
+   icon_ = AddChildView(std::make_unique<views::ImageView>());
+   icon_->SetCanProcessEventsWithinSubtree(false);
+@@ -814,25 +798,28 @@ void DownloadBubbleRowView::VisibilityCh
+   input_protector_->VisibilityChanged(is_visible);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void DownloadBubbleRowView::OnDidChangeFocus(views::View* before,
++                                             views::View* now) {
++  if (!Contains(before) && !Contains(now)) {
++    return;
++  }
++  UpdateQuickActionVisibility(Contains(now));
++  UpdateNativePopoverHighlight(now);
++  UpdateStatusText();
++}
++#else
+ void DownloadBubbleRowView::OnWillChangeFocus(views::View* before,
+                                               views::View* now) {
+   if (now) {
+     UpdateRowForFocus(/*visible=*/Contains(now),
+                       /*request_focus_on_last_quick_action=*/false);
+-#if BUILDFLAG(IS_MAC)
+-    UpdateNativePopoverHighlight(IsMouseHovered(), now);
+-#endif
+   }
+ }
++#endif
+ 
+ void DownloadBubbleRowView::UpdateRowForHover(bool hovered) {
+-#if BUILDFLAG(IS_MAC)
+-  views::View* focused = GetFocusManager() ? GetFocusManager()->GetFocusedView()
+-                                           : nullptr;
+-  const bool row_interacted = hovered || Contains(focused);
+-  UpdateQuickActionVisibility(row_interacted);
+-  UpdateNativePopoverHighlight(hovered, focused);
+-#else
++#if !BUILDFLAG(IS_MAC)
+   quick_action_holder_->SetVisible(hovered);
+ #endif
+ }
+@@ -848,26 +835,10 @@ void DownloadBubbleRowView::UpdateQuickA
+ #endif
+ }
+ 
++#if BUILDFLAG(IS_MAC)
+ void DownloadBubbleRowView::UpdateNativePopoverHighlight(
+-    bool hovered,
+     const views::View* focused) {
+-#if BUILDFLAG(IS_MAC)
+-  const auto* model = info_->model();
+-  const bool has_row_hover_action =
+-      info_->main_button_enabled() && model &&
+-      (info_->has_subpage() ||
+-       (model->GetState() == download::DownloadItem::COMPLETE &&
+-        !model->GetFileExternallyRemoved()));
+-  const bool quick_action_highlighted = std::ranges::any_of(
+-      quick_actions_, [focused](const auto& entry) {
+-        const auto& [command, button] = entry;
+-        return IsQuickActionHoveredOrPressed(*button) ||
+-               (command == DownloadCommands::SHOW_IN_FOLDER &&
+-                button->GetVisible() && button.get() == focused);
+-      });
+-  const bool highlighted =
+-      (Contains(focused) || (hovered && has_row_hover_action)) &&
+-      !quick_action_highlighted;
++  const bool highlighted = focused == transparent_button_;
+   if (highlighted == (background() != nullptr)) {
+     return;
+   }
+@@ -877,14 +848,13 @@ void DownloadBubbleRowView::UpdateNative
+                                       helium::kNativePopoverRowCornerRadius),
+                                   gfx::Insets::VH(1, 0))
+                             : nullptr);
+-#endif
+ }
++#endif
+ 
+ void DownloadBubbleRowView::UpdateRowForFocus(
+     bool visible,
+     bool request_focus_on_last_quick_action) {
+-  UpdateQuickActionVisibility(
+-      visible || (BUILDFLAG(IS_MAC) && IsMouseHovered()));
++  UpdateQuickActionVisibility(visible);
+   views::InkDrop::Get(this)->GetInkDrop()->SetFocused(visible);
+   // Update focus only if focus received from a different row.
+   bool should_set_focus = request_focus_on_last_quick_action &&
+@@ -1023,54 +993,41 @@ void DownloadBubbleRowView::UpdateButton
+     buttons_to_remove.erase(action.command);
+   }
+ 
++  for (const auto& [command, button] : buttons_to_remove) {
+ #if BUILDFLAG(IS_MAC)
+-  bool removed_hovered_action = false;
+-#endif
+-  for (const auto& pair : buttons_to_remove) {
+-#if BUILDFLAG(IS_MAC)
+-    removed_hovered_action |= IsQuickActionHoveredOrPressed(*pair.second);
++    if (button->HasFocus()) {
++      // Pause and Resume occupy the same position. Keep focus on that
++      // position when playback state replaces one action with the other.
++      const auto replacement = command == DownloadCommands::PAUSE
++                                   ? DownloadCommands::RESUME
++                                   : DownloadCommands::PAUSE;
++      const auto next = quick_actions_.find(replacement);
++      if ((command == DownloadCommands::PAUSE ||
++           command == DownloadCommands::RESUME) &&
++          next != quick_actions_.end() &&
++          !buttons_to_remove.contains(replacement) &&
++          next->second->IsFocusable()) {
++        next->second->RequestFocus();
++      } else {
++        transparent_button_->RequestFocus();
++      }
++    }
+ #endif
+-    pair.second->SetVisible(false);
+-  }
+-
+-  for (const auto& [command, button] : main_page_buttons_) {
+     button->SetVisible(false);
+   }
+ 
+-  if (info_->primary_button_command()) {
+-    views::MdTextButton* main_button =
+-        main_page_buttons_[*info_->primary_button_command()];
+-    main_button->GetViewAccessibility().SetName(
+-        GetAccessibleNameForMainPageButton(
+-            info_->primary_button_command().value()));
+-    main_button->SetVisible(true);
++  for (const auto& [command, button] : main_page_buttons_) {
++    const bool visible = info_->primary_button_command() == command;
++    if (visible) {
++      button->GetViewAccessibility().SetName(
++          GetAccessibleNameForMainPageButton(command));
++    }
++    button->SetVisible(visible);
+   }
+ 
+   subpage_icon_->SetVisible(info_->has_subpage());
+ #if BUILDFLAG(IS_MAC)
+-  const views::View* focused =
+-      GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
+-  const bool hovered = IsMouseHovered();
+-  UpdateQuickActionVisibility(hovered || Contains(focused));
+-  UpdateNativePopoverHighlight(hovered, focused);
+   InvalidateLayout();
+-  if (auto* widget = GetWidget(); removed_hovered_action && widget) {
+-    // Pause and Resume can replace one another beneath a stationary cursor.
+-    // Retarget hover after the button event and the replacement layout.
+-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE,
+-        base::BindOnce(
+-            [](base::WeakPtr<views::Widget> widget) {
+-              if (!widget || widget->IsClosed()) {
+-                return;
+-              }
+-              widget->LayoutRootViewIfNecessary();
+-              if (widget && !widget->IsClosed()) {
+-                widget->SynthesizeMouseMoveEvent();
+-              }
+-            },
+-            widget->GetWeakPtr()));
+-  }
+ #endif
+ }
+ 
+@@ -1160,6 +1117,9 @@ void DownloadBubbleRowView::AddMainPageB
+   button->SetProperty(views::kMarginsKey, kRowInterElementPadding);
+   button->SetVisible(false);
+   button->SetStyle(ui::ButtonStyle::kText);
++#if BUILDFLAG(IS_MAC)
++  helium::ConfigureNativePopoverHighlight(*button);
++#endif
+ 
+   if (command == DownloadCommands::OPEN_WHEN_COMPLETE ||
+       command == DownloadCommands::BYPASS_DEEP_SCANNING_AND_OPEN) {
+@@ -1177,21 +1137,8 @@ void DownloadBubbleRowView::AddQuickActi
+       command);
+   std::unique_ptr<views::ImageButton> button;
+ #if BUILDFLAG(IS_MAC)
+-  button = std::make_unique<DownloadQuickActionButton>(
+-      std::move(pressed), command,
+-      base::BindRepeating(
+-          [](DownloadBubbleRowView* row) {
+-            if (!row->secondary_label_) {
+-              return;
+-            }
+-            row->UpdateStatusText();
+-            const auto* focused =
+-                row->GetFocusManager()
+-                    ? row->GetFocusManager()->GetFocusedView()
+-                    : nullptr;
+-            row->UpdateNativePopoverHighlight(row->IsMouseHovered(), focused);
+-          },
+-          base::Unretained(this)));
++  button = std::make_unique<DownloadQuickActionButton>(std::move(pressed),
++                                                       command);
+ #else
+   button = views::CreateVectorImageButton(std::move(pressed));
+ #endif
+@@ -1203,14 +1150,8 @@ void DownloadBubbleRowView::AddQuickActi
+   const int target_size = helium::kNativeDownloadButtonSize;
+   quick_action->SetPreferredSize(gfx::Size(target_size, target_size));
+   quick_action->SetAnimateOnStateChange(false);
+-  const bool highlight_on_focus = command == DownloadCommands::SHOW_IN_FOLDER;
+-  if (!highlight_on_focus) {
+-    quick_action->SetInstallFocusRingOnFocus(true);
+-  }
+   helium::ConfigureNativePopoverHighlight(*quick_action,
+-                                         /*is_icon_button=*/true,
+-                                         /*horizontal_inset=*/0,
+-                                         highlight_on_focus);
++                                          /*is_icon_button=*/true);
+ #else
+   InstallCircleHighlightPathGenerator(quick_action);
+   quick_action->SetBorder(
+@@ -1331,7 +1272,7 @@ void DownloadBubbleRowView::UpdateStatus
+   for (const auto& action : info_->quick_actions()) {
+     const auto button = quick_actions_.find(action.command);
+     if (button != quick_actions_.end() &&
+-        IsQuickActionHoveredOrPressed(*button->second)) {
++        button->second->HasFocus()) {
+       secondary_label_->SetText(action.hover_text);
+       return;
+     }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_row_view.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_row_view.h
+@@ -81,7 +81,11 @@ class DownloadBubbleRowView : public vie
+   void VisibilityChanged(views::View* starting_from, bool is_visible) override;
+ 
+   // Overrides views::FocusChangeListener
++#if BUILDFLAG(IS_MAC)
++  void OnDidChangeFocus(views::View* before, views::View* now) override;
++#else
+   void OnWillChangeFocus(views::View* before, views::View* now) override;
++#endif
+ 
+   // Update the row and its elements for hover and focus events.
+   void UpdateRowForHover(bool hovered);
+@@ -138,7 +142,9 @@ class DownloadBubbleRowView : public vie
+   std::u16string GetStatusText() const;
+   void UpdateQuickActionVisibility(bool row_interacted);
+   gfx::Size LayoutQuickActions();
+-  void UpdateNativePopoverHighlight(bool hovered, const views::View* focused);
++#if BUILDFLAG(IS_MAC)
++  void UpdateNativePopoverHighlight(const views::View* focused);
++#endif
+   void UpdateButtons();
+   void UpdateProgressBar();
+   void UpdateLabels();
+--- a/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
++++ b/chrome/browser/ui/views/extensions/extensions_menu_item_view.cc
+@@ -93,7 +93,6 @@ void SetSymbol(HoverButton* button, cons
+   const auto active = image(ui::kColorLabelForeground, false);
+   button->SetImageModel(views::Button::STATE_NORMAL,
+                         image(ui::kColorLabelForeground, true));
+-  button->SetImageModel(views::Button::STATE_HOVERED, active);
+   button->SetImageModel(views::Button::STATE_PRESSED, active);
+   button->SetImageModel(views::Button::STATE_DISABLED,
+                         image(disabled_color, false));
+@@ -136,6 +135,7 @@ class ExtensionsMenuHoverButton : public
+   helium::popover_row::ActionTarget target{*this};
+ #endif
+ 
++#if !BUILDFLAG(IS_MAC)
+   void StateChanged(views::Button::ButtonState old_state) override {
+     views::LabelButton::StateChanged(old_state);
+ 
+@@ -151,6 +151,7 @@ class ExtensionsMenuHoverButton : public
+       GetFocusManager()->SetFocusedView(nullptr);
+     }
+   }
++#endif
+ };
+ 
+ }  // namespace
+@@ -251,6 +252,7 @@ ExtensionMenuItemView::ExtensionMenuItem
+ 
+   SetupMenus();
+ #if BUILDFLAG(IS_MAC)
++  helium::popover_row::SetFocusRow(*this, *primary_action_button_);
+   SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
+   SetMinimumCrossAxisSize(helium::popover_row::kSingleLineHeight);
+   SetBorder(views::CreateEmptyBorder(
+@@ -290,9 +292,6 @@ ExtensionMenuItemView::ExtensionMenuItem
+         helium::ConfigureNativePopoverHighlight(*child, /*is_icon_button=*/true);
+         child->layer()->SetOpacity(0);
+       }
+-      action_subscriptions_.push_back(button->AddStateChangedCallback(
+-          base::BindRepeating(&ExtensionMenuItemView::OnActionStateChanged,
+-                              base::Unretained(this))));
+     }
+   }
+   UpdateSiteAccess(nullptr,
+@@ -328,42 +327,16 @@ void ExtensionMenuItemView::RemovedFromW
+   }
+ }
+ 
+-void ExtensionMenuItemView::OnMouseEntered(const ui::MouseEvent& event) {
+-  UpdateHighlight(true, GetFocusManager()->GetFocusedView());
+-}
+-
+-void ExtensionMenuItemView::OnMouseExited(const ui::MouseEvent& event) {
+-  UpdateHighlight(false, GetFocusManager()->GetFocusedView());
+-}
+-
+-void ExtensionMenuItemView::OnDidChangeFocus(views::View*, views::View* now) {
+-  UpdateHighlight(IsMouseHovered(), now);
+-}
+-
+-void ExtensionMenuItemView::OnActionStateChanged() {
+-  if (auto* focus = GetFocusManager()) {
+-    UpdateHighlight(IsMouseHovered(), focus->GetFocusedView());
++void ExtensionMenuItemView::OnDidChangeFocus(views::View* before,
++                                              views::View* now) {
++  if (!Contains(before) && !Contains(now)) {
++    return;
+   }
+-}
+-
+-void ExtensionMenuItemView::UpdateHighlight(bool hovered,
+-                                            views::View* focused) {
+   if (pin_button_) {
+-    pin_button_->layer()->SetOpacity(hovered || Contains(focused) ? 1 : 0);
++    pin_button_->layer()->SetOpacity(Contains(now) ? 1.0f : 0.0f);
+   }
+-  UpdateSiteAccessVisibility(hovered);
+-  bool action_highlighted = false;
+-  for (auto* button : {pin_button_.get(), trailing_button_.get()}) {
+-    if (!button || !button->GetEnabled()) {
+-      continue;
+-    }
+-    action_highlighted |= button == focused ||
+-                          button->GetState() == views::Button::STATE_HOVERED ||
+-                          button->GetState() == views::Button::STATE_PRESSED;
+-  }
+-  const bool highlighted = (primary_action_button_->HasFocus() ||
+-                            (hovered && primary_action_button_->GetEnabled())) &&
+-                           !action_highlighted;
++  UpdateSiteAccessVisibility();
++  const bool highlighted = now == primary_action_button_;
+   if (highlighted != (background() != nullptr)) {
+     SetBackground(highlighted ? views::CreateRoundedRectBackground(
+                                     kColorHoverButtonBackgroundHovered,
+@@ -374,9 +347,11 @@ void ExtensionMenuItemView::UpdateHighli
+   }
+ }
+ 
+-void ExtensionMenuItemView::UpdateSiteAccessVisibility(bool hovered) {
++void ExtensionMenuItemView::UpdateSiteAccessVisibility() {
++  auto* manager = GetFocusManager();
++  const bool row_focused = manager && Contains(manager->GetFocusedView());
+   trailing_button_->layer()->SetOpacity(
+-      !site_access_hover_only_ || hovered ? 1.0f : 0.0f);
++      !site_access_focus_only_ || row_focused ? 1.0f : 0.0f);
+ }
+ 
+ void ExtensionMenuItemView::UpdateSiteAccess(
+@@ -423,8 +398,8 @@ void ExtensionMenuItemView::UpdateSiteAc
+   }
+   trailing_button_->GetViewAccessibility().SetHasPopup(
+       can_configure ? ax::mojom::HasPopup::kMenu : ax::mojom::HasPopup::kNone);
+-  site_access_hover_only_ = !has_access && !can_configure;
+-  UpdateSiteAccessVisibility(IsMouseHovered());
++  site_access_focus_only_ = !has_access && !can_configure;
++  UpdateSiteAccessVisibility();
+ }
+ #endif
+ 
+--- a/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
++++ b/chrome/browser/ui/views/extensions/extensions_menu_item_view.h
+@@ -67,12 +67,8 @@ class ExtensionMenuItemView : public vie
+   void Layout(PassKey) override;
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+-  void OnMouseEntered(const ui::MouseEvent& event) override;
+-  void OnMouseExited(const ui::MouseEvent& event) override;
+   void OnDidChangeFocus(views::View* before, views::View* now) override;
+-  void OnActionStateChanged();
+-  void UpdateHighlight(bool hovered, views::View* focused);
+-  void UpdateSiteAccessVisibility(bool hovered);
++  void UpdateSiteAccessVisibility();
+ #endif
+ 
+   // ExtensionContextMenuController::Observer:
+@@ -105,8 +101,7 @@ class ExtensionMenuItemView : public vie
+   // Controller responsible for showing the context menu for an extension.
+   std::unique_ptr<ExtensionContextMenuController> context_menu_controller_;
+ #if BUILDFLAG(IS_MAC)
+-  std::vector<base::CallbackListSubscription> action_subscriptions_;
+-  bool site_access_hover_only_ = false;
++  bool site_access_focus_only_ = false;
+ #endif
+ };
+ 
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3288,9 +3288,8 @@ class SiteInfoSwitchRowHandler : public
+   explicit SiteInfoSwitchRowHandler(views::ToggleButton& toggle)
+       : row_(*toggle.parent()), toggle_(toggle.GetWeakPtr()) {
+     row_->AddPostTargetHandler(this);
+-    row_->SetNotifyEnterExitOnChild(true);
+-    views::InkDrop::Install(&*row_, std::make_unique<views::InkDropHost>(&*row_));
+-    helium::ConfigureNativePopoverHighlight(*row_, /*is_icon_button=*/false, helium::popover_row::kPanelInset);
++    helium::popover_row::SetFocusRow(*row_, toggle);
++    helium::ConfigureNativePopoverHighlight(toggle, /*is_icon_button=*/true);
+   }
+   ~SiteInfoSwitchRowHandler() override { row_->RemovePostTargetHandler(this); }
+ 
+@@ -3377,14 +3376,6 @@ void ConfigureSiteInfoPopoverContent(vie
+       row && row->GetActionIcon() == PageInfoViewFactory::GetLaunchIcon()) {
+     row->SetActionIcon(ui::ImageModel());
+   }
+-  if (auto* row = views::AsViewClass<PermissionToggleRowView>(view);
+-      row && !views::InkDrop::Get(row)) {
+-    row->SetNotifyEnterExitOnChild(true);
+-    views::InkDrop::Install(row, std::make_unique<views::InkDropHost>(row));
+-    helium::ConfigureNativePopoverHighlight(
+-        *row, /*is_icon_button=*/false, helium::popover_row::kPanelInset);
+-  }
+-
+   if (auto* toggle = views::AsViewClass<views::ToggleButton>(view);
+       toggle && toggle->GetID() !=
+           PageInfoViewFactory::VIEW_ID_PERMISSION_TOGGLE_ROW_TOGGLE_BUTTON &&
+@@ -3399,6 +3390,15 @@ void ConfigureSiteInfoPopoverContent(vie
+   }
+ }
+ 
++void ConfigurePopoverPointerFocus(views::View* view) {
++  if (auto* button = views::AsViewClass<HoverButton>(view)) {
++    button->SetFocusOnHover(false);
++  }
++  for (views::View* child : view->children()) {
++    ConfigurePopoverPointerFocus(child);
++  }
++}
++
+ class ToolbarPopoverWidget : public views::NativeWidgetMac,
+                              public views::ViewObserver {
+  public:
+@@ -3449,6 +3449,7 @@ class ToolbarPopoverWidget : public view
+       views::SetVectorIconRenderer(*root, icon_renderer_);
+     }
+     configure_.Run(root);
++    ConfigurePopoverPointerFocus(root);
+     // Native title metrics can change the height computed before Show().
+     auto* contents_view = GetWidget()->widget_delegate()->GetContentsView();
+     if (auto* extensions =
+@@ -3522,7 +3523,10 @@ class ToolbarPopoverWidget : public view
+     contents.frame = controller.view.bounds;
+     [backing_window orderOut:nil];
+     NSWindow* popover_window = controller.view.window;
+-    if (show_state != ui::mojom::WindowShowState::kInactive) {
++    popover_window.acceptsMouseMovedEvents = YES;
++    __block bool accepts_focus =
++        show_state != ui::mojom::WindowShowState::kInactive;
++    if (accepts_focus) {
+       ClearNativeFocus();
+       [popover_window makeKeyWindow];
+       host->OnWindowKeyStatusChanged(
+@@ -3539,6 +3543,7 @@ class ToolbarPopoverWidget : public view
+                       object:popover_window
+                        queue:nil
+                   usingBlock:^(NSNotification*) {
++        accepts_focus = true;
+         ClearNativeFocus();
+         host->OnWindowKeyStatusChanged(
+             true, popover_window.firstResponder == contents,
+@@ -3550,7 +3555,8 @@ class ToolbarPopoverWidget : public view
+     __weak NSWindow* weak_popover_window = popover_window;
+     __weak NSWindow* weak_parent_window = positioning_view.window.parentWindow;
+     auto widget = GetWidget()->GetWeakPtr();
+-    NSEventMask events = NSEventMaskKeyDown;
++    NSEventMask events = NSEventMaskKeyDown | NSEventMaskMouseMoved |
++                         NSEventMaskLeftMouseDown;
+     if (anchor_rect_) {
+       events |= NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                 NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+@@ -3566,6 +3572,8 @@ class ToolbarPopoverWidget : public view
+     }
+     const bool manages_outside_clicks = anchor_rect_.has_value();
+     __block bool pressed_anchor = false;
++    __block gfx::Point last_pointer =
++        gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation);
+     escape_monitor_ = [NSEvent
+         addLocalMonitorForEventsMatchingMask:events
+         handler:^NSEvent*(NSEvent* event) {
+@@ -3583,6 +3591,43 @@ class ToolbarPopoverWidget : public view
+             widget->CloseWithReason(views::Widget::ClosedReason::kEscKeyPressed);
+             return nil;
+           }
++          if (event.type == NSEventTypeMouseMoved ||
++              event.type == NSEventTypeLeftMouseDown) {
++            const auto point = gfx::ScreenPointFromNSPoint(
++                event.window
++                    ? [event.window convertPointToScreen:event.locationInWindow]
++                    : event.locationInWindow);
++            const bool inside =
++                widget->GetClientAreaBoundsInScreen().Contains(point);
++            // The AppKit host can deliver input through the owning window.
++            // Repeated events at a stationary pointer preserve keyboard focus.
++            if (accepts_focus && inside &&
++                (point != last_pointer ||
++                 event.type == NSEventTypeLeftMouseDown)) {
++              helium::popover_row::FocusAtScreenPoint(*widget->GetRootView(),
++                                                       point);
++            }
++            last_pointer = point;
++            if (event.type == NSEventTypeMouseMoved || inside) {
++              return event;
++            }
++          }
++          const bool related_window =
++              event_window == weak_popover_window ||
++              event_window == anchor_window ||
++              (weak_parent_window && event_window == weak_parent_window);
++          if (accepts_focus && related_window &&
++              event.type == NSEventTypeKeyDown &&
++              !(event.modifierFlags &
++                (NSEventModifierFlagCommand | NSEventModifierFlagControl |
++                 NSEventModifierFlagOption | NSEventModifierFlagShift))) {
++            const auto key = ui::KeyboardCodeFromNSEvent(event);
++            if ((key == ui::VKEY_UP || key == ui::VKEY_DOWN ||
++                 key == ui::VKEY_LEFT || key == ui::VKEY_RIGHT) &&
++                helium::popover_row::AdvanceFocus(*widget->GetRootView(), key)) {
++              return nil;
++            }
++          }
+           if (manages_outside_clicks && event.type != NSEventTypeKeyDown) {
+             const NSPoint screen_point = event.window
+                 ? [event.window convertPointToScreen:event.locationInWindow]
+@@ -3668,6 +3713,7 @@ class ToolbarPopoverWidget : public view
+       views::View*, const views::ViewHierarchyChangedDetails& details) override {
+     if (details.is_add) {
+       configure_.Run(details.child);
++      ConfigurePopoverPointerFocus(details.child);
+     }
+   }
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -1031,7 +1031,13 @@ void ConfigureNativePopoverHighlight(vie
+   auto* ink_drop = views::InkDrop::Get(&view);
+   ink_drop->SetMode(views::InkDropHost::InkDropMode::ON_NO_ANIMATE);
+   views::InkDrop::UseInkDropForFloodFillRipple(
+-      ink_drop, /*highlight_on_hover=*/true, highlight_on_focus);
++      ink_drop, /*highlight_on_hover=*/false, highlight_on_focus);
++  if (auto* button = views::Button::AsButton(&view)) {
++    if (button->GetFocusBehavior() == views::View::FocusBehavior::ACCESSIBLE_ONLY) {
++      button->SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
++    }
++    button->SetInstallFocusRingOnFocus(false);
++  }
+   ink_drop->SetBaseColor(kColorHoverButtonBackgroundHovered);
+   ink_drop->SetHighlightOpacity(1.0f);
+   ink_drop->GetInkDrop()->SetHoverHighlightFadeDuration(base::TimeDelta());
+--- a/chrome/browser/ui/views/helium/native_popover_components.h
++++ b/chrome/browser/ui/views/helium/native_popover_components.h
+@@ -9,9 +9,14 @@
+ #include <string>
+ 
+ #include "base/memory/raw_ref.h"
++#include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/views/masked_targeter_delegate.h"
+ 
++namespace gfx {
++class Point;
++}  // namespace gfx
++
+ namespace views {
+ class Label;
+ class LabelButton;
+@@ -29,6 +34,12 @@ void ConfigureFooter(views::LabelButton&
+                      const char* symbol,
+                      int highlight_inset);
+ 
++// A marked row has one entry point for vertical navigation. Individual controls
++// in unmarked rows, including footers, remain individual navigation stops.
++void SetFocusRow(views::View& row, views::View& primary);
++bool AdvanceFocus(views::View& root, ui::KeyboardCode key);
++void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point);
++
+ // Adjacent circular controls overlap visually and divide that overlap at its
+ // midpoint for input. Margins and the mirrored hit mask use the same edge.
+ enum class SharedEdge { kNone, kLeading, kTrailing };
+--- a/chrome/browser/ui/views/helium/native_popover_components.mm
++++ b/chrome/browser/ui/views/helium/native_popover_components.mm
+@@ -6,20 +6,158 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include <algorithm>
++#include <vector>
++
+ #include "base/functional/bind.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "third_party/skia/include/core/SkPath.h"
++#include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/separator.h"
++#include "ui/views/focus/focus_manager.h"
++#include "ui/views/view_tracker.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_targeter.h"
+ 
+ namespace helium::popover_row {
++namespace {
++
++DEFINE_UI_CLASS_PROPERTY_KEY(views::View*, kPrimaryFocusTarget, nullptr)
++
++void CollectFocusTargets(views::View& view,
++                         std::vector<views::View*>& targets,
++                         bool stop_at_rows) {
++  if (!view.GetVisible() || !view.GetEnabled()) {
++    return;
++  }
++  if (auto* primary = view.GetProperty(kPrimaryFocusTarget);
++      stop_at_rows && primary) {
++    if (primary->IsFocusable()) {
++      targets.push_back(primary);
++    } else {
++      const auto prior_size = targets.size();
++      CollectFocusTargets(view, targets, /*stop_at_rows=*/false);
++      if (targets.size() > prior_size + 1) {
++        targets.resize(prior_size + 1);
++      }
++    }
++    return;
++  }
++  if (view.IsFocusable()) {
++    targets.push_back(&view);
++    return;
++  }
++  for (views::View* child : view.GetChildrenFocusList()) {
++    CollectFocusTargets(*child, targets, stop_at_rows);
++  }
++}
++
++views::View* FindFocusRow(views::View* view) {
++  for (; view; view = view->parent()) {
++    if (view->GetProperty(kPrimaryFocusTarget)) {
++      return view;
++    }
++  }
++  return nullptr;
++}
++
++bool UsesArrows(views::View* view) {
++  if (!view) {
++    return false;
++  }
++  using Role = ax::mojom::Role;
++  switch (view->GetViewAccessibility().GetCachedRole()) {
++    case Role::kTextField:
++    case Role::kTextFieldWithComboBox:
++    case Role::kComboBoxSelect:
++    case Role::kComboBoxMenuButton:
++    case Role::kSlider:
++    case Role::kSpinButton:
++      return true;
++    default:
++      return false;
++  }
++}
++
++}  // namespace
++
++void SetFocusRow(views::View& row, views::View& primary) {
++  row.SetProperty(kPrimaryFocusTarget, &primary);
++}
++
++bool AdvanceFocus(views::View& root, ui::KeyboardCode key) {
++  auto* manager = root.GetFocusManager();
++  if (!manager) {
++    return false;
++  }
++  auto* focused = manager->GetFocusedView();
++  if (UsesArrows(focused)) {
++    return false;
++  }
++  const bool vertical = key == ui::VKEY_UP || key == ui::VKEY_DOWN;
++  const bool forward = key == ui::VKEY_DOWN || key == ui::VKEY_RIGHT;
++  auto* row = FindFocusRow(focused);
++  std::vector<views::View*> targets;
++  if (vertical || !focused) {
++    CollectFocusTargets(root, targets, /*stop_at_rows=*/true);
++  } else if (row) {
++    CollectFocusTargets(*row, targets, /*stop_at_rows=*/false);
++    // Horizontal controls can overlap and their focus traversal order can
++    // differ from their visual order. Compare their on-screen positions.
++    std::stable_sort(targets.begin(), targets.end(), [](auto* a, auto* b) {
++      return a->GetBoundsInScreen().CenterPoint().x() <
++             b->GetBoundsInScreen().CenterPoint().x();
++    });
++  } else {
++    // Single-control rows keep their focus on a horizontal arrow.
++    return true;
++  }
++  if (targets.empty()) {
++    return false;
++  }
++  auto current = std::ranges::find_if(targets, [&](const auto* target) {
++    return vertical && row ? row->Contains(target) : target == focused;
++  });
++  if (current == targets.end()) {
++    current = forward ? targets.begin() : targets.end() - 1;
++  } else if (forward) {
++    current = current + 1 == targets.end() ? targets.begin() : current + 1;
++  } else {
++    current = current == targets.begin() ? targets.end() - 1 : current - 1;
++  }
++  views::ViewTracker target(*current);
++  target.view()->RequestFocus();
++  if (target.view()) {
++    target.view()->ScrollViewToVisible();
++  }
++  return true;
++}
++
++void FocusAtScreenPoint(views::View& root, const gfx::Point& screen_point) {
++  const auto point = views::View::ConvertPointFromScreen(&root, screen_point);
++  if (!root.HitTestPoint(point)) {
++    return;
++  }
++  for (auto* view = root.GetEventHandlerForPoint(point); view;
++       view = view->parent()) {
++    if (view->IsFocusable()) {
++      view->RequestFocus();
++      return;
++    }
++    if (auto* primary = view->GetProperty(kPrimaryFocusTarget);
++        primary && primary->IsFocusable()) {
++      primary->RequestFocus();
++      return;
++    }
++  }
++}
+ 
+ void StyleTitle(views::Label& label) {
+   label.SetHorizontalAlignment(gfx::ALIGN_CENTER);
