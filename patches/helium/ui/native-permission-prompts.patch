@@ -1,0 +1,1674 @@
+--- a/chrome/browser/ui/views/permissions/BUILD.gn
++++ b/chrome/browser/ui/views/permissions/BUILD.gn
+@@ -174,6 +174,21 @@ if (toolkit_views) {
+       "//url",
+     ]
+ 
++    if (is_mac) {
++      sources += [
++        "permission_prompt_presentation_mac.h",
++        "permission_prompt_presentation_mac.mm",
++      ]
++      deps += [
++        "//chrome/browser/ui/views/frame:contents_container_view",
++        "//chrome/browser/ui/views/helium:native_frame_materials",
++        "//ui/compositor",
++        "//ui/events",
++        "//ui/gfx/animation",
++        "//ui/strings:ui_strings",
++      ]
++    }
++
+     if (enable_extensions_core) {
+       deps += [
+         "//chrome/browser/extensions",
+--- a/chrome/browser/ui/views/permissions/permission_prompt_base_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_base_view.cc
+@@ -41,6 +41,11 @@
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/window/dialog_client_view.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/media_preview/media_view.h"
++#include "chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h"
++#endif
++
+ namespace {
+ 
+ constexpr UrlIdentity::TypeSet allowed_types = {
+@@ -125,11 +130,26 @@ PermissionPromptBaseView::~PermissionPro
+ }
+ 
+ void PermissionPromptBaseView::AddedToWidget() {
+-  if (url_identity_.type == UrlIdentity::Type::kDefault) {
++  bool use_origin_label = url_identity_.type == UrlIdentity::Type::kDefault;
++#if BUILDFLAG(IS_MAC)
++  use_origin_label |= GetProperty(kMacPermissionPresentationKey) &&
++                      GetProperty(kMacPermissionCompactSentenceKey);
++#endif
++  if (use_origin_label) {
+     // There is a risk of URL spoofing from origins that are too wide to fit in
+     // the bubble; elide origins from the front to prevent this.
+-    GetBubbleFrameView()->SetTitleView(
+-        CreateTitleOriginLabel(GetWindowTitle(), GetTitleBoldedRanges()));
++    auto label =
++        CreateTitleOriginLabel(GetWindowTitle(), GetTitleBoldedRanges());
++#if BUILDFLAG(IS_MAC)
++    if (GetProperty(kMacPermissionPresentationKey)) {
++      StyleMacPermissionPromptLabel(*label);
++      for (auto [start, end] : GetTitleBoldedRanges()) {
++        label->SetTextStyleRange(views::style::STYLE_HEADLINE_4_BOLD,
++                                 gfx::Range(start, end));
++      }
++    }
++#endif
++    GetBubbleFrameView()->SetTitleView(std::move(label));
+   }
+ 
+   permissions::PermissionUmaUtil::RecordPromptShownInActiveBrowser(
+@@ -241,6 +261,10 @@ bool PermissionPromptBaseView::MaybeAddM
+     view_type = MediaCoordinator::ViewType::kMicOnly;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  SetProperty(kNativeMediaPreviewKey,
++              GetProperty(kMacPermissionPresentationKey));
++#endif
+   media_previews_.emplace(
+       Profile::FromBrowserContext(web_contents()->GetBrowserContext()), this,
+       index, view_type, std::move(requested_audio_capture_device_ids),
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
+@@ -4,12 +4,15 @@
+ 
+ #include "chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+ 
++#include "base/i18n/rtl.h"
+ #include "base/notreached.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/location_bar/location_bar_override_data.h"
+ #include "chrome/browser/ui/views/chrome_widget_sublevel.h"
+@@ -30,15 +33,22 @@
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/bubble/bubble_frame_view.h"
+ #include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_delegate.h"
+ #include "ui/views/window/dialog_client_view.h"
+ #include "ui/views/window/dialog_delegate.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h"
++#endif
++
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PermissionPromptBubbleBaseView,
+                                       kMainViewId);
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PermissionPromptBubbleBaseView,
+@@ -49,6 +59,10 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(Pe
+                                       kAllowOnceButtonElementId);
+ 
+ namespace {
++#if BUILDFLAG(IS_MAC)
++constexpr int kContentsCornerInset = 12;
++#endif
++
+ std::string_view GetPermissionActionString(
+     PermissionPromptBubbleBaseView::PermissionDialogButton button) {
+   switch (button) {
+@@ -108,6 +122,46 @@ void PermissionPromptBubbleBaseView::Cre
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (prompt_style_ == PermissionPromptStyle::kBubbleOnly && delegate_) {
++    if (auto* anchor = GetMacPermissionPromptAnchor(web_contents())) {
++      SetProperty(kMacPermissionPresentationKey, true);
++      SetAnchorView(anchor);
++      SetArrow(base::i18n::IsRTL() ? views::BubbleBorder::TOP_LEFT
++                                  : views::BubbleBorder::TOP_RIGHT);
++      set_border_style({.insets = gfx::Insets(), .draw_border_stroke = false});
++      set_shadow_config({.shadow_type = views::BubbleBorder::NO_SHADOW});
++      set_corner_radius(helium::kNativeNoticeCardCornerRadius);
++      SetBackgroundColor(SK_ColorTRANSPARENT);
++      const bool compact = GetProperty(kMacPermissionCompactSentenceKey);
++      constexpr int kContentInset = 15;
++      set_title_margins(gfx::Insets::TLBR(17, kContentInset,
++                                         compact ? 0 : 6, 40));
++      set_margins(gfx::Insets::TLBR(1, kContentInset, 16, kContentInset));
++      SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++
++      std::optional<std::u16string> allow_once;
++      if (is_one_time_permission_) {
++        allow_once = l10n_util::GetStringUTF16(IDS_PERMISSION_ALLOW_THIS_TIME);
++      }
++      auto buttons = CreateMacPermissionPromptButtons(
++          is_one_time_permission_ ? block_text
++                                  : l10n_util::GetStringUTF16(IDS_PERMISSION_DENY),
++          is_one_time_permission_ ? allow_always_text
++                                  : l10n_util::GetStringUTF16(IDS_PERMISSION_ALLOW),
++          allow_once,
++          base::BindRepeating(
++              &PermissionPromptBubbleBaseView::RunMacPermissionAction,
++              native_action_factory_.GetWeakPtr()));
++      buttons->SetProperty(kMacPermissionPresentationKey, true);
++      buttons->SetProperty(views::kMarginsKey,
++                           gfx::Insets().set_top(compact ? 11 : 7));
++      AddChildView(std::move(buttons));
++      return;
++    }
++  }
++#endif
++
+   if (is_one_time_permission_) {
+     SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+ 
+@@ -207,8 +261,36 @@ void PermissionPromptBubbleBaseView::Cre
+ 
+   UpdateAnchorPosition();
+ 
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    if (auto* explanation = GetViewByID(
++            permissions::PermissionPromptViewID::VIEW_ID_PERMISSION_PROMPT_EXTRA_TEXT)) {
++      StyleMacPermissionPromptLabel(static_cast<views::Label&>(*explanation));
++    }
++    const auto native_buttons = std::ranges::find_if(
++        children(), [](views::View* child) {
++          return child->GetProperty(kMacPermissionPresentationKey);
++        });
++    CHECK(native_buttons != children().end());
++    ReorderChildView(*native_buttons, children().size() - 1);
++  }
++#endif
++
+   views::Widget* widget = views::BubbleDialogDelegateView::CreateBubble(this);
+ 
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    InstallMacPermissionPromptCloseButton(
++        *GetBubbleFrameView(), base::BindRepeating(
++                     [](base::WeakPtr<views::Widget> window) {
++                       if (window) {
++                         window->CloseWithReason(
++                             views::Widget::ClosedReason::kCloseButtonClicked);
++                       }
++                     },
++                     widget->GetWeakPtr()));
++  } else
++#endif
+   if (!is_one_time_permission_) {
+     GetCancelButton()->SetProperty(views::kElementIdentifierKey,
+                                    kBlockButtonElementId);
+@@ -220,6 +302,13 @@ void PermissionPromptBubbleBaseView::Cre
+ }
+ 
+ void PermissionPromptBubbleBaseView::ShowWidget() {
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    ShowMacPermissionPrompt(*this);
++    return;
++  }
++#endif
++
+   // If a host window (or popup) other than the bubble parent has focus,
+   // don't take focus.
+   views::Widget* host_widget =
+@@ -234,9 +323,51 @@ void PermissionPromptBubbleBaseView::Sho
+ }
+ 
+ void PermissionPromptBubbleBaseView::UpdateAnchorPosition() {
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    OnAnchorBoundsChanged();
++    return;
++  }
++#endif
++
+   AnchorToPageInfoOrChip();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void PermissionPromptBubbleBaseView::RunMacPermissionAction(
++    PermissionDialogButton action,
++    const ui::Event& event) {
++  if (GetWidget()->IsClosed() || !delegate_ ||
++      GetDialogClientView()->IsPossiblyUnintendedInteraction(
++          event, /*allow_key_events=*/false) ||
++      ShouldIgnoreButtonPressedEventHandling(nullptr, event)) {
++    return;
++  }
++  RunButtonCallback(GetViewId(action));
++}
++
++bool PermissionPromptBubbleBaseView::UsesMacPermissionPresentation() const {
++  return GetProperty(kMacPermissionPresentationKey);
++}
++
++gfx::Rect PermissionPromptBubbleBaseView::GetAnchorRect() const {
++  const gfx::Rect bounds = PermissionPromptBaseView::GetAnchorRect();
++  if (!UsesMacPermissionPresentation()) {
++    return bounds;
++  }
++
++  constexpr int kToolbarGap = 8;
++  const auto* anchor = GetAnchorView();
++  const int toolbar_bottom =
++      anchor ? helium::NativeNoticeToolbarBottom(*anchor).value_or(bounds.y())
++             : bounds.y();
++  const int top = std::max(bounds.y() + kContentsCornerInset,
++                           toolbar_bottom + kToolbarGap);
++  return gfx::Rect(bounds.right() - kContentsCornerInset,
++                   top - MacPermissionPromptEntranceOffset(*this), 0, 0);
++}
++#endif
++
+ void PermissionPromptBubbleBaseView::SetPromptStyle(
+     PermissionPromptStyle prompt_style) {
+   prompt_style_ = prompt_style;
+@@ -255,7 +386,11 @@ void PermissionPromptBubbleBaseView::Set
+ }
+ 
+ bool PermissionPromptBubbleBaseView::ShouldShowCloseButton() const {
++#if BUILDFLAG(IS_MAC)
++  return !UsesMacPermissionPresentation();
++#else
+   return true;
++#endif
+ }
+ 
+ void PermissionPromptBubbleBaseView::ClosingPermission() {
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "chrome/browser/ui/url_identity.h"
+ #include "chrome/browser/ui/views/permissions/permission_prompt_base_view.h"
+ #include "chrome/browser/ui/views/permissions/permission_prompt_style.h"
+@@ -75,6 +76,9 @@ class PermissionPromptBubbleBaseView : p
+   void ClosingPermission();
+ 
+   // views::BubbleDialogDelegateView:
++#if BUILDFLAG(IS_MAC)
++  gfx::Rect GetAnchorRect() const override;
++#endif
+   bool ShouldShowCloseButton() const override;
+ 
+   // PermissionPromptBaseView:
+@@ -89,6 +93,10 @@ class PermissionPromptBubbleBaseView : p
+ 
+   void CreateWidget();
+ 
++#if BUILDFLAG(IS_MAC)
++  bool UsesMacPermissionPresentation() const;
++#endif
++
+   base::WeakPtr<permissions::PermissionPrompt::Delegate> delegate() const {
+     return delegate_;
+   }
+@@ -117,6 +125,13 @@ class PermissionPromptBubbleBaseView : p
+   PermissionPromptStyle prompt_style_;
+ 
+   const bool is_one_time_permission_;
++
++#if BUILDFLAG(IS_MAC)
++  void RunMacPermissionAction(PermissionDialogButton action,
++                              const ui::Event& event);
++  base::WeakPtrFactory<PermissionPromptBubbleBaseView> native_action_factory_{
++      this};
++#endif
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_PERMISSIONS_PERMISSION_PROMPT_BUBBLE_BASE_VIEW_H_
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_one_origin_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_one_origin_view.cc
+@@ -40,6 +40,11 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/widget/widget.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h"
++#include "chrome/browser/ui/views/sub_apps_permission_explanation.h"
++#endif
++
+ namespace {
+ 
+ std::u16string GetAccessibleWindowTitleInternal(
+@@ -115,6 +120,51 @@ std::optional<std::u16string> GetExtraTe
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++// Use complete localized sentences so that the site name can appear in the
++// right place for the locale.
++std::optional<int> GetCompactPermissionSentenceId(
++    const std::vector<permissions::PermissionRequest*>& requests) {
++  using permissions::RequestType;
++  if (requests.size() == 2 &&
++      std::ranges::contains(requests, RequestType::kCameraStream,
++                            &permissions::PermissionRequest::request_type) &&
++      std::ranges::contains(requests, RequestType::kMicStream,
++                            &permissions::PermissionRequest::request_type)) {
++    return IDS_MAC_CAMERA_MICROPHONE_PERMISSION_SENTENCE;
++  }
++  if (requests.size() != 1) {
++    return std::nullopt;
++  }
++  switch (requests.front()->request_type()) {
++    case permissions::RequestType::kNotifications:
++      return IDS_NOTIFICATIONS_INFOBAR_TEXT;
++    case permissions::RequestType::kGeolocation:
++      return IDS_GEOLOCATION_INFOBAR_TEXT;
++    case permissions::RequestType::kClipboard:
++      return IDS_CLIPBOARD_INFOBAR_TEXT;
++    case permissions::RequestType::kIdleDetection:
++      return IDS_IDLE_DETECTION_INFOBAR_TEXT;
++    case permissions::RequestType::kLocalNetwork:
++      return IDS_LOCAL_NETWORK_INFOBAR_TEXT;
++    case permissions::RequestType::kLoopbackNetwork:
++      return IDS_LOOPBACK_NETWORK_INFOBAR_TEXT;
++    case permissions::RequestType::kMidiSysex:
++      return IDS_MIDI_SYSEX_INFOBAR_TEXT;
++    case permissions::RequestType::kMultipleDownloads:
++      return IDS_MULTI_DOWNLOAD_WARNING;
++    case RequestType::kWindowManagement:
++      return IDS_WINDOW_MANAGEMENT_INFOBAR_TEXT;
++    case RequestType::kCameraStream:
++      return IDS_MAC_CAMERA_PERMISSION_SENTENCE;
++    case RequestType::kMicStream:
++      return IDS_MAC_MICROPHONE_PERMISSION_SENTENCE;
++    default:
++      return std::nullopt;
++  }
++}
++#endif
++
+ }  // namespace
+ 
+ PermissionPromptBubbleOneOriginView::PermissionPromptBubbleOneOriginView(
+@@ -142,9 +192,34 @@ PermissionPromptBubbleOneOriginView::Per
+     CreateExtraTextLabel(extra_text.value());
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  const std::optional<int> compact_sentence =
++      !extra_text && !GetSubAppsPermissionExplanation(web_contents)
++          ? GetCompactPermissionSentenceId(visible_requests)
++          : std::nullopt;
++  SetProperty(kMacPermissionCompactSentenceKey, compact_sentence.has_value());
++#endif
++
+   CreatePermissionButtons(GetAllowAlwaysText(visible_requests),
+                           GetBlockText(visible_requests));
+ 
++#if BUILDFLAG(IS_MAC)
++  if (compact_sentence && UsesMacPermissionPresentation()) {
++    const std::u16string& origin = GetUrlIdentityObject().name;
++    std::u16string sentence =
++        l10n_util::GetStringFUTF16(*compact_sentence, origin, &title_offset);
++    SetTitle(sentence);
++    SetAccessibleTitle(std::move(sentence));
++    SetTitleBoldedRanges({{title_offset, title_offset + origin.length()}});
++    if (*compact_sentence == IDS_MAC_CAMERA_PERMISSION_SENTENCE ||
++        *compact_sentence == IDS_MAC_MICROPHONE_PERMISSION_SENTENCE ||
++        *compact_sentence == IDS_MAC_CAMERA_MICROPHONE_PERMISSION_SENTENCE) {
++      PermissionPromptBaseView::MaybeAddMediaPreview(/*index=*/0);
++    }
++    return;
++  }
++#endif
++
+   for (std::size_t i = 0; i < visible_requests.size(); i++) {
+     AddRequestLine(visible_requests[i], i);
+   }
+@@ -170,12 +245,19 @@ void PermissionPromptBubbleOneOriginView
+     const permissions::PermissionRequest* request,
+     std::size_t index) {
+   ChromeLayoutProvider* provider = ChromeLayoutProvider::Get();
++  int indent =
++      provider->GetDistanceMetric(DISTANCE_SUBSECTION_HORIZONTAL_INDENT);
++  int top_margin = 10;
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    indent = 0;
++    top_margin = 0;
++  }
++#endif
+ 
+   auto* line_container = AddChildViewAt(std::make_unique<views::View>(), index);
+   line_container->SetLayoutManager(std::make_unique<views::BoxLayout>(
+-      views::BoxLayout::Orientation::kHorizontal,
+-      gfx::Insets::VH(0, provider->GetDistanceMetric(
+-                             DISTANCE_SUBSECTION_HORIZONTAL_INDENT)),
++      views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, indent),
+       provider->GetDistanceMetric(
+           DISTANCE_PERMISSION_PROMPT_HORIZONTAL_ICON_LABEL_PADDING)));
+ 
+@@ -206,10 +288,14 @@ void PermissionPromptBubbleOneOriginView
+   label->SetTextStyle(views::style::STYLE_BODY_3);
+   label->SetEnabledColor(kColorPermissionPromptRequestText);
+ 
+-  if (index == 0u) {
+-    constexpr int kPermissionBodyTopMargin = 10;
+-    line_container->SetProperty(
+-        views::kMarginsKey, gfx::Insets().set_top(kPermissionBodyTopMargin));
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    StyleMacPermissionPromptLabel(*label);
++  }
++#endif
++  if (index == 0u && top_margin) {
++    line_container->SetProperty(views::kMarginsKey,
++                                gfx::Insets().set_top(top_margin));
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_two_origins_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_two_origins_view.cc
+@@ -23,6 +23,10 @@
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/layout/layout_provider.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h"
++#endif
++
+ namespace {
+ 
+ constexpr int kDesiredFaviconSizeInPixel = 28;
+@@ -68,14 +72,41 @@ PermissionPromptBubbleTwoOriginsView::Pe
+     : PermissionPromptBubbleBaseView(web_contents, delegate, prompt_style) {
+   SetTitle(CreateWindowTitle());
+ 
+-  auto extra_text = GetExtraTextTwoOrigin(*delegate);
+-  if (extra_text.has_value()) {
+-    CreateExtraTextLabel(extra_text.value());
+-  }
+-
++#if BUILDFLAG(IS_MAC)
++  SetProperty(kMacPermissionCompactSentenceKey, true);
++#endif
+   const auto& requests = delegate->Requests();
+   CreatePermissionButtons(GetAllowAlwaysText(requests), GetBlockText(requests));
+ 
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    const auto patterns =
++        HostContentSettingsMap::GetPatternsForContentSettingsType(
++            delegate->GetRequestingOrigin(), delegate->GetEmbeddingOrigin(),
++            ContentSettingsType::STORAGE_ACCESS);
++    const std::u16string requester = url_formatter::FormatUrlForSecurityDisplay(
++        patterns.first.ToRepresentativeUrl(),
++        url_formatter::SchemeDisplay::OMIT_CRYPTOGRAPHIC);
++    const std::u16string embedder = url_formatter::FormatUrlForSecurityDisplay(
++        patterns.second.ToRepresentativeUrl(),
++        url_formatter::SchemeDisplay::OMIT_CRYPTOGRAPHIC);
++    std::vector<size_t> offsets;
++    std::u16string sentence =
++        l10n_util::GetStringFUTF16(IDS_MAC_STORAGE_ACCESS_PERMISSION_SENTENCE,
++                                   {requester, embedder}, &offsets);
++    SetTitle(sentence);
++    SetAccessibleTitle(std::move(sentence));
++    SetTitleBoldedRanges({{offsets[0], offsets[0] + requester.size()},
++                          {offsets[1], offsets[1] + embedder.size()}});
++    MaybeAddLink();
++    return;
++  }
++#endif
++
++  if (auto extra_text = GetExtraTextTwoOrigin(*delegate)) {
++    CreateExtraTextLabel(*extra_text);
++  }
++
+   // Only requests for Storage Access should use this prompt.
+   CHECK(delegate);
+   CHECK_GT(delegate->Requests().size(), 0u);
+@@ -128,6 +159,12 @@ PermissionPromptBubbleTwoOriginsView::~P
+ }
+ 
+ void PermissionPromptBubbleTwoOriginsView::AddedToWidget() {
++#if BUILDFLAG(IS_MAC)
++  if (UsesMacPermissionPresentation()) {
++    PermissionPromptBaseView::AddedToWidget();
++    return;
++  }
++#endif
+   StartTrackingPictureInPictureOcclusion();
+ 
+   if (GetUrlIdentityObject().type != UrlIdentity::Type::kDefault) {
+@@ -160,7 +197,8 @@ void PermissionPromptBubbleTwoOriginsVie
+ void PermissionPromptBubbleTwoOriginsView::Show() {
+   CreateWidget();
+ 
+-  if (favicon_left_received_ && favicon_right_received_) {
++  if (!favicon_tracker_ ||
++      (favicon_left_received_ && favicon_right_received_)) {
+     ShowWidget();
+     return;
+   }
+@@ -262,9 +300,20 @@ void PermissionPromptBubbleTwoOriginsVie
+   std::optional<std::u16string> link = GetLink(link_range, link_style);
+   if (link.has_value()) {
+     size_t index = HasExtraText(*delegate()) ? 1 : 0;
++#if BUILDFLAG(IS_MAC)
++    if (UsesMacPermissionPresentation()) {
++      index = 0;
++    }
++#endif
+     auto* link_label =
+         AddChildViewAt(std::make_unique<views::StyledLabel>(), index);
+     link_label->SetText(link.value());
++#if BUILDFLAG(IS_MAC)
++    if (UsesMacPermissionPresentation()) {
++      link_label->SetAutoColorReadabilityEnabled(false);
++      link_label->SetSubpixelRenderingEnabled(false);
++    }
++#endif
+     link_label->SetID(
+         permissions::PermissionPromptViewID::VIEW_ID_PERMISSION_PROMPT_LINK);
+     if (!link_range.is_empty()) {
+--- /dev/null
++++ b/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_PERMISSIONS_PERMISSION_PROMPT_PRESENTATION_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_PERMISSIONS_PERMISSION_PROMPT_PRESENTATION_MAC_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback_forward.h"
++#include "chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h"
++#include "ui/base/class_property.h"
++
++namespace ui {
++class Event;
++}
++
++namespace views {
++class Label;
++class View;
++class Widget;
++}  // namespace views
++
++extern const ui::ClassProperty<bool>* const kMacPermissionPresentationKey;
++extern const ui::ClassProperty<bool>* const kMacPermissionCompactSentenceKey;
++
++using MacPermissionPromptAction = base::RepeatingCallback<void(
++    PermissionPromptBubbleBaseView::PermissionDialogButton,
++    const ui::Event&)>;
++
++// Finds the contents pane for a floating permission prompt in a native window.
++views::View* GetMacPermissionPromptAnchor(content::WebContents* web_contents);
++
++void StyleMacPermissionPromptLabel(views::Label& label, bool heading = false);
++
++std::unique_ptr<views::View> CreateMacPermissionPromptButtons(
++    const std::u16string& block,
++    const std::u16string& allow,
++    const std::optional<std::u16string>& allow_once,
++    MacPermissionPromptAction action);
++
++// Shows the prompt without taking focus and follows the owning toolbar.
++void ShowMacPermissionPrompt(PermissionPromptBubbleBaseView& prompt);
++
++// Returns the entrance displacement above the prompt's resting position.
++int MacPermissionPromptEntranceOffset(
++    const PermissionPromptBubbleBaseView& prompt);
++
++// Adds an AppKit close button to the frame's accessible view hierarchy.
++void InstallMacPermissionPromptCloseButton(views::View& frame,
++                                           base::RepeatingClosure dismiss);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_PERMISSIONS_PERMISSION_PROMPT_PRESENTATION_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.mm
+@@ -0,0 +1,418 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <memory>
++#include <utility>
++
++#include "base/apple/owned_objc.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/color/color_id.h"
++#include "ui/compositor/compositor.h"
++#include "ui/events/event.h"
++#include "ui/events/event_utils.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/gfx/font.h"
++#include "ui/gfx/font_list.h"
++#include "ui/strings/grit/ui_strings.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/native/native_view_host.h"
++#include "ui/views/view_observer.h"
++#include "ui/views/widget/widget.h"
++
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kMacPermissionPresentationKey, false)
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kMacPermissionCompactSentenceKey, false)
++
++using PermissionButton = PermissionPromptBubbleBaseView::PermissionDialogButton;
++
++@interface LunePermissionPromptControls : NSView
++- (instancetype)initWithAction:(MacPermissionPromptAction)action;
++- (instancetype)initWithDismiss:(base::RepeatingClosure)dismiss;
++- (void)choose:(NSButton*)sender;
++- (void)dismiss:(NSButton*)sender;
++@end
++
++@implementation LunePermissionPromptControls {
++  MacPermissionPromptAction _action;
++  base::RepeatingClosure _dismiss;
++}
++
++- (instancetype)initWithAction:(MacPermissionPromptAction)action {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _action = std::move(action);
++  }
++  return self;
++}
++
++- (instancetype)initWithDismiss:(base::RepeatingClosure)dismiss {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _dismiss = std::move(dismiss);
++  }
++  return self;
++}
++
++- (void)choose:(NSButton*)sender {
++  std::unique_ptr<ui::Event> event;
++  NSEvent* native_event = NSApp.currentEvent;
++  if (native_event && native_event.window == self.window) {
++    event = ui::EventFromNative(base::apple::OwnedNSEvent(native_event));
++  }
++  // VoiceOver can invoke an action without an NSEvent.
++  ui::CancelModeEvent accessibility_event;
++  auto action = _action;
++  action.Run(static_cast<PermissionButton>(sender.tag),
++             event ? *event : accessibility_event);
++}
++
++- (void)dismiss:(NSButton*)sender {
++  auto dismiss = _dismiss;
++  dismiss.Run();
++}
++
++@end
++
++@interface LunePermissionPromptCloseButton : NSButton
++@end
++
++@implementation LunePermissionPromptCloseButton {
++  NSTrackingArea* __strong _hoverArea;
++  BOOL _hovered;
++}
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_hoverArea) {
++    [self removeTrackingArea:_hoverArea];
++  }
++  _hoverArea = [[NSTrackingArea alloc]
++      initWithRect:NSZeroRect
++           options:NSTrackingActiveInActiveApp | NSTrackingInVisibleRect |
++                   NSTrackingMouseEnteredAndExited
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_hoverArea];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  self.needsDisplay = YES;
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  self.needsDisplay = YES;
++}
++
++- (void)drawRect:(NSRect)dirtyRect {
++  if (_hovered) {
++    [[NSColor.labelColor colorWithAlphaComponent:.09] setFill];
++    [[NSBezierPath bezierPathWithOvalInRect:self.bounds] fill];
++  }
++  [super drawRect:dirtyRect];
++}
++
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  // Closing an inactive prompt does not make a permission decision.
++  return YES;
++}
++@end
++
++namespace {
++
++constexpr int kCloseDiameter = 24;
++constexpr int kCloseInset =
++    helium::kNativeNoticeCardCornerRadius - kCloseDiameter / 2;
++
++NSButton* PromptButton(const std::u16string& label,
++                       PermissionButton permission,
++                       LunePermissionPromptControls* target) {
++  NSButton* button = [NSButton buttonWithTitle:base::SysUTF16ToNSString(label)
++                                        target:target
++                                        action:@selector(choose:)];
++  button.tag = static_cast<NSInteger>(permission);
++  button.bezelStyle = NSBezelStylePush;
++  button.controlSize = NSControlSizeLarge;
++  return button;
++}
++
++class MacPermissionControlsHost : public views::NativeViewHost,
++                                  public views::ViewObserver {
++ public:
++  explicit MacPermissionControlsHost(NSView* controls) : controls_(controls) {
++    SetPreferredSize(gfx::Size(std::ceil(NSWidth(controls.frame)),
++                               std::ceil(NSHeight(controls.frame))));
++  }
++
++  ~MacPermissionControlsHost() override {
++    if (native_view()) {
++      Detach();
++    }
++  }
++
++  void PinToTopTrailing(views::View& frame) {
++    frame_observation_.Observe(&frame);
++    OnViewBoundsChanged(&frame);
++  }
++
++  void AddedToWidget() override {
++    views::NativeViewHost::AddedToWidget();
++    if (!native_view()) {
++      Attach(gfx::NativeView(controls_));
++    }
++  }
++
++  void OnViewBoundsChanged(views::View* frame) override {
++    const gfx::Rect contents = frame->GetContentsBounds();
++    SetBounds(contents.right() - kCloseInset - kCloseDiameter,
++              contents.y() + kCloseInset, kCloseDiameter, kCloseDiameter);
++  }
++
++  void OnViewIsDeleting(views::View* frame) override {
++    frame_observation_.Reset();
++  }
++
++ private:
++  NSView* __strong controls_;
++  base::ScopedObservation<views::View, views::ViewObserver> frame_observation_{
++      this};
++};
++
++// Match the Link Copied toast's entrance curve and distance. Translate the
++// child window so its AppKit controls move with the text and material.
++constexpr int kPermissionPromptSlideDistance = 6;
++constexpr auto kPermissionPromptEntryDuration = base::Milliseconds(180);
++
++class MacPermissionPromptMotion : public gfx::AnimationDelegate {
++ public:
++  explicit MacPermissionPromptMotion(PermissionPromptBubbleBaseView& prompt)
++      : prompt_(prompt),
++        widget_(prompt.GetWidget()->GetWeakPtr()),
++        glass_(*widget_,
++               gfx::Insets(),
++               helium::NativeNoticeShape::kCard) {
++    entrance_.SetSlideDuration(kPermissionPromptEntryDuration);
++    entrance_.SetTweenType(gfx::Tween::EASE_OUT);
++    entrance_.Reset(gfx::Animation::ShouldRenderRichAnimation() ? 0.0 : 1.0);
++  }
++
++  bool Attach(views::View& anchor) {
++    if (!glass_.UpdateAppearance(anchor)) {
++      return false;
++    }
++    glass_.TrackToolbar(
++        anchor, base::BindRepeating(&MacPermissionPromptMotion::ToolbarMoved,
++                                    base::Unretained(this)));
++    widget_->GetNativeWindow().GetNativeNSWindow().hasShadow = NO;
++    widget_->SetVisibilityChangedAnimationsEnabled(false);
++    return true;
++  }
++
++  void Show() {
++    auto* compositor = widget_->GetCompositor();
++    if (!compositor) {
++      entrance_.Reset(1.0);
++    }
++    ApplyEntranceFrame();
++    if (entrance_.GetCurrentValue() < 1.0) {
++      // The AppKit bridge keeps the child transparent until its first frame.
++      // Start the shared fade and slide only once the controls can be drawn.
++      compositor->RequestSuccessfulPresentationTimeForNextFrame(
++          base::BindOnce(&MacPermissionPromptMotion::FirstFramePresented,
++                         weak_factory_.GetWeakPtr()));
++      first_frame_timeout_.Start(
++          FROM_HERE, base::Milliseconds(400),
++          base::BindOnce(&MacPermissionPromptMotion::StartEntrance,
++                         weak_factory_.GetWeakPtr()));
++    }
++    widget_->ShowInactive();
++  }
++
++  int offset() const {
++    return entrance_.CurrentValueBetween(kPermissionPromptSlideDistance, 0);
++  }
++
++ private:
++  void FirstFramePresented(const viz::FrameTimingDetails&) { StartEntrance(); }
++
++  void StartEntrance() {
++    first_frame_timeout_.Stop();
++    if (widget_ && !widget_->IsClosed() && !entrance_.is_animating() &&
++        entrance_.GetCurrentValue() == 0.0) {
++      entrance_.Show();
++    }
++  }
++
++  void ToolbarMoved() {
++    if (widget_ && !widget_->IsClosed()) {
++      prompt_->OnAnchorBoundsChanged();
++    }
++  }
++
++  void ApplyEntranceFrame() {
++    if (!widget_ || widget_->IsClosed()) {
++      return;
++    }
++    prompt_->SizeToContents();
++    const float opacity = entrance_.GetCurrentValue();
++    glass_.SetOpacity(opacity);
++    widget_->SetOpacity(opacity);
++  }
++
++  void AnimationProgressed(const gfx::Animation*) override {
++    ApplyEntranceFrame();
++  }
++
++  const raw_ref<PermissionPromptBubbleBaseView> prompt_;
++  base::WeakPtr<views::Widget> widget_;
++  helium::NativeNoticeGlass glass_;
++  gfx::SlideAnimation entrance_{this};
++  base::OneShotTimer first_frame_timeout_;
++  base::WeakPtrFactory<MacPermissionPromptMotion> weak_factory_{this};
++};
++
++}  // namespace
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(MacPermissionPromptMotion*)
++
++namespace {
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(MacPermissionPromptMotion,
++                                   kMacPermissionMotionKey)
++}  // namespace
++
++views::View* GetMacPermissionPromptAnchor(content::WebContents* web_contents) {
++  auto* browser = BrowserView::GetBrowserViewForNativeWindow(
++      web_contents->GetTopLevelNativeWindow());
++  auto* anchor =
++      browser ? browser->GetContentsContainerViewFor(web_contents) : nullptr;
++  return anchor && anchor->GetWidget() &&
++                 anchor->GetWidget()->GetNativeView().GetNativeNSView()
++             ? anchor
++             : nullptr;
++}
++
++void StyleMacPermissionPromptLabel(views::Label& label, bool heading) {
++  NSFont* font =
++      [NSFont preferredFontForTextStyle:heading ? NSFontTextStyleHeadline
++                                                : NSFontTextStyleBody
++                                options:@{}];
++  const gfx::FontList font_list(gfx::Font((__bridge CTFontRef)font));
++  label.SetFontList(font_list);
++  label.SetLineHeight(font_list.GetHeight());
++  label.SetAutoColorReadabilityEnabled(false);
++  label.SetSubpixelRenderingEnabled(false);
++  label.SetEnabledColor(ui::kColorLabelForeground);
++}
++
++std::unique_ptr<views::View> CreateMacPermissionPromptButtons(
++    const std::u16string& block,
++    const std::u16string& allow,
++    const std::optional<std::u16string>& allow_once,
++    MacPermissionPromptAction action) {
++  LunePermissionPromptControls* controls =
++      [[LunePermissionPromptControls alloc] initWithAction:std::move(action)];
++  NSButton* block_button =
++      PromptButton(block, PermissionButton::kDeny, controls);
++  NSButton* allow_button =
++      PromptButton(allow, PermissionButton::kAccept, controls);
++  NSStackView* buttons;
++  if (allow_once) {
++    NSButton* once =
++        PromptButton(*allow_once, PermissionButton::kAcceptOnce, controls);
++    buttons =
++        [NSStackView stackViewWithViews:@[ allow_button, once, block_button ]];
++    buttons.orientation = NSUserInterfaceLayoutOrientationVertical;
++    buttons.alignment = NSLayoutAttributeLeading;
++  } else {
++    buttons = [NSStackView stackViewWithViews:@[ block_button, allow_button ]];
++  }
++  buttons.spacing = 8;
++  buttons.translatesAutoresizingMaskIntoConstraints = NO;
++  const NSSize size = buttons.fittingSize;
++  [controls setFrameSize:size];
++  [controls addSubview:buttons];
++  [NSLayoutConstraint activateConstraints:@[
++    [buttons.leadingAnchor constraintEqualToAnchor:controls.leadingAnchor],
++    [buttons.trailingAnchor constraintEqualToAnchor:controls.trailingAnchor],
++    [buttons.centerYAnchor constraintEqualToAnchor:controls.centerYAnchor],
++    [buttons.heightAnchor constraintEqualToConstant:size.height],
++  ]];
++  if (allow_once) {
++    for (NSView* button in buttons.arrangedSubviews) {
++      [button.widthAnchor constraintEqualToAnchor:buttons.widthAnchor].active =
++          YES;
++    }
++  } else {
++    buttons.distribution = NSStackViewDistributionFillEqually;
++  }
++
++  return std::make_unique<MacPermissionControlsHost>(controls);
++}
++
++void ShowMacPermissionPrompt(PermissionPromptBubbleBaseView& prompt) {
++  if (auto* anchor = prompt.GetAnchorView()) {
++    auto motion = std::make_unique<MacPermissionPromptMotion>(prompt);
++    if (motion->Attach(*anchor)) {
++      prompt.SetProperty(kMacPermissionMotionKey, std::move(motion))->Show();
++      return;
++    }
++  }
++  prompt.SetBackgroundColor(ui::kColorBubbleBackground);
++  prompt.GetWidget()->ShowInactive();
++}
++
++int MacPermissionPromptEntranceOffset(
++    const PermissionPromptBubbleBaseView& prompt) {
++  const auto* motion = prompt.GetProperty(kMacPermissionMotionKey);
++  return motion ? motion->offset() : 0;
++}
++
++void InstallMacPermissionPromptCloseButton(views::View& frame,
++                                           base::RepeatingClosure dismiss) {
++  LunePermissionPromptControls* controls =
++      [[LunePermissionPromptControls alloc] initWithDismiss:std::move(dismiss)];
++  const NSRect bounds = NSMakeRect(0, 0, kCloseDiameter, kCloseDiameter);
++  [controls setFrame:bounds];
++
++  NSString* close_label = l10n_util::GetNSString(IDS_APP_CLOSE);
++  NSImage* image = [[NSImage imageWithSystemSymbolName:@"xmark"
++                              accessibilityDescription:close_label]
++      imageWithSymbolConfiguration:
++          [NSImageSymbolConfiguration
++              configurationWithPointSize:10
++                                  weight:NSFontWeightMedium]];
++  LunePermissionPromptCloseButton* close =
++      [[LunePermissionPromptCloseButton alloc] initWithFrame:bounds];
++  [close setButtonType:NSButtonTypeMomentaryPushIn];
++  close.image = image;
++  close.imagePosition = NSImageOnly;
++  close.contentTintColor = NSColor.secondaryLabelColor;
++  close.bordered = NO;
++  close.target = controls;
++  close.action = @selector(dismiss:);
++  close.accessibilityLabel = close_label;
++  close.toolTip = close_label;
++  close.keyEquivalent = @"";
++  [controls addSubview:close];
++
++  auto host = std::make_unique<MacPermissionControlsHost>(controls);
++  auto* close_host = host.get();
++  frame.AddChildView(std::unique_ptr<views::View>(std::move(host)));
++  close_host->PinToTopTrailing(frame);
++}
+--- a/components/permissions_strings.grdp
++++ b/components/permissions_strings.grdp
+@@ -24,9 +24,13 @@
+     <message name="IDS_ACCESSIBILITY_EVENTS_INFOBAR_TEXT" desc="Text requesting permission for a site to listen to accessibility events, for example if the user has a screen reader or braille device enabled">
+       <ph name="URL">$1<ex>maps.google.com</ex></ph> wants to respond to accessibility events
+     </message>
++  </if>
++  <if expr="is_macosx or is_android or is_ios">
+     <message name="IDS_CLIPBOARD_INFOBAR_TEXT" desc="Text requesting permission for a site to read data from the system clipboard">
+       <ph name="URL">$1<ex>maps.google.com</ex></ph> wants to see text and images copied to the clipboard
+     </message>
++  </if>
++  <if expr="is_android or is_ios">
+     <message name="IDS_NFC_INFOBAR_TEXT" desc="Text requesting permission for a site to use NFC">
+       <ph name="URL">$1<ex>google.com</ex></ph> wants to see and change information on NFC devices that you tap with your phone
+     </message>
+@@ -39,6 +43,8 @@
+     <message name="IDS_HAND_TRACKING_INFOBAR_TEXT" desc="Text requesting permission for a site to use Hand tracking">
+       <ph name="URL">$1<ex>google.com</ex></ph> wants to track your hands
+     </message>
++  </if>
++  <if expr="is_macosx or is_android or is_ios">
+     <message name="IDS_IDLE_DETECTION_INFOBAR_TEXT" desc="Text requesting permission for a site to know when the user is idle.">
+       <ph name="URL">$1<ex>google.com</ex></ph> wants to know when you're actively using this device
+     </message>
+@@ -48,6 +54,8 @@
+     <message name="IDS_LOOPBACK_NETWORK_INFOBAR_TEXT" desc="Text requesting permission for a site to access the current device.">
+       <ph name="URL">$1<ex>google.com</ex></ph> wants to access other apps and services on this device
+     </message>
++  </if>
++  <if expr="is_android or is_ios">
+     <message name="IDS_NOTIFICATION_QUIET_PERMISSION_PROMPT_TITLE" desc="Text used as notification title when requesting permission for Web Notifications via a notification.">
+       Notifications for <ph name="ORIGIN">$1<ex>example.com</ex></ph> are blocked
+     </message>
+@@ -69,12 +77,16 @@
+     <message name="IDS_MEDIA_CAPTURE_VIDEO_ONLY_INFOBAR_TEXT" desc="Text requesting permission for a site to access the computer's camera.">
+       <ph name="HOST">$1<ex>html5rocks.com</ex></ph> wants to use your camera
+     </message>
++  </if>
++  <if expr="is_macosx or is_android or is_ios">
+     <message name="IDS_NOTIFICATIONS_INFOBAR_TEXT" desc="Text requesting permission for Web Notifications.">
+       <ph name="site">$1<ex>mail.google.com</ex></ph> wants to send you notifications
+     </message>
+     <message name="IDS_MIDI_SYSEX_INFOBAR_TEXT" desc="Text requesting permission for a site to access MIDI devices with system exclusive messages.">
+       <ph name="URL">$1<ex>www.google.com</ex></ph> wants to control and reprogram your MIDI devices
+     </message>
++  </if>
++  <if expr="is_android or is_ios">
+     <message name="IDS_STORAGE_ACCESS_INFOBAR_TEXT" desc="Permission request shown if the user is visiting a site needs access to its data while it is embedded into another site.">
+       <ph name="EMBEDDED_URL">$1<ex>news.site</ex></ph> wants to use cookies and site data on <ph name="TOP_LEVEL_URL">$2<ex>content_domain.site</ex></ph>
+     </message>
+@@ -84,9 +96,13 @@
+     <message name="IDS_MEDIA_CAPTURE_AUDIO_AND_VIDEO_INFOBAR_TEXT" desc="Text requesting permission for a site to access the computer's microphone and camera.">
+       <ph name="HOST">$1<ex>html5rocks.com</ex></ph> wants to use your camera and microphone
+     </message>
++  </if>
++  <if expr="is_macosx or is_android or is_ios">
+       <message name="IDS_MULTI_DOWNLOAD_WARNING" desc="Warning invoked if multiple downloads are attempted without user interaction.">
+       <ph name="ORIGIN">$1<ex>https://backgroundfetch.com</ex></ph> wants to download multiple files
+     </message>
++  </if>
++  <if expr="is_android or is_ios">
+ 
+     <message name="IDS_MESSAGE_MISSING_CAMERA_PERMISSION_TITLE" desc="Title text shown in a prompt ui to ask whether user agrees to grant Android camera permission when a website has requested access to camera, but Chrome is missing the Android camera permission.">
+       Allow camera?
+@@ -121,10 +137,26 @@
+     <message name="IDS_IDENTITY_PROVIDER_INFOBAR_TEXT" desc="Text requesting permission for a site to register itself as an Federated Identity Provider." translateable="false">
+       Would you like to use your <ph name="URL">$1<ex>google.com</ex></ph> accounts to login to websites?
+     </message>
++  </if>
++  <if expr="is_macosx or is_android or is_ios">
+     <message name="IDS_WINDOW_MANAGEMENT_INFOBAR_TEXT" desc="Text requesting permission for a site that wants to manage windows.">
+       <ph name="URL">$1<ex>google.com</ex></ph> wants to manage windows on all your displays
+     </message>
+   </if>
++  <if expr="is_macosx">
++    <message name="IDS_MAC_CAMERA_PERMISSION_SENTENCE" desc="Site permission prompt for camera access.">
++      <ph name="ORIGIN">$1<ex>example.com</ex></ph> wants to use available cameras
++    </message>
++    <message name="IDS_MAC_MICROPHONE_PERMISSION_SENTENCE" desc="Site permission prompt for microphone access.">
++      <ph name="ORIGIN">$1<ex>example.com</ex></ph> wants to use available microphones
++    </message>
++    <message name="IDS_MAC_CAMERA_MICROPHONE_PERMISSION_SENTENCE" desc="Site permission prompt for combined camera and microphone access.">
++      <ph name="ORIGIN">$1<ex>example.com</ex></ph> wants to use available cameras and microphones
++    </message>
++    <message name="IDS_MAC_STORAGE_ACCESS_PERMISSION_SENTENCE" desc="Permission prompt for a website embedded on another website to use information it has saved about the user. If allowed, the requesting website will learn that the user visited the top-level website.">
++      <ph name="EMBEDDED_ORIGIN">$1<ex>accounts.example.com</ex></ph> wants to use information they've saved about you and will know that you visited <ph name="TOP_LEVEL_ORIGIN">$2<ex>news.example.com</ex></ph>
++    </message>
++  </if>
+   <if expr="is_android or is_chromeos or is_win">
+     <message name="IDS_PROTECTED_MEDIA_IDENTIFIER_PERMISSION_FRAGMENT" desc="Permission fragment shown in the permissions bubble when a web page requests access to the computer's protected media identifier.">
+       Know your unique device identifier
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -846,8 +846,23 @@ cc::Region DockedDevToolsHeaderExclusion
+ }
+ @end
+ 
++@interface LuneNoticeCardGlassSurface : HeliumNoticeGlassSurface
++@end
++
++@implementation LuneNoticeCardGlassSurface
++- (CGFloat)materialCornerRadius {
++  return helium::kNativeNoticeCardCornerRadius;
++}
++@end
++
+ namespace helium {
+ 
++NSView* CreateNativeNoticeCardGlass(NSRect frame) {
++  auto* surface = [[LuneNoticeCardGlassSurface alloc] initWithFrame:frame];
++  [surface setRevealFraction:1];
++  return surface;
++}
++
+ NSView* CreateNativeNoticeGlass(NSRect frame) {
+   auto* surface = [[HeliumNoticeGlassSurface alloc] initWithFrame:frame];
+   [surface setRevealFraction:1];
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -86,10 +86,16 @@ ui::ImageModel NativeNoticeIcon(ui::Imag
+                                 ui::ColorId foreground,
+                                 const char* symbol = nullptr);
+ 
+-// AppKit capsule material below a child widget's Chromium controls.
++inline constexpr int kNativeNoticeCardCornerRadius = 20;
++enum class NativeNoticeShape { kCapsule, kCard };
++
++// AppKit material mounted in the browser under a floating child widget.
+ class NativeNoticeGlass {
+  public:
+   NativeNoticeGlass(views::Widget& widget, const gfx::Insets& glass_insets);
++  NativeNoticeGlass(views::Widget& widget,
++                    const gfx::Insets& glass_insets,
++                    NativeNoticeShape shape);
+   ~NativeNoticeGlass();
+ 
+   bool UpdateAppearance(const views::View& anchor);
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.h
+@@ -46,6 +46,7 @@ void SetNativeGlassControlAppearance(vie
+ 
+ // Notice capsules share the toolbar glass, tint, appearance and shadow.
+ NSView* CreateNativeNoticeGlass(NSRect frame);
++NSView* CreateNativeNoticeCardGlass(NSRect frame);
+ NSView* NativeNoticeGlassContentView(NSView* surface);
+ void StyleNativeNoticeGlass(NSView* surface, BrowserView* browser);
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -224,8 +224,10 @@ void SetNoticeFrame(NSView* glass, const
+ }  // namespace
+ 
+ struct NativeNoticeGlass::Impl : public views::WidgetObserver {
+-  Impl(views::Widget& widget, const gfx::Insets& insets)
+-      : glass_insets(insets) {
++  Impl(views::Widget& widget,
++       const gfx::Insets& insets,
++       NativeNoticeShape shape)
++      : glass_insets(insets), shape(shape) {
+     observation.Observe(&widget);
+   }
+ 
+@@ -261,11 +263,17 @@ struct NativeNoticeGlass::Impl : public
+   base::ScopedObservation<views::Widget, views::WidgetObserver> observation{
+       this};
+   const gfx::Insets glass_insets;
++  const NativeNoticeShape shape;
+ };
+ 
+ NativeNoticeGlass::NativeNoticeGlass(views::Widget& widget,
+                                      const gfx::Insets& glass_insets)
+-    : impl_(std::make_unique<Impl>(widget, glass_insets)) {}
++    : NativeNoticeGlass(widget, glass_insets, NativeNoticeShape::kCapsule) {}
++
++NativeNoticeGlass::NativeNoticeGlass(views::Widget& widget,
++                                     const gfx::Insets& glass_insets,
++                                     NativeNoticeShape shape)
++    : impl_(std::make_unique<Impl>(widget, glass_insets, shape)) {}
+ 
+ NativeNoticeGlass::~NativeNoticeGlass() = default;
+ 
+@@ -280,7 +288,9 @@ bool NativeNoticeGlass::UpdateAppearance
+     return false;
+   }
+   if (!impl_->glass) {
+-    impl_->glass = CreateNativeNoticeGlass(NSZeroRect);
++    impl_->glass = impl_->shape == NativeNoticeShape::kCard
++                       ? CreateNativeNoticeCardGlass(NSZeroRect)
++                       : CreateNativeNoticeGlass(NSZeroRect);
+     impl_->glass.wantsLayer = YES;
+   }
+   if (impl_->glass.superview != host) {
+--- a/chrome/browser/ui/views/media_preview/BUILD.gn
++++ b/chrome/browser/ui/views/media_preview/BUILD.gn
+@@ -25,6 +25,13 @@ source_set("media_preview") {
+     "permission_prompt_previews_coordinator.cc",
+     "scroll_media_preview.cc",
+   ]
++  if (is_mac) {
++    sources += [
++      "native_media_source_selector_mac.h",
++      "native_media_source_selector_mac.mm",
++    ]
++    frameworks = [ "AppKit.framework" ]
++  }
+   deps = [
+     "//chrome/app:generated_resources",
+     "//chrome/browser/media/webrtc",
+--- a/chrome/browser/ui/views/media_preview/media_coordinator.cc
++++ b/chrome/browser/ui/views/media_preview/media_coordinator.cc
+@@ -39,7 +39,9 @@ MediaCoordinator::MediaCoordinator(
+       ChromeLayoutProvider::Get()->GetDistanceMetric(
+           views::DISTANCE_RELATED_CONTROL_VERTICAL));
+ 
+-  if (!is_subsection) {
++  const bool needs_borders =
++      !is_subsection && !UsesNativeMediaPreview(parent_view);
++  if (needs_borders) {
+     auto* provider = ChromeLayoutProvider::Get();
+     const int kRoundedRadius = provider->GetCornerRadiusMetric(
+         ChromeShapeContextTokens::kOmniboxExpandedRadius);
+@@ -53,15 +55,13 @@ MediaCoordinator::MediaCoordinator(
+   }
+ 
+   if (view_type != ViewType::kMicOnly) {
+-    camera_coordinator_.emplace(*media_view_, /*needs_borders=*/!is_subsection,
+-                                eligible_devices.cameras,
+-                                allow_device_selection, browser_context,
+-                                metrics_context);
++    camera_coordinator_.emplace(
++        *media_view_, needs_borders, eligible_devices.cameras,
++        allow_device_selection, browser_context, metrics_context);
+   }
+ 
+   if (view_type != ViewType::kCameraOnly) {
+-    mic_coordinator_.emplace(*media_view_, /*needs_borders=*/!is_subsection,
+-                             eligible_devices.mics,
++    mic_coordinator_.emplace(*media_view_, needs_borders, eligible_devices.mics,
+                              *user_prefs::UserPrefs::Get(browser_context.get()),
+                              allow_device_selection, metrics_context);
+   }
+--- a/chrome/browser/ui/views/media_preview/media_view.cc
++++ b/chrome/browser/ui/views/media_preview/media_view.cc
+@@ -9,6 +9,17 @@
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/views/layout/box_layout.h"
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kNativeMediaPreviewKey, false)
++
++bool UsesNativeMediaPreview(const views::View& view) {
++  for (auto* ancestor = &view; ancestor; ancestor = ancestor->parent()) {
++    if (ancestor->GetProperty(kNativeMediaPreviewKey)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ MediaView::MediaView(bool is_subsection) {
+   ChromeLayoutProvider* provider = ChromeLayoutProvider::Get();
+   const auto& insets =
+--- a/chrome/browser/ui/views/media_preview/media_view.h
++++ b/chrome/browser/ui/views/media_preview/media_view.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_MEDIA_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_MEDIA_VIEW_H_
+ 
++#include "ui/base/class_property.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/layout/box_layout_view.h"
+ 
+@@ -27,4 +28,7 @@ class MediaView : public views::BoxLayou
+       const views::SizeBounds& available_size) const override;
+ };
+ 
++extern const ui::ClassProperty<bool>* const kNativeMediaPreviewKey;
++bool UsesNativeMediaPreview(const views::View& view);
++
+ #endif  // CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_MEDIA_VIEW_H_
+--- a/chrome/browser/ui/views/media_preview/media_view_controller_base.cc
++++ b/chrome/browser/ui/views/media_preview/media_view_controller_base.cc
+@@ -22,6 +22,10 @@
+ #include "ui/views/controls/label.h"
+ #include "ui/views/view_class_properties.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/media_preview/native_media_source_selector_mac.h"
++#endif
++
+ namespace {
+ 
+ constexpr int kRoundedRadius = 12;
+@@ -88,6 +92,28 @@ MediaViewControllerBase::MediaViewContro
+       views::kMarginsKey, gfx::Insets().set_top(provider->GetDistanceMetric(
+                               views::DISTANCE_UNRELATED_CONTROL_VERTICAL)));
+ 
++#if BUILDFLAG(IS_MAC)
++  if (UsesNativeMediaPreview(base_view)) {
++    native_source_selector_ =
++        base_view_->AddChildView(std::make_unique<NativeMediaSourceSelector>(
++            combobox_accessible_name,
++            base::BindRepeating(
++                [](MediaViewControllerBase* controller, size_t index) {
++                  controller->device_selector_combobox_->SetSelectedIndex(
++                      index);
++                  controller->OnComboboxSelection(/*due_to_user_action=*/true);
++                },
++                base::Unretained(this)),
++            base::BindRepeating(
++                &MediaViewControllerBase::OnComboboxMenuWillShow,
++                base::Unretained(this))));
++    native_source_selector_->SetVisible(false);
++    native_source_selector_->SetProperty(
++        views::kMarginsKey, gfx::Insets().set_top(provider->GetDistanceMetric(
++                                views::DISTANCE_RELATED_CONTROL_VERTICAL)));
++  }
++#endif
++
+   // Unretained is safe, because `this` outlives `device_selector_combobox_`.
+   device_selector_combobox_->SetCallback(
+       base::BindRepeating(&MediaViewControllerBase::OnComboboxSelection,
+@@ -100,6 +126,11 @@ MediaViewControllerBase::MediaViewContro
+ 
+ MediaViewControllerBase::~MediaViewControllerBase() {
+   device_selector_combobox_->SetCallback({});
++#if BUILDFLAG(IS_MAC)
++  if (native_source_selector_) {
++    native_source_selector_->ClearCallbacks();
++  }
++#endif
+   if (allow_device_selection_) {
+     media_preview_metrics::RecordDeviceSelectionAction(metrics_context_,
+                                                        user_action_);
+@@ -108,6 +139,18 @@ MediaViewControllerBase::~MediaViewContr
+ 
+ void MediaViewControllerBase::OnDeviceListChanged(size_t device_count) {
+   const bool has_devices = device_count > 0;
++  bool show_views_selector = allow_device_selection_;
++#if BUILDFLAG(IS_MAC)
++  if (native_source_selector_) {
++    show_views_selector = false;
++    if (has_devices) {
++      native_source_selector_->Update(
++          *device_selector_combobox_->GetModel(),
++          device_selector_combobox_->GetSelectedIndex());
++    }
++    native_source_selector_->SetVisible(has_devices && allow_device_selection_);
++  }
++#endif
+   if (!has_devices) {
+     live_feed_container_->SetVisible(false);
+     no_devices_found_label_->SetVisible(true);
+@@ -125,7 +168,7 @@ void MediaViewControllerBase::OnDeviceLi
+   no_devices_found_label_->SetVisible(false);
+   UpdateDeviceNameLabel();
+   device_name_label_->SetVisible(!allow_device_selection_);
+-  device_selector_combobox_->SetVisible(allow_device_selection_);
++  device_selector_combobox_->SetVisible(show_views_selector);
+   AnnounceDynamicChangeIfNeeded(l10n_util::GetStringFUTF16(
+       IDS_MEDIA_PREVIEW_ANNOUNCE_SELECTED_DEVICE_CHANGE,
+       std::u16string(device_name_label_->GetText())));
+--- a/chrome/browser/ui/views/media_preview/media_view_controller_base.h
++++ b/chrome/browser/ui/views/media_preview/media_view_controller_base.h
+@@ -13,10 +13,15 @@
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/media_preview/media_preview_metrics.h"
+ 
+ class MediaView;
++#if BUILDFLAG(IS_MAC)
++class NativeMediaSourceSelector;
++#endif
+ 
+ namespace views {
+ class Combobox;
+@@ -80,6 +85,9 @@ class MediaViewControllerBase {
+   const raw_ref<views::Label> no_devices_found_label_;
+   const raw_ref<views::Label> device_name_label_;
+   const raw_ref<views::Combobox> device_selector_combobox_;
++#if BUILDFLAG(IS_MAC)
++  raw_ptr<NativeMediaSourceSelector> native_source_selector_ = nullptr;
++#endif
+ 
+   const std::u16string no_devices_found_combobox_text_;
+   const bool allow_device_selection_;
+--- a/chrome/browser/ui/views/media_preview/mic_preview/mic_view_controller.cc
++++ b/chrome/browser/ui/views/media_preview/mic_preview/mic_view_controller.cc
+@@ -81,10 +81,15 @@ MicViewController::MicViewController(
+           views::DISTANCE_RELATED_LABEL_HORIZONTAL));
+   container.SetDefaultFlex(1);
+ 
+-  auto* icon_view = container.AddChildView(
+-      std::make_unique<views::ImageView>(GetMicImageModel()));
+-  icon_view->SetVerticalAlignment(views::ImageView::Alignment::kCenter);
+-  container.SetFlexForView(icon_view, 0);
++  if (UsesNativeMediaPreview(base_view)) {
++    // The icon normally gives the level meter its row height.
++    container.SetPreferredSize(gfx::Size(1, 20));
++  } else {
++    auto* icon_view = container.AddChildView(
++        std::make_unique<views::ImageView>(GetMicImageModel()));
++    icon_view->SetVerticalAlignment(views::ImageView::Alignment::kCenter);
++    container.SetFlexForView(icon_view, 0);
++  }
+ }
+ 
+ MicViewController::~MicViewController() = default;
+--- /dev/null
++++ b/chrome/browser/ui/views/media_preview/native_media_source_selector_mac.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_NATIVE_MEDIA_SOURCE_SELECTOR_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_NATIVE_MEDIA_SOURCE_SELECTOR_MAC_H_
++
++#include <stddef.h>
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/functional/callback_forward.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/controls/native/native_view_host.h"
++
++namespace ui {
++class ComboboxModel;
++}
++
++class NativeMediaSourceSelector : public views::NativeViewHost {
++  METADATA_HEADER(NativeMediaSourceSelector, views::NativeViewHost)
++
++ public:
++  NativeMediaSourceSelector(const std::u16string& accessible_name,
++                            base::RepeatingCallback<void(size_t)> on_selection,
++                            base::RepeatingClosure on_menu_open);
++  ~NativeMediaSourceSelector() override;
++
++  void Update(const ui::ComboboxModel& model, std::optional<size_t> selected);
++  void ClearCallbacks();
++
++ private:
++  void AddedToWidget() override;
++
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_MEDIA_PREVIEW_NATIVE_MEDIA_SOURCE_SELECTOR_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/media_preview/native_media_source_selector_mac.mm
+@@ -0,0 +1,130 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/media_preview/native_media_source_selector_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/strings/sys_string_conversions.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/combobox_model.h"
++
++@interface LuneMediaSourceButton : NSPopUpButton
++- (instancetype)initWithSelection:
++                    (base::RepeatingCallback<void(size_t)>)selection
++                         menuOpen:(base::RepeatingClosure)menuOpen;
++- (void)selectSource:(NSMenuItem*)sender;
++- (void)clearCallbacks;
++@end
++
++@implementation LuneMediaSourceButton {
++  base::RepeatingCallback<void(size_t)> _selection;
++  base::RepeatingClosure _menuOpen;
++}
++
++- (instancetype)initWithSelection:
++                    (base::RepeatingCallback<void(size_t)>)selection
++                         menuOpen:(base::RepeatingClosure)menuOpen {
++  if ((self = [super initWithFrame:NSZeroRect pullsDown:NO])) {
++    _selection = std::move(selection);
++    _menuOpen = std::move(menuOpen);
++    self.controlSize = NSControlSizeRegular;
++    self.cell.lineBreakMode = NSLineBreakByTruncatingTail;
++    self.menu.autoenablesItems = NO;
++    [NSNotificationCenter.defaultCenter
++        addObserver:self
++           selector:@selector(menuWillOpen:)
++               name:NSPopUpButtonWillPopUpNotification
++             object:self];
++  }
++  return self;
++}
++
++- (void)selectSource:(NSMenuItem*)sender {
++  const NSInteger index = [self.menu indexOfItem:sender];
++  if (_selection && index >= 0) {
++    [self selectItem:sender];
++    auto selection = _selection;
++    selection.Run(static_cast<size_t>(index));
++  }
++}
++
++- (void)menuWillOpen:(NSNotification*)notification {
++  if (_menuOpen) {
++    _menuOpen.Run();
++  }
++}
++
++- (void)clearCallbacks {
++  _selection.Reset();
++  _menuOpen.Reset();
++}
++@end
++
++struct NativeMediaSourceSelector::Impl {
++  LuneMediaSourceButton* __strong button;
++};
++
++NativeMediaSourceSelector::NativeMediaSourceSelector(
++    const std::u16string& accessible_name,
++    base::RepeatingCallback<void(size_t)> on_selection,
++    base::RepeatingClosure on_menu_open)
++    : impl_(std::make_unique<Impl>()) {
++  impl_->button =
++      [[LuneMediaSourceButton alloc] initWithSelection:std::move(on_selection)
++                                              menuOpen:std::move(on_menu_open)];
++  [impl_->button
++      setAccessibilityLabel:base::SysUTF16ToNSString(accessible_name)];
++  SetPreferredSize(gfx::Size(1, std::ceil(impl_->button.fittingSize.height)));
++}
++
++NativeMediaSourceSelector::~NativeMediaSourceSelector() {
++  if (native_view()) {
++    Detach();
++  }
++}
++
++void NativeMediaSourceSelector::AddedToWidget() {
++  views::NativeViewHost::AddedToWidget();
++  if (!native_view()) {
++    Attach(gfx::NativeView(impl_->button));
++  }
++}
++
++void NativeMediaSourceSelector::Update(const ui::ComboboxModel& model,
++                                       std::optional<size_t> selected) {
++  LuneMediaSourceButton* button = impl_->button;
++  [button removeAllItems];
++  for (size_t index = 0; index < model.GetItemCount(); ++index) {
++    // Add through NSMenu so sources with identical display names remain
++    // separate items.
++    auto* item = [[NSMenuItem alloc]
++        initWithTitle:base::SysUTF16ToNSString(model.GetItemAt(index))
++               action:@selector(selectSource:)
++        keyEquivalent:@""];
++    item.target = button;
++    item.enabled = model.IsItemEnabledAt(index);
++    if (@available(macOS 14.4, *)) {
++      const auto secondary = model.GetDropDownSecondaryTextAt(index);
++      if (!secondary.empty()) {
++        item.subtitle = base::SysUTF16ToNSString(secondary);
++      }
++    }
++    [button.menu addItem:item];
++  }
++  if (selected) {
++    [button selectItemAtIndex:static_cast<NSInteger>(*selected)];
++  }
++}
++
++void NativeMediaSourceSelector::ClearCallbacks() {
++  [impl_->button clearCallbacks];
++}
++
++BEGIN_METADATA(NativeMediaSourceSelector)
++END_METADATA
+--- a/chrome/browser/ui/views/media_preview/scroll_media_preview.cc
++++ b/chrome/browser/ui/views/media_preview/scroll_media_preview.cc
+@@ -10,6 +10,7 @@
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/controls/scrollbar/overlay_scroll_bar.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_class_properties.h"
+ 
+ namespace scroll_media_preview {
+ 
+@@ -67,6 +68,10 @@ views::View* CreateScrollViewAndGetConte
+   scroll_view->SetVerticalScrollBar(std::make_unique<views::OverlayScrollBar>(
+       views::ScrollBar::Orientation::kVertical));
+   scroll_view->SetDrawOverflowIndicator(false);
++  if (UsesNativeMediaPreview(parent_view)) {
++    scroll_view->SetBackgroundColor(std::nullopt);
++    scroll_view->SetProperty(views::kMarginsKey, gfx::Insets().set_top(12));
++  }
+ 
+   // The media view paints its own rounded border and background, so rounding
+   // the scroll viewport on top of it is redundant and clips the corners,
