@@ -80,8 +80,9 @@ sidebar state, display scale, OS and execution architecture for failures.
 | Split panes, infobars and PDF | Check both panes when switching focus and moving the divider. Open a browser infobar and use its action and dismissal controls. Open a standalone PDF and an embedded PDF, then try the viewer's toolbar, document scroll and text selection. Check that the page, viewer and browser controls remain reachable in both Always modes. |
 | Accessibility and platform | With the toolbar visible, use keyboard navigation and VoiceOver to reach the toolbar, sidebar and page controls. Check focus visibility, labels, navigation order and the Show toolbar and Sidebar position controls. Inspect Light, Dark, System and Increase Contrast on an actual pre-26 system for fallback rendering. Record physical Intel separately from Intel under Rosetta. |
 
-[Issue #52](https://github.com/leebyron/lune-browser/issues/52) tracks the compact
-toolbar for narrow windows. [Issue #53](https://github.com/leebyron/lune-browser/issues/53)
+The [compact toolbar](trailing-toolbar-controls.md#address-and-native-menus) keeps the address editor available as the window narrows. [Issue #52](https://github.com/leebyron/lune-browser/issues/52)
+
+[Issue #53](https://github.com/leebyron/lune-browser/issues/53)
 tracks pointer input in side-docked DevTools in Split View.
 
 ### November 20, 2026 results
