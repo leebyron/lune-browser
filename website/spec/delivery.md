@@ -17,6 +17,8 @@ Each document requires ordered front matter: `status: draft|published`, `revised
 
 Legal pages provide a section navigation, skip link, homepage link, revision/effective dates, Markdown download, and GitHub edit history. Escape raw HTML in Markdown. Serve the Markdown downloads as plain text with `nosniff` through [public/_headers](../public/_headers).
 
+The homepage and both legal pages include Open Graph metadata in their static HTML. Each uses its own title, description, and canonical URL with the shared [Maker’s note](../public/assets/makers-note.png) image, dimensions, type, and alt text. Request the large-image card on X. The homepage also identifies Lune as the preferred site name with `WebSite` structured data and permits large search previews with `max-image-preview:large`.
+
 Production builds require both documents to be published. This validates readiness markers, not legal or factual correctness. Do not bypass the guard with a direct Wrangler deployment. The policy describes Cloudflare hosting and analytics; locally hosted fonts and artwork do not imply the absence of production analytics.
 
 ## Local work and checks
