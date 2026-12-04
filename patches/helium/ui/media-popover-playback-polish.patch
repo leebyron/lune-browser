@@ -1,0 +1,175 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3177,7 +3177,9 @@
+       label->SetFontList(gfx::FontList(gfx::Font((__bridge CTFontRef)font)));
+     }
+   }
+-  if (views::IsViewClass<global_media_controls::MediaActionButton>(view)) {
++  if (auto* button =
++          views::AsViewClass<global_media_controls::MediaActionButton>(view)) {
++    button->EnableGlassPressFeedback();
+     helium::ConfigureNativePopoverHighlight(*view, /*is_icon_button=*/true);
+     views::InkDrop::Get(view)->SetBaseColorCallback(base::BindRepeating(
+         [](views::View* button) {
+@@ -3962,8 +3964,12 @@
+         .fill = ResolveMediaPopoverColor(NSColor.quaternaryLabelColor),
+         .progress = SkColorSetA(ResolveMediaPopoverColor(NSColor.labelColor),
+                                 SK_AlphaOPAQUE),
+-        .track = SkColorSetA(ResolveMediaPopoverColor(NSColor.systemGrayColor),
+-                             SK_AlphaOPAQUE),
++        .track = color_utils::AlphaBlend(
++            SkColorSetA(ResolveMediaPopoverColor(NSColor.labelColor),
++                        SK_AlphaOPAQUE),
++            SkColorSetA(ResolveMediaPopoverColor(NSColor.windowBackgroundColor),
++                        SK_AlphaOPAQUE),
++            .28f),
+         .focus =
+             ResolveMediaPopoverColor(NSColor.keyboardFocusIndicatorColor),
+     };
+--- a/components/global_media_controls/public/views/media_action_button.cc
++++ b/components/global_media_controls/public/views/media_action_button.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "components/global_media_controls/public/views/media_action_button.h"
+ 
++#include <algorithm>
++
++#include "cc/paint/paint_flags.h"
++#include "components/global_media_controls/public/views/media_button_press_feedback.h"
+ #include "services/media_session/public/mojom/media_session.mojom.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -102,6 +106,47 @@
+   animate_playback_symbol_ = true;
+ }
+ 
++void MediaActionButton::EnableGlassPressFeedback() {
++  switch (static_cast<MediaSessionAction>(GetID())) {
++    case MediaSessionAction::kPlay:
++    case MediaSessionAction::kPause:
++    case MediaSessionAction::kSeekBackward:
++    case MediaSessionAction::kSeekForward:
++    case MediaSessionAction::kPreviousTrack:
++    case MediaSessionAction::kNextTrack:
++      if (!glass_press_feedback_) {
++        glass_press_feedback_ = std::make_unique<MediaButtonPressFeedback>(*this);
++      }
++      break;
++    default:
++      break;
++  }
++}
++
++void MediaActionButton::StateChanged(ButtonState old_state) {
++  ImageButton::StateChanged(old_state);
++  if (glass_press_feedback_) {
++    glass_press_feedback_->SetPressed(GetState() == STATE_PRESSED);
++  }
++}
++
++void MediaActionButton::OnPaintBackground(gfx::Canvas* canvas) {
++  ImageButton::OnPaintBackground(canvas);
++  if (!glass_press_feedback_) {
++    return;
++  }
++  const int alpha = glass_press_feedback_->fill_alpha();
++  const gfx::Rect bounds = GetLocalBounds();
++  const float radius = std::min(bounds.width(), bounds.height()) / 2.0f - 1;
++  if (alpha == 0 || radius <= 0) {
++    return;
++  }
++  cc::PaintFlags paint;
++  paint.setAntiAlias(true);
++  paint.setColor(SkColorSetA(SK_ColorWHITE, alpha));
++  canvas->DrawCircle(gfx::RectF(bounds).CenterPoint(), radius, paint);
++}
++
+ void MediaActionButton::PaintButtonContents(gfx::Canvas* canvas) {
+   if (!playback_symbol_animation_.is_animating()) {
+     ImageButton::PaintButtonContents(canvas);
+--- a/components/global_media_controls/public/views/media_action_button.h
++++ b/components/global_media_controls/public/views/media_action_button.h
+@@ -5,12 +5,16 @@
+ #ifndef COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_ACTION_BUTTON_H_
+ #define COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_ACTION_BUTTON_H_
+ 
++#include <memory>
++
+ #include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+ namespace global_media_controls {
+ 
++class MediaButtonPressFeedback;
++
+ // Media action button ID casted from media session action starts from 0, so we
+ // use -1 for buttons not associated with any media session action, such as the
+ // start casting button.
+@@ -49,8 +53,11 @@
+ 
+   // Animate Play/Pause glyph changes while keeping the button and focus in place.
+   void EnablePlaybackSymbolTransition();
++  void EnableGlassPressFeedback();
+ 
+  protected:
++  void StateChanged(ButtonState old_state) override;
++  void OnPaintBackground(gfx::Canvas* canvas) override;
+   void PaintButtonContents(gfx::Canvas* canvas) override;
+   void AnimationProgressed(const gfx::Animation* animation) override;
+   void AnimationEnded(const gfx::Animation* animation) override;
+@@ -60,6 +67,7 @@
+   double GetPlaybackSymbolScale() const;
+ 
+   bool animate_playback_symbol_ = false;
++  std::unique_ptr<MediaButtonPressFeedback> glass_press_feedback_;
+   gfx::ImageSkia outgoing_playback_symbol_;
+   double outgoing_playback_scale_ = 1;
+   gfx::LinearAnimation playback_symbol_animation_;
+--- a/components/global_media_controls/public/views/media_item_ui_updated_view.cc
++++ b/components/global_media_controls/public/views/media_item_ui_updated_view.cc
+@@ -294,14 +294,16 @@
+     transport_row = progress_row;
+   }
+ 
++  const auto timestamp_style =
++      popover ? views::style::STYLE_BODY_4 : views::style::STYLE_BODY_5;
++  const ui::ColorVariant timestamp_color = PopoverColor(
++      media_color_theme_.secondary_foreground_color_id, &PopoverColors::label);
++
+   // Create the current timestamp label before the progress view.
+   current_timestamp_label_ =
+       progress_row->AddChildView(std::make_unique<views::Label>(
+-          std::u16string(), views::style::CONTEXT_LABEL,
+-          views::style::STYLE_BODY_5));
+-  current_timestamp_label_->SetEnabledColor(PopoverColor(
+-      media_color_theme_.secondary_foreground_color_id,
+-      &PopoverColors::secondary_label));
++          std::u16string(), views::style::CONTEXT_LABEL, timestamp_style));
++  current_timestamp_label_->SetEnabledColor(timestamp_color);
+ 
+   // Create the previous track button.
+   CreateMediaActionButton(
+@@ -375,11 +377,8 @@
+   // Create the duration timestamp label after the progress view.
+   duration_timestamp_label_ =
+       progress_row->AddChildView(std::make_unique<views::Label>(
+-          std::u16string(), views::style::CONTEXT_LABEL,
+-          views::style::STYLE_BODY_5));
+-  duration_timestamp_label_->SetEnabledColor(PopoverColor(
+-      media_color_theme_.secondary_foreground_color_id,
+-      &PopoverColors::secondary_label));
++          std::u16string(), views::style::CONTEXT_LABEL, timestamp_style));
++  duration_timestamp_label_->SetEnabledColor(timestamp_color);
+ 
+   // Add the device selector view below the |progress_row| if there is one.
+   UpdateDeviceSelectorView(std::move(device_selector_view));
+@@ -392,6 +391,8 @@
+   // Set the timestamp labels to use fixed width so that they can replace the
+   // media action buttons without changing the progress view's position.
+   if (popover) {
++    current_timestamp_label_->SetAutoColorReadabilityEnabled(false);
++    duration_timestamp_label_->SetAutoColorReadabilityEnabled(false);
+     current_timestamp_label_->SetTabularNumbers(true);
+     duration_timestamp_label_->SetTabularNumbers(true);
+     current_timestamp_label_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
