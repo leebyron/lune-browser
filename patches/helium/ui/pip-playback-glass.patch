@@ -1,0 +1,1910 @@
+--- a/chrome/browser/ui/views/overlay/constants.h
++++ b/chrome/browser/ui/views/overlay/constants.h
+@@ -9,8 +9,12 @@
+ 
+ inline constexpr int kCenterButtonSize = 48;
+ 
++inline constexpr int kPipGlassButtonDiameter = 30;
++inline constexpr int kPipControlEdgeInset = 12;
++
+ inline constexpr int kPipGlassTintAlpha = 26;
+-inline constexpr int kPipGlassPressedTintAlpha = 46;
++inline constexpr int kPipGlassHoverAlpha = 10;
+ inline constexpr int kPipGlassRimAlpha = 48;
++inline constexpr float kPipGlassBackdropBlur = 4.0f;
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_CONSTANTS_H_
+--- a/chrome/browser/ui/views/overlay/overlay_window_image_button.cc
++++ b/chrome/browser/ui/views/overlay/overlay_window_image_button.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/overlay/overlay_window_image_button.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "build/build_config.h"
+@@ -11,11 +12,16 @@
+ #include "ui/base/cursor/cursor.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/views/animation/ink_drop.h"
++#include "ui/views/animation/ink_drop_host.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "base/functional/bind.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/views/overlay/constants.h"
++#include "components/global_media_controls/public/views/media_button_press_feedback.h"
++#include "ui/gfx/canvas.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "ui/color/color_provider.h"
+ #endif
+@@ -26,12 +32,62 @@
+   SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
+ 
+   views::ConfigureVectorImageButton(this);
++#if BUILDFLAG(IS_MAC)
++  press_feedback_ =
++      std::make_unique<global_media_controls::MediaButtonPressFeedback>(*this);
++  views::InkDrop::Get(this)->SetMode(views::InkDropHost::InkDropMode::OFF);
++#else
+   views::InkDrop::Get(this)->SetBaseColor(kColorPipWindowForeground);
++#endif
+   views::InstallCircleHighlightPathGenerator(this);
+ 
+   SetInstallFocusRingOnFocus(true);
+ }
+ 
++OverlayWindowImageButton::~OverlayWindowImageButton() = default;
++
++#if BUILDFLAG(IS_MAC)
++void OverlayWindowImageButton::StateChanged(ButtonState old_state) {
++  ImageButton::StateChanged(old_state);
++  if (press_feedback_) {
++    press_feedback_->SetPressed(UsesGlassPressFeedback() &&
++                                GetState() == STATE_PRESSED);
++  }
++  SchedulePaint();
++}
++
++bool OverlayWindowImageButton::ShowsGlassHoverTint() const {
++  return true;
++}
++
++bool OverlayWindowImageButton::UsesGlassPressFeedback() const {
++  return true;
++}
++
++void OverlayWindowImageButton::OnPaintBackground(gfx::Canvas* canvas) {
++  ImageButton::OnPaintBackground(canvas);
++  const gfx::Rect bounds = GetLocalBounds();
++  const float radius = std::min(bounds.width(), bounds.height()) / 2.0f - 1;
++  if (radius <= 0) {
++    return;
++  }
++
++  const auto state = GetState();
++  const gfx::PointF center = gfx::RectF(bounds).CenterPoint();
++  cc::PaintFlags paint;
++  paint.setAntiAlias(true);
++  if (ShowsGlassHoverTint() &&
++      (state == STATE_HOVERED || state == STATE_PRESSED)) {
++    paint.setColor(SkColorSetA(SK_ColorBLACK, kPipGlassHoverAlpha));
++    canvas->DrawCircle(center, radius, paint);
++  }
++  if (const int alpha = press_feedback_->fill_alpha()) {
++    paint.setColor(SkColorSetA(SK_ColorWHITE, alpha));
++    canvas->DrawCircle(center, radius, paint);
++  }
++}
++#endif
++
+ ui::Cursor OverlayWindowImageButton::GetCursor(const ui::MouseEvent& event) {
+   return ui::mojom::CursorType::kHand;
+ }
+@@ -41,23 +97,30 @@
+     const char* symbol_name,
+     ui::ColorId color,
+     int size,
+-    int symbol_point_size) {
++    int symbol_point_size,
++    std::optional<double> variable_value) {
+   auto vector_image = ui::ImageModel::FromVectorIcon(fallback, color, size);
+ #if BUILDFLAG(IS_MAC)
+   if (size > 0) {
+     return ui::ImageModel::FromImageGenerator(
+         base::BindRepeating(
+             [](const char* symbol, ui::ColorId color, int size, int point_size,
++               std::optional<double> variable_value,
+                const ui::ImageModel& fallback,
+                const ui::ColorProvider* provider) {
+               if (!provider) {
+                 return gfx::ImageSkia();
+               }
+-              auto image = helium::NativeToolbarSymbolForName(
+-                  symbol, size, provider->GetColor(color), point_size);
++              const SkColor ink = provider->GetColor(color);
++              auto image = variable_value
++                               ? helium::NativeToolbarVariableSymbolForName(
++                                     symbol, size, ink, point_size, *variable_value)
++                               : helium::NativeToolbarSymbolForName(
++                                     symbol, size, ink, point_size);
+               return image.isNull() ? fallback.Rasterize(provider) : image;
+             },
+-            symbol_name, color, size, symbol_point_size, std::move(vector_image)),
++            symbol_name, color, size, symbol_point_size, variable_value,
++            std::move(vector_image)),
+         gfx::Size(size, size));
+   }
+ #endif
+--- a/chrome/browser/ui/views/overlay/overlay_window_image_button.h
++++ b/chrome/browser/ui/views/overlay/overlay_window_image_button.h
+@@ -5,9 +5,17 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_OVERLAY_OVERLAY_WINDOW_IMAGE_BUTTON_H_
+ #define CHROME_BROWSER_UI_VIEWS_OVERLAY_OVERLAY_WINDOW_IMAGE_BUTTON_H_
+ 
++#include <memory>
++#include <optional>
++
++#include "build/build_config.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
++namespace global_media_controls {
++class MediaButtonPressFeedback;
++}
++
+ // Base class for image buttons on the PiP window.
+ class OverlayWindowImageButton : public views::ImageButton {
+   METADATA_HEADER(OverlayWindowImageButton, views::ImageButton)
+@@ -18,16 +26,29 @@
+ 
+  protected:
+   explicit OverlayWindowImageButton(PressedCallback callback);
+-  ~OverlayWindowImageButton() override = default;
++  ~OverlayWindowImageButton() override;
+ 
+   static ui::ImageModel ControlImage(const gfx::VectorIcon& fallback,
+                                      const char* symbol_name,
+                                      ui::ColorId color,
+                                      int size,
+-                                     int symbol_point_size = 16);
++                                     int symbol_point_size = 16,
++                                     std::optional<double> variable_value = std::nullopt);
++
++#if BUILDFLAG(IS_MAC)
++  void StateChanged(ButtonState old_state) override;
++  void OnPaintBackground(gfx::Canvas* canvas) override;
++  virtual bool ShowsGlassHoverTint() const;
++  virtual bool UsesGlassPressFeedback() const;
++#endif
+ 
+   // views::View:
+   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
++
++#if BUILDFLAG(IS_MAC)
++ private:
++  std::unique_ptr<global_media_controls::MediaButtonPressFeedback> press_feedback_;
++#endif
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_OVERLAY_WINDOW_IMAGE_BUTTON_H_
+--- a/chrome/browser/ui/views/overlay/toggle_mute_button.cc
++++ b/chrome/browser/ui/views/overlay/toggle_mute_button.cc
+@@ -16,30 +16,20 @@
+ #include "ui/base/ui_base_features.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+-#include "ui/views/animation/ink_drop.h"
+-#include "ui/views/animation/ink_drop_host.h"
+-#include "ui/views/background.h"
+-#include "ui/views/border.h"
+-
+-namespace {
+-
+-constexpr int kGlassRadius = 14;
+-
+-}  // namespace
++#include "cc/paint/paint_flags.h"
++#include "ui/gfx/canvas.h"
++#include "ui/views/accessibility/view_accessibility.h"
+ #endif
+ 
+ ToggleMuteButton::ToggleMuteButton(PressedCallback callback)
+     : OverlayWindowImageButton(std::move(callback)) {
+-#if BUILDFLAG(IS_MAC)
+-  views::InkDrop::Get(this)->SetMode(views::InkDropHost::InkDropMode::OFF);
+-  SetBorder(views::CreateRoundedRectBorder(
+-      1, kGlassRadius, SkColorSetA(SK_ColorWHITE, kPipGlassRimAlpha)));
+-  UpdateGlassTint();
+-#endif
+   UpdateImageAndTooltipText();
+ }
+ 
+ void ToggleMuteButton::SetMutedState(bool is_muted) {
++  if (is_muted_ == is_muted) {
++    return;
++  }
+   is_muted_ = is_muted;
+   UpdateImageAndTooltipText();
+ }
+@@ -61,19 +51,46 @@
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
+-void ToggleMuteButton::StateChanged(ButtonState old_state) {
+-  OverlayWindowImageButton::StateChanged(old_state);
+-  if ((old_state == STATE_PRESSED) != (GetState() == STATE_PRESSED)) {
+-    UpdateGlassTint();
++bool ToggleMuteButton::ShowsGlassHoverTint() const {
++  return false;
++}
++
++bool ToggleMuteButton::UsesGlassPressFeedback() const {
++  return false;
++}
++
++void ToggleMuteButton::OnPaintBackground(gfx::Canvas* canvas) {
++  OverlayWindowImageButton::OnPaintBackground(canvas);
++  if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
++    constexpr float kHoverInset = 3;
++    cc::PaintFlags paint;
++    paint.setAntiAlias(true);
++    paint.setColor(SkColorSetA(SK_ColorBLACK, 20));
++    canvas->DrawCircle(gfx::RectF(GetLocalBounds()).CenterPoint(),
++                       width() / 2.f - kHoverInset, paint);
+   }
+ }
+ 
+-void ToggleMuteButton::UpdateGlassTint() {
+-  const int alpha = GetState() == STATE_PRESSED
+-                        ? kPipGlassPressedTintAlpha
+-                        : kPipGlassTintAlpha;
+-  SetBackground(views::CreateRoundedRectBackground(
+-      SkColorSetA(SK_ColorWHITE, alpha), kGlassRadius, 1));
++void ToggleMuteButton::SetVolume(double volume) {
++  if (volume == volume_) {
++    return;
++  }
++  volume_ = volume;
++  if (!is_muted_) {
++    UpdateImageAndTooltipText();
++  }
++}
++
++void ToggleMuteButton::SetGlassPressCallback(
++    base::RepeatingCallback<void(bool)> callback) {
++  glass_press_callback_ = std::move(callback);
++}
++
++void ToggleMuteButton::StateChanged(ButtonState old_state) {
++  OverlayWindowImageButton::StateChanged(old_state);
++  if (glass_press_callback_) {
++    glass_press_callback_.Run(GetState() == STATE_PRESSED);
++  }
+ }
+ #endif
+ 
+@@ -95,11 +112,19 @@
+ 
+   const int icon_size = std::max(0, width() - (2 * kPipWindowIconPadding));
+ 
++#if BUILDFLAG(IS_MAC)
+   SetImageModel(views::Button::STATE_NORMAL,
+-                ControlImage(icon, is_muted_ ? "speaker.slash"
+-                                            : "speaker.wave.2.fill",
+-                             kColorPipWindowForeground, icon_size));
++                ControlImage(icon,
++                             is_muted_ ? "speaker.slash.fill" : "speaker.wave.3.fill",
++                             kColorPipWindowForeground, icon_size, 16,
++                             is_muted_ ? std::nullopt : std::optional(volume_)));
++  GetViewAccessibility().SetName(l10n_util::GetStringUTF16(text));
++#else
++  SetImageModel(views::Button::STATE_NORMAL,
++                ui::ImageModel::FromVectorIcon(icon, kColorPipWindowForeground,
++                                               icon_size));
+   SetTooltipText(l10n_util::GetStringUTF16(text));
++#endif
+ }
+ 
+ BEGIN_METADATA(ToggleMuteButton)
+--- a/chrome/browser/ui/views/overlay/toggle_mute_button.h
++++ b/chrome/browser/ui/views/overlay/toggle_mute_button.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_OVERLAY_TOGGLE_MUTE_BUTTON_H_
+ #define CHROME_BROWSER_UI_VIEWS_OVERLAY_TOGGLE_MUTE_BUTTON_H_
+ 
++#include "base/functional/callback.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/views/overlay/overlay_window_image_button.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -20,23 +21,34 @@
+   ~ToggleMuteButton() override = default;
+ 
+   void SetMutedState(bool is_muted);
++#if BUILDFLAG(IS_MAC)
++  void SetGlassPressCallback(base::RepeatingCallback<void(bool)> callback);
++  void SetVolume(double volume);
++  double volume() const { return volume_; }
++#endif
+ 
+-  bool is_muted_for_testing() const { return is_muted_; }
++  bool is_muted() const { return is_muted_; }
++  bool is_muted_for_testing() const { return is_muted(); }
+ 
+  protected:
+   // views::View:
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
++
+ #if BUILDFLAG(IS_MAC)
++  bool ShowsGlassHoverTint() const override;
++  bool UsesGlassPressFeedback() const override;
++  void OnPaintBackground(gfx::Canvas* canvas) override;
+   void StateChanged(ButtonState old_state) override;
+ #endif
+ 
+  private:
+   void UpdateImageAndTooltipText();
++
+ #if BUILDFLAG(IS_MAC)
+-  void UpdateGlassTint();
++  base::RepeatingCallback<void(bool)> glass_press_callback_;
++  double volume_ = 1.0;
+ #endif
+-
+   bool is_muted_ = false;
+ };
+ 
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -21,10 +21,13 @@
+ #include "chrome/browser/ui/views/overlay/constants.h"
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/global_media_controls/public/views/media_button_press_feedback.h"
+ #import "components/remote_cocoa/app_shim/bridged_content_view.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+ #include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/compositor/layer_solid_color.h"
+ #include "ui/gfx/image/image_skia_util_mac.h"
++#include "ui/views/widget/root_view.h"
+ 
+ @interface NSView (VideoPictureInPictureFrameRadius)
+ - (CGFloat)_cornerRadius;
+@@ -36,37 +39,180 @@
+   return [NSColor colorWithWhite:1 alpha:alpha / 255.0];
+ }
+ 
++NSColor* HoverGlassColor() {
++  const CGFloat shade = kPipGlassHoverAlpha / 255.0;
++  const CGFloat tint = (1 - shade) * kPipGlassTintAlpha / 255.0;
++  return [NSColor colorWithWhite:tint / (tint + shade) alpha:tint + shade];
++}
++
++CATransform3D GlassScaleAroundCenter(CALayer* layer, CGFloat scale) {
++  // AppKit owns the backing layer's anchor. Compensate for its offset
++  // from the button center without moving the layer in the view hierarchy.
++  const CGRect bounds = layer.bounds;
++  const CGPoint anchor = layer.anchorPoint;
++  return CATransform3DMakeAffineTransform(CGAffineTransformMake(
++      scale, 0, 0, scale,
++      (1 - scale) * (0.5 - anchor.x) * CGRectGetWidth(bounds),
++      (1 - scale) * (0.5 - anchor.y) * CGRectGetHeight(bounds)));
++}
++
+ }  // namespace
+ 
++// Keep the blur in the Chromium compositor, where it can sample the video
++// surface below the AppKit controls.
++@interface VideoPictureInPictureGlassSurface : NSView
++- (instancetype)initWithBackdropParent:(ui::Layer*)parent;
++@end
++
++@implementation VideoPictureInPictureGlassSurface {
++  std::unique_ptr<ui::LayerSolidColor> _backdrop;
++}
++
++- (instancetype)initWithBackdropParent:(ui::Layer*)parent {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _backdrop = std::make_unique<ui::LayerSolidColor>();
++    _backdrop->SetName("VideoPictureInPictureGlassBackdrop");
++    _backdrop->SetColor(SkColors::kTransparent);
++    _backdrop->SetBackgroundBlur(kPipGlassBackdropBlur);
++    _backdrop->SetIsFastRoundedCorner(true);
++    _backdrop->SetVisible(false);
++    parent->Add(_backdrop.get());
++  }
++  return self;
++}
++
++- (void)setFrame:(NSRect)frame {
++  [super setFrame:frame];
++  if (_backdrop) {
++    _backdrop->SetBounds(gfx::Rect(NSRectToCGRect(frame)));
++    _backdrop->SetRoundedCornerRadius(gfx::RoundedCornersF(NSHeight(frame) / 2));
++  }
++}
++
++- (void)setHidden:(BOOL)hidden {
++  [super setHidden:hidden];
++  if (_backdrop) {
++    _backdrop->SetVisible(!hidden);
++  }
++}
++@end
++
+ @interface VideoPictureInPictureButtonCell : NSButtonCell
+ @property(nonatomic, weak) CALayer* glassTintLayer;
++@property(nonatomic, weak) CALayer* glassPressLayer;
++- (void)setGlassHovered:(BOOL)hovered;
+ @end
+ 
+-@implementation VideoPictureInPictureButtonCell
++@implementation VideoPictureInPictureButtonCell {
++  BOOL _glassHovered;
++  BOOL _glassPressed;
++}
+ @synthesize glassTintLayer = _glassTintLayer;
++@synthesize glassPressLayer = _glassPressLayer;
++
++- (void)updateGlassPressed:(BOOL)pressed {
++  using global_media_controls::kMediaButtonPressIn;
++  using global_media_controls::kMediaButtonGlowRelease;
++  using global_media_controls::kMediaButtonScaleRelease;
++  using global_media_controls::kMediaButtonPressScale;
++
++  CALayer* surface = self.glassTintLayer;
++  CALayer* fill = self.glassPressLayer;
++  if (!surface || !fill) {
++    return;
++  }
++  const BOOL allowMotion =
++      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++  const BOOL changed = pressed != _glassPressed;
++  const BOOL hovered = _glassHovered && self.isEnabled;
++  _glassPressed = pressed;
++  const float oldOpacity = (fill.presentationLayer ?: fill).opacity;
++  const CATransform3D oldTransform =
++      (surface.presentationLayer ?: surface).transform;
++
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  surface.backgroundColor = hovered ? HoverGlassColor().CGColor
++                                    : GlassColor(kPipGlassTintAlpha).CGColor;
++  if (changed) {
++    fill.opacity = pressed ? 1 : 0;
++    const CGFloat scale = pressed && allowMotion ? kMediaButtonPressScale : 1;
++    surface.transform = GlassScaleAroundCenter(surface, scale);
++  }
++  [CATransaction commit];
++
++  if (!changed || !allowMotion) {
++    return;
++  }
++
++  CAMediaTimingFunction* easing = [CAMediaTimingFunction
++      functionWithName:kCAMediaTimingFunctionEaseOut];
++  CABasicAnimation* brightness =
++      [CABasicAnimation animationWithKeyPath:@"opacity"];
++  brightness.fromValue = @(oldOpacity);
++  brightness.duration =
++      (pressed ? kMediaButtonPressIn : kMediaButtonGlowRelease).InSecondsF();
++  brightness.timingFunction = easing;
++  [fill addAnimation:brightness forKey:@"glassPressBrightness"];
++
++  CABasicAnimation* scale = [CABasicAnimation animationWithKeyPath:@"transform"];
++  scale.fromValue = [NSValue valueWithCATransform3D:oldTransform];
++  scale.duration =
++      (pressed ? kMediaButtonPressIn : kMediaButtonScaleRelease).InSecondsF();
++  scale.timingFunction = easing;
++  [surface addAnimation:scale forKey:@"glassPressScale"];
++}
++
++- (void)setGlassHovered:(BOOL)hovered {
++  _glassHovered = hovered;
++  [self updateGlassPressed:self.isHighlighted];
++}
+ 
+ - (void)highlight:(BOOL)highlighted
+         withFrame:(NSRect)frame
+            inView:(NSView*)view {
+-  if (CALayer* tint = self.glassTintLayer) {
+-    [CATransaction begin];
+-    [CATransaction setDisableActions:YES];
+-    tint.backgroundColor =
+-        GlassColor(highlighted ? kPipGlassPressedTintAlpha : kPipGlassTintAlpha)
+-            .CGColor;
+-    [CATransaction commit];
+-  }
+   [super highlight:highlighted withFrame:frame inView:view];
++  [self updateGlassPressed:highlighted && self.isEnabled];
+ }
+ @end
+ 
+ @interface VideoPictureInPictureButton : NSButton
+ @end
+-@implementation VideoPictureInPictureButton
++@implementation VideoPictureInPictureButton {
++  NSTrackingArea* _glassHoverTracking;
++}
+ + (Class)cellClass {
+   return VideoPictureInPictureButtonCell.class;
+ }
+ 
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_glassHoverTracking) {
++    [self removeTrackingArea:_glassHoverTracking];
++  }
++  _glassHoverTracking = [[NSTrackingArea alloc]
++      initWithRect:NSZeroRect
++          options:NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect |
++                  NSTrackingActiveAlways
++            owner:self
++         userInfo:nil];
++  [self addTrackingArea:_glassHoverTracking];
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  auto* cell =
++      base::apple::ObjCCastStrict<VideoPictureInPictureButtonCell>(self.cell);
++  [cell setGlassHovered:YES];
++  [super mouseEntered:event];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  auto* cell =
++      base::apple::ObjCCastStrict<VideoPictureInPictureButtonCell>(self.cell);
++  [cell setGlassHovered:NO];
++  [super mouseExited:event];
++}
++
+ - (BOOL)acceptsFirstMouse:(NSEvent*)event {
+   return YES;
+ }
+@@ -79,8 +225,7 @@
+ 
+ constexpr NSWindowButton kWindowButtons[] = {
+     NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton};
+-constexpr CGFloat kOpenTabSize = 28;
+-constexpr CGFloat kOpenTabInset = 12;
++constexpr CGFloat kBackgroundDragThreshold = 4;
+ constexpr CGFloat kTrafficLightGroupHeight = 36;
+ using TrafficLightOffsets = std::array<CGFloat, std::size(kWindowButtons)>;
+ constexpr CGFloat kSkipButtonSize =
+@@ -118,8 +263,9 @@
+   button.accessibilityLabel = label;
+ }
+ 
+-NSView* MakeGlassButton(NSButton* button) {
+-  NSView* surface = [[NSView alloc] initWithFrame:NSZeroRect];
++NSView* MakeGlassButton(NSButton* button, ui::Layer* backdrop_parent) {
++  NSView* surface = [[VideoPictureInPictureGlassSurface alloc]
++      initWithBackdropParent:backdrop_parent];
+   surface.wantsLayer = YES;
+   surface.layer.backgroundColor = GlassColor(kPipGlassTintAlpha).CGColor;
+   surface.layer.borderColor = GlassColor(kPipGlassRimAlpha).CGColor;
+@@ -127,6 +273,12 @@
+   VideoPictureInPictureButtonCell* cell =
+       base::apple::ObjCCastStrict<VideoPictureInPictureButtonCell>(button.cell);
+   cell.glassTintLayer = surface.layer;
++  CALayer* press = [CALayer layer];
++  press.backgroundColor =
++      GlassColor(global_media_controls::kMediaButtonPressFillAlpha).CGColor;
++  press.opacity = 0;
++  [surface.layer addSublayer:press];
++  cell.glassPressLayer = press;
+   button.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+   [surface addSubview:button];
+   return surface;
+@@ -263,7 +415,16 @@
+   }
+   surface.frame = frame;
+   surface.layer.cornerRadius = NSHeight(frame) / 2;
+-  surface.subviews.firstObject.frame = surface.bounds;
++  NSButton* button = base::apple::ObjCCastStrict<NSButton>(
++      surface.subviews.firstObject);
++  button.frame = surface.bounds;
++  auto* cell =
++      base::apple::ObjCCastStrict<VideoPictureInPictureButtonCell>(button.cell);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  cell.glassPressLayer.frame = NSRectToCGRect(NSInsetRect(surface.bounds, 1, 1));
++  cell.glassPressLayer.cornerRadius = surface.layer.cornerRadius - 1;
++  [CATransaction commit];
+ }
+ 
+ NSRect ExpandedTransportButton(NSRect frame, CGFloat diameter) {
+@@ -294,7 +455,9 @@
+ }  // namespace
+ 
+ @interface VideoPictureInPictureControls : NSView
+-- (instancetype)initWithWindow:(NSWindow*)window actions:(Actions)actions;
++- (instancetype)initWithWindow:(NSWindow*)window
++                 backdropParent:(ui::Layer*)backdropParent
++                        actions:(Actions)actions;
+ - (void)setHeaderVisible:(BOOL)visible animate:(BOOL)animate;
+ - (void)setPlayFrame:(NSRect)play
+            backFrame:(NSRect)back
+@@ -304,6 +467,7 @@
+            nextFrame:(NSRect)next
+          nextEnabled:(BOOL)nextEnabled;
+ - (void)setPlaybackSymbol:(PlaybackSymbol)symbol;
++- (BOOL)handleBackgroundPointerEvent:(NSEvent*)event;
+ @end
+ 
+ @implementation VideoPictureInPictureControls {
+@@ -328,9 +492,15 @@
+   CALayer* _skipBackArrow;
+   CALayer* _skipForwardArrow;
+   std::optional<PlaybackSymbol> _playbackSymbol;
++  BOOL _trackingBackground;
++  BOOL _draggingBackground;
++  NSPoint _backgroundPressLocation;
++  NSPoint _backgroundWindowOrigin;
+ }
+ 
+-- (instancetype)initWithWindow:(NSWindow*)window actions:(Actions)actions {
++- (instancetype)initWithWindow:(NSWindow*)window
++                 backdropParent:(ui::Layer*)backdropParent
++                        actions:(Actions)actions {
+   if (!(self = [super initWithFrame:window.contentView.bounds])) {
+     return nil;
+   }
+@@ -372,13 +542,13 @@
+       [self buttonWithSymbol:openTabImage
+                        label:IDS_PICTURE_IN_PICTURE_BACK_TO_TAB_CONTROL_TEXT
+                       action:@selector(openSourceTab:)];
+-  _openTabGlass = MakeGlassButton(openTabButton);
++  _openTabGlass = MakeGlassButton(openTabButton, backdropParent);
+   [self addSubview:_openTabGlass];
+   FadeControl(_openTabGlass, NO, NO);
+   _playButton = [self buttonWithSymbol:nil
+                                 label:IDS_PICTURE_IN_PICTURE_PLAY_CONTROL_TEXT
+                                action:@selector(togglePlayback:)];
+-  _playGlass = MakeGlassButton(_playButton);
++  _playGlass = MakeGlassButton(_playButton, backdropParent);
+   for (size_t i = 0; i < kPlaybackSymbolNames.size(); ++i) {
+     CALayer* layer =
+         MakeSymbolLayer(kPlaybackSymbolNames[i], kPlaySymbolCanvas, kPlaySymbolSize);
+@@ -391,13 +561,13 @@
+                                     label:IDS_PICTURE_IN_PICTURE_REPLAY_10_TEXT
+                                    action:@selector(skipBack:)];
+   _skipBackArrow = AddSkipSymbol(back, /*forward=*/false);
+-  _skipBackGlass = MakeGlassButton(back);
++  _skipBackGlass = MakeGlassButton(back, backdropParent);
+   NSButton* forward =
+       [self buttonWithSymbol:nil
+                        label:IDS_PICTURE_IN_PICTURE_FORWARD_10_TEXT
+                       action:@selector(skipForward:)];
+   _skipForwardArrow = AddSkipSymbol(forward, /*forward=*/true);
+-  _skipForwardGlass = MakeGlassButton(forward);
++  _skipForwardGlass = MakeGlassButton(forward, backdropParent);
+ 
+   NSImage* previousImage = gfx::NSImageFromImageSkia(
+       helium::NativeToolbarSymbolForName("backward.fill", kSkipSymbolCanvas,
+@@ -409,12 +579,12 @@
+       buttonWithSymbol:previousImage
+                  label:IDS_PICTURE_IN_PICTURE_PREVIOUS_TRACK_CONTROL_ACCESSIBLE_TEXT
+                 action:@selector(previousTrack:)];
+-  _previousGlass = MakeGlassButton(_previousButton);
++  _previousGlass = MakeGlassButton(_previousButton, backdropParent);
+   _nextButton = [self
+       buttonWithSymbol:nextImage
+                  label:IDS_PICTURE_IN_PICTURE_NEXT_TRACK_CONTROL_ACCESSIBLE_TEXT
+                 action:@selector(nextTrack:)];
+-  _nextGlass = MakeGlassButton(_nextButton);
++  _nextGlass = MakeGlassButton(_nextButton, backdropParent);
+   for (NSView* glass in @[_previousGlass, _skipBackGlass, _playGlass,
+                          _skipForwardGlass, _nextGlass]) {
+     [self addSubview:glass];
+@@ -451,7 +621,9 @@
+   const CGFloat radius = [frameView respondsToSelector:@selector(_cornerRadius)]
+                              ? frameView._cornerRadius
+                              : 0;
+-  const CGFloat center = kOpenTabInset + kOpenTabSize / 2;
++  constexpr CGFloat size = kPipGlassButtonDiameter;
++  constexpr CGFloat inset = kPipControlEdgeInset;
++  constexpr CGFloat center = inset + size / 2;
+   window.contentView.layer.cornerRadius = radius;
+   window.contentView.layer.masksToBounds = YES;
+ 
+@@ -459,9 +631,9 @@
+       center - kTrafficLightGroupHeight / 2,
+       center - kTrafficLightGroupHeight / 2)];
+ 
+-  LayoutGlassButton(_openTabGlass,
+-                    NSMakeRect(NSWidth(self.bounds) - kOpenTabInset - kOpenTabSize,
+-                               kOpenTabInset, kOpenTabSize, kOpenTabSize));
++  LayoutGlassButton(
++      _openTabGlass,
++      NSMakeRect(NSWidth(self.bounds) - inset - size, inset, size, size));
+ }
+ 
+ - (void)setHeaderVisible:(BOOL)visible animate:(BOOL)animate {
+@@ -543,15 +715,70 @@
+       (!_nextVisible && [hit isDescendantOf:_nextGlass])) {
+     return nil;
+   }
+-  return hit;
++  // The glass views and the square corners around circular buttons are
++  // window background. Only the actual button should intercept a press.
++  for (NSView* view = hit; view && view != self; view = view.superview) {
++    if (auto* button = base::apple::ObjCCast<NSButton>(view)) {
++      const NSPoint local = [button convertPoint:point fromView:self.superview];
++      const NSRect bounds = button.bounds;
++      const CGFloat radius = std::min(NSWidth(bounds), NSHeight(bounds)) / 2;
++      if (std::hypot(local.x - NSMidX(bounds), local.y - NSMidY(bounds)) <=
++          radius) {
++        return button;
++      }
++      break;
++    }
++  }
++  return nil;
+ }
+ 
+ - (BOOL)acceptsFirstMouse:(NSEvent*)event {
+   return YES;
+ }
+ 
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++
+ - (void)mouseDown:(NSEvent*)event {
+-  [self.window performWindowDragWithEvent:event];
++  _trackingBackground = !(event.modifierFlags & NSEventModifierFlagControl);
++  _draggingBackground = NO;
++  _backgroundPressLocation =
++      [self.window convertPointToScreen:event.locationInWindow];
++  _backgroundWindowOrigin = self.window.frame.origin;
++}
++
++- (BOOL)handleBackgroundPointerEvent:(NSEvent*)event {
++  if (!_trackingBackground) {
++    return NO;
++  }
++  if (event.type == NSEventTypeLeftMouseDown) {
++    _trackingBackground = NO;
++    return NO;
++  }
++  if (event.type == NSEventTypeLeftMouseUp) {
++    _trackingBackground = NO;
++    if (!_draggingBackground) {
++      base::RepeatingClosure action = _actions.background_click;
++      action.Run();
++    }
++    return YES;
++  }
++  if (event.type != NSEventTypeLeftMouseDragged) {
++    return NO;
++  }
++
++  // Use screen coordinates and retain the initial grab offset as the window
++  // moves. Keep the gesture on the background even as it crosses controls.
++  const NSPoint point = NSEvent.mouseLocation;
++  const CGFloat dx = point.x - _backgroundPressLocation.x;
++  const CGFloat dy = point.y - _backgroundPressLocation.y;
++  if (_draggingBackground || std::hypot(dx, dy) >= kBackgroundDragThreshold) {
++    _draggingBackground = YES;
++    [self.window setFrameOrigin:NSMakePoint(_backgroundWindowOrigin.x + dx,
++                                            _backgroundWindowOrigin.y + dy)];
++  }
++  return YES;
+ }
+ 
+ - (void)closePictureInPicture:(id)sender {
+@@ -662,6 +889,7 @@
+   auto pointer_activity = std::move(actions.pointer_activity);
+   titlebar_->view = [[VideoPictureInPictureControls alloc]
+       initWithWindow:window
++      backdropParent:GetWidget()->GetRootView()->layer()
+              actions:std::move(actions)];
+   [window.contentView addSubview:titlebar_->view positioned:NSWindowAbove relativeTo:nil];
+   BridgedContentView* content_view =
+@@ -686,6 +914,7 @@
+     }
+   };
+   __weak NSWindow* pip_window = window;
++  __weak VideoPictureInPictureControls* controls = titlebar_->view;
+   titlebar_->local_mouse_monitor = [NSEvent
+       addLocalMonitorForEventsMatchingMask:kPointerMotion | kPointerButtons |
+                                          NSEventMaskMouseEntered |
+@@ -699,6 +928,9 @@
+     } else {
+       update_hover.Run();
+     }
++    if ([controls handleBackgroundPointerEvent:event]) {
++      return nil;
++    }
+     return event;
+   }];
+   titlebar_->global_mouse_monitor = [NSEvent
+--- a/components/global_media_controls/BUILD.gn
++++ b/components/global_media_controls/BUILD.gn
+@@ -18,6 +18,7 @@
+     "public/media_session_notification_item.h",
+     "public/supplemental_device_picker_producer.h",
+     "public/views/media_action_button.h",
++    "public/views/media_button_press_feedback.h",
+     "public/views/media_item_ui_detailed_view.h",
+     "public/views/media_item_ui_device_selector.h",
+     "public/views/media_item_ui_footer.h",
+--- /dev/null
++++ b/components/global_media_controls/public/views/media_button_press_feedback.h
+@@ -0,0 +1,108 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_BUTTON_PRESS_FEEDBACK_H_
++#define COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_BUTTON_PRESS_FEEDBACK_H_
++
++#include <cmath>
++
++#include "base/memory/raw_ref.h"
++#include "base/time/time.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/transform_util.h"
++#include "ui/views/controls/button/button.h"
++
++namespace global_media_controls {
++
++inline constexpr auto kMediaButtonPressIn = base::Milliseconds(35);
++inline constexpr auto kMediaButtonScaleRelease = base::Milliseconds(100);
++inline constexpr auto kMediaButtonGlowRelease = base::Milliseconds(420);
++inline constexpr float kMediaButtonPressScale = 1.06f;
++inline constexpr int kMediaButtonPressFillAlpha = 32;
++
++class MediaGlassPressAnimation {
++ public:
++  explicit MediaGlassPressAnimation(gfx::AnimationDelegate* delegate)
++      : scale_(delegate), glow_(delegate) {}
++
++  bool SetPressed(bool pressed) {
++    if (pressed_ == pressed) {
++      return false;
++    }
++    pressed_ = pressed;
++    if (gfx::Animation::ShouldRenderRichAnimation()) {
++      Animate(scale_, kMediaButtonScaleRelease);
++      Animate(glow_, kMediaButtonGlowRelease);
++    } else {
++      scale_.Reset(0);
++      glow_.Reset(pressed ? 1 : 0);
++    }
++    return true;
++  }
++
++  float scale() const {
++    return 1 + (kMediaButtonPressScale - 1) * scale_.GetCurrentValue();
++  }
++
++  int fill_alpha() const {
++    return std::round(kMediaButtonPressFillAlpha * glow_.GetCurrentValue());
++  }
++
++ private:
++  void Animate(gfx::SlideAnimation& animation, base::TimeDelta release) {
++    animation.SetSlideDuration(pressed_ ? kMediaButtonPressIn : release);
++    if (pressed_) {
++      animation.Show();
++    } else {
++      animation.Hide();
++    }
++  }
++
++  gfx::SlideAnimation scale_;
++  gfx::SlideAnimation glow_;
++  bool pressed_ = false;
++};
++
++class MediaButtonPressFeedback final : public gfx::AnimationDelegate {
++ public:
++  explicit MediaButtonPressFeedback(views::Button& button) : button_(button) {}
++  MediaButtonPressFeedback(const MediaButtonPressFeedback&) = delete;
++  MediaButtonPressFeedback& operator=(const MediaButtonPressFeedback&) = delete;
++  ~MediaButtonPressFeedback() override = default;
++
++  void SetPressed(bool pressed) {
++    if (animation_.SetPressed(pressed)) {
++      UpdateButton();
++    }
++  }
++
++  int fill_alpha() const { return animation_.fill_alpha(); }
++
++ private:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    UpdateButton();
++  }
++
++  void AnimationEnded(const gfx::Animation* animation) override {
++    UpdateButton();
++  }
++
++  void UpdateButton() {
++    const auto transform = gfx::TransformAboutPivot(
++        gfx::RectF(button_->GetLocalBounds()).CenterPoint(),
++        gfx::Transform::MakeScale(animation_.scale()));
++    if (button_->GetTransform() != transform) {
++      button_->SetTransform(transform);
++    }
++    button_->SchedulePaint();
++  }
++
++  const raw_ref<views::Button> button_;
++  MediaGlassPressAnimation animation_{this};
++};
++
++}  // namespace global_media_controls
++
++#endif  // COMPONENTS_GLOBAL_MEDIA_CONTROLS_PUBLIC_VIEWS_MEDIA_BUTTON_PRESS_FEEDBACK_H_
+--- a/content/browser/picture_in_picture/picture_in_picture_service_impl_unittest.cc
++++ b/content/browser/picture_in_picture/picture_in_picture_service_impl_unittest.cc
+@@ -57,6 +57,7 @@
+   void OnWindowSizeChanged(const gfx::Size&) override {}
+   void OnStopped() override {}
+   void OnFullscreenRequested() override {}
++  void OnVolumeRequested(double volume) override {}
+ };
+ 
+ class PictureInPictureDelegate : public WebContentsDelegate {
+--- a/content/browser/picture_in_picture/picture_in_picture_session.cc
++++ b/content/browser/picture_in_picture/picture_in_picture_session.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "content/browser/picture_in_picture/picture_in_picture_session.h"
+ 
++#include <cmath>
+ #include <utility>
+ 
+ #include "base/functional/callback_helpers.h"
+@@ -64,6 +65,20 @@
+   GetController().SetMediaPosition(media_position);
+ }
+ 
++void PictureInPictureSession::UpdateMediaVolume(double volume, bool muted) {
++  if (is_stopping_ || !player_id_ || !std::isfinite(volume) || volume < 0.0 ||
++      volume > 1.0) {
++    return;
++  }
++  GetController().SetMediaVolume(volume, muted);
++}
++
++void PictureInPictureSession::RequestVolume(double volume) {
++  if (!is_stopping_ && player_id_) {
++    observer_->OnVolumeRequested(volume);
++  }
++}
++
+ void PictureInPictureSession::OnPlayerGone() {
+   if (!is_stopping_) {
+     NotifyPictureInPictureStateChanged(false);
+--- a/content/browser/picture_in_picture/picture_in_picture_session.h
++++ b/content/browser/picture_in_picture/picture_in_picture_session.h
+@@ -55,6 +55,8 @@
+ 
+   void NotifyWindowResized(const gfx::Size& size);
+   void RequestFullscreen();
++  void RequestVolume(double volume);
++  void UpdateMediaVolume(double volume, bool muted) final;
+ 
+   // Return an already bound mojo Remote for the MediaPlayer mojo interface.
+   mojo::AssociatedRemote<media::mojom::MediaPlayer>& GetMediaPlayerRemote();
+--- a/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.cc
++++ b/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.cc
+@@ -490,6 +490,19 @@
+   active_session_->GetMediaPlayerRemote()->RequestMute(mute);
+ }
+ 
++void VideoPictureInPictureWindowControllerImpl::RequestVolume(double volume) {
++  if (active_session_) {
++    active_session_->RequestVolume(volume);
++  }
++}
++
++void VideoPictureInPictureWindowControllerImpl::SetMediaVolume(double volume,
++                                                               bool muted) {
++  if (window_) {
++    window_->SetMediaVolume(volume, muted);
++  }
++}
++
+ void VideoPictureInPictureWindowControllerImpl::RequestFullscreen() {
+   if (!active_session_ || !active_session_->player_id().has_value()) {
+     return;
+--- a/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.h
++++ b/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.h
+@@ -77,6 +77,8 @@
+   void ToggleCamera() override;
+   void HangUp() override;
+   void RequestMute(bool mute) override;
++  void RequestVolume(double volume) override;
++  void SetMediaVolume(double volume, bool muted);
+   void RequestFullscreen() override;
+   bool GetMuteStatus() override;
+   void PreviousSlide() override;
+--- a/content/public/browser/overlay_window.h
++++ b/content/public/browser/overlay_window.h
+@@ -70,6 +70,7 @@
+   virtual void SetSurfaceId(const viz::SurfaceId& surface_id) = 0;
+   virtual void SetPlaybackControlsVisibility(bool is_visible) = 0;
+   virtual void SetImmersiveVideoOptions(const ImmersiveOptions& options) = 0;
++  virtual void SetMediaVolume(double volume, bool muted) {}
+ };
+ 
+ }  // namespace content
+--- a/content/public/browser/video_picture_in_picture_window_controller.h
++++ b/content/public/browser/video_picture_in_picture_window_controller.h
+@@ -90,6 +90,8 @@
+   // Returns whether the current Picture-in-Picture session is immersive.
+   virtual bool IsImmersive() const = 0;
+ 
++  virtual void RequestVolume(double volume) {}
++
+  protected:
+   // Use PictureInPictureWindowController::GetOrCreateForWebContents() to
+   // create an instance.
+--- a/third_party/blink/public/mojom/picture_in_picture/picture_in_picture.mojom
++++ b/third_party/blink/public/mojom/picture_in_picture/picture_in_picture.mojom
+@@ -23,6 +23,9 @@
+ 
+   // The user chose fullscreen on the native Picture-in-Picture window.
+   OnFullscreenRequested();
++
++  // The user adjusted the volume on the native Picture-in-Picture window.
++  OnVolumeRequested(double volume);
+ };
+ 
+ // Representation of a Picture-in-Picture session. The caller receives this
+@@ -44,6 +47,9 @@
+   // Notifies the session that the associated player's position has been
+   // updated.
+   UpdateMediaPosition(media_session.mojom.MediaPosition media_position);
++
++  // The associated element's volume or mute state changed.
++  UpdateMediaVolume(double volume, bool muted);
+ };
+ 
+ // PictureInPictureService is a Document-associated interface that lives in
+--- a/third_party/blink/renderer/core/html/media/video_wake_lock_test.cc
++++ b/third_party/blink/renderer/core/html/media/video_wake_lock_test.cc
+@@ -61,6 +61,7 @@
+               bool show_play_pause_button) override {}
+   void UpdateMediaPosition(
+       media_session::mojom::blink::MediaPositionPtr) override {}
++  void UpdateMediaVolume(double volume, bool muted) override {}
+ 
+  private:
+   mojo::Receiver<mojom::blink::PictureInPictureSession> receiver_;
+--- a/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_impl.cc
++++ b/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_impl.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_impl.h"
+ 
++#include <algorithm>
+ #include <limits>
+ #include <utility>
+ 
+@@ -24,6 +25,7 @@
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/dom/events/event.h"
++#include "third_party/blink/renderer/core/dom/events/native_event_listener.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
+@@ -50,6 +52,25 @@
+ 
+ }  // namespace
+ 
++class PictureInPictureControllerImpl::VolumeChangeListener final
++    : public NativeEventListener {
++ public:
++  explicit VolumeChangeListener(PictureInPictureControllerImpl& controller)
++      : controller_(controller) {}
++
++  void Invoke(ExecutionContext*, Event*) override {
++    controller_->OnVolumeChanged();
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(controller_);
++    NativeEventListener::Trace(visitor);
++  }
++
++ private:
++  Member<PictureInPictureControllerImpl> controller_;
++};
++
+ // static
+ PictureInPictureControllerImpl& PictureInPictureControllerImpl::From(
+     Document& document) {
+@@ -270,6 +291,12 @@
+ 
+   picture_in_picture_element_ = element;
+   picture_in_picture_element_->OnEnteredPictureInPicture();
++  if (!volume_change_listener_) {
++    volume_change_listener_ = MakeGarbageCollected<VolumeChangeListener>(*this);
++  }
++  element->addEventListener(event_type_names::kVolumechange,
++                            volume_change_listener_);
++  OnVolumeChanged();
+ 
+   // Request that viz does not throttle our LayerTree's BeginFrame messages, in
+   // case this page generates them as a side-effect of driving picture-in-
+@@ -346,6 +373,8 @@
+     HTMLVideoElement* element = picture_in_picture_element_;
+     picture_in_picture_element_ = nullptr;
+ 
++    element->removeEventListener(event_type_names::kVolumechange,
++                                 volume_change_listener_, false);
+     element->OnExitedPictureInPicture();
+     element->DispatchEvent(*PictureInPictureEvent::Create(
+         event_type_names::kLeavepictureinpicture,
+@@ -579,6 +608,7 @@
+       picture_in_picture_element_->GetWebMediaPlayer()->GetSurfaceId().value(),
+       picture_in_picture_element_->GetWebMediaPlayer()->NaturalSize(),
+       ShouldShowPlayPauseButton(*picture_in_picture_element_));
++  OnVolumeChanged();
+ }
+ 
+ void PictureInPictureControllerImpl::OnMediaPositionStateChanged(
+@@ -589,6 +619,21 @@
+   picture_in_picture_session_->UpdateMediaPosition(media_position.Clone());
+ }
+ 
++void PictureInPictureControllerImpl::OnVolumeChanged() {
++  if (picture_in_picture_element_ && picture_in_picture_session_.is_bound()) {
++    picture_in_picture_session_->UpdateMediaVolume(
++        std::clamp(picture_in_picture_element_->volume(), 0.0, 1.0),
++        picture_in_picture_element_->muted());
++  }
++}
++
++void PictureInPictureControllerImpl::OnVolumeRequested(double volume) {
++  if (auto* video = picture_in_picture_element_.Get()) {
++    video->setVolume(volume);
++    video->setMuted(false);
++  }
++}
++
+ void PictureInPictureControllerImpl::OnWindowSizeChanged(
+     const gfx::Size& size) {
+   if (picture_in_picture_window_)
+@@ -628,6 +673,7 @@
+   visitor->Trace(document_picture_in_picture_window_);
+   visitor->Trace(document_picture_in_picture_owner_);
+   visitor->Trace(document_pip_context_observer_);
++  visitor->Trace(volume_change_listener_);
+   visitor->Trace(picture_in_picture_element_);
+   visitor->Trace(picture_in_picture_window_);
+   visitor->Trace(session_observer_receiver_);
+--- a/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_impl.h
++++ b/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_impl.h
+@@ -126,6 +126,7 @@
+   void OnWindowSizeChanged(const gfx::Size&) override;
+   void OnStopped() override;
+   void OnFullscreenRequested() override;
++  void OnVolumeRequested(double volume) override;
+ 
+   void Trace(Visitor*) const override;
+ 
+@@ -221,6 +222,10 @@
+   Member<DocumentPictureInPictureObserver> document_pip_context_observer_;
+ 
+   // The Picture-in-Picture element for the associated document.
++  class VolumeChangeListener;
++  void OnVolumeChanged();
++
++  Member<VolumeChangeListener> volume_change_listener_;
+   Member<HTMLVideoElement> picture_in_picture_element_;
+ 
+   // The Picture-in-Picture window for the associated document. This is for
+--- a/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_test.cc
++++ b/third_party/blink/renderer/modules/document_picture_in_picture/picture_in_picture_controller_test.cc
+@@ -136,6 +136,7 @@
+   MOCK_METHOD(void,
+               UpdateMediaPosition,
+               (media_session::mojom::blink::MediaPositionPtr));
++  void UpdateMediaVolume(double volume, bool muted) override {}
+ 
+  private:
+   mojo::Receiver<mojom::blink::PictureInPictureSession> receiver_;
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -60,6 +60,13 @@
+                                           SkColor color,
+                                           int symbol_point_size = 16,
+                                           int centered_artwork_size = 0);
++#if BUILDFLAG(IS_MAC)
++gfx::ImageSkia NativeToolbarVariableSymbolForName(const char* symbol_name,
++                                                 int size,
++                                                 SkColor color,
++                                                 int symbol_point_size,
++                                                 double variable_value);
++#endif
+ 
+ // The artwork has transparent padding for centered painting.
+ gfx::ImageSkia NativeSidebarFallbackGlobe(SkColor color);
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -1756,7 +1756,9 @@
+                                    SkColor color,
+                                    int symbol_point_size,
+                                    NSPoint offset,
+-                                   int artwork_size = 0);
++                                   int artwork_size = 0,
++                                   std::optional<double> variable_value =
++                                       std::nullopt);
+ 
+ // Fit visible artwork into the hover circle. SF Symbols have different
+ // transparent side bearings and baseline padding in their AppKit canvases.
+@@ -2230,13 +2232,19 @@
+                                    int size,
+                                    SkColor color,
+                                    int symbol_point_size,
+-                                   NSPoint offset, int artwork_size) {
++                                   NSPoint offset,
++                                   int artwork_size,
++                                   std::optional<double> variable_value) {
+   if (!symbol_name) {
+     return {};
+   }
+   NSString* name = @(symbol_name);
+-  NSImage* symbol = [NSImage imageWithSystemSymbolName:name
+-                              accessibilityDescription:nil];
++  NSImage* symbol =
++      variable_value
++          ? [NSImage imageWithSystemSymbolName:name
++                                 variableValue:*variable_value
++                       accessibilityDescription:nil]
++          : [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+   if (!symbol) {
+     return {};
+   }
+@@ -2299,6 +2307,15 @@
+                              NSZeroPoint, centered_artwork_size);
+ }
+ 
++gfx::ImageSkia NativeToolbarVariableSymbolForName(const char* symbol_name,
++                                                 int size,
++                                                 SkColor color,
++                                                 int symbol_point_size,
++                                                 double variable_value) {
++  return RenderToolbarSymbol(symbol_name, size, color, symbol_point_size,
++                             NSZeroPoint, 0, variable_value);
++}
++
+ NSImage* NativeMenuFallbackGlobe() {
+   const auto globe = NativeSidebarFallbackGlobe(SK_ColorBLACK);
+   if (globe.isNull()) {
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ #include <string>
+ 
+@@ -102,11 +103,259 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h"
++#include "cc/paint/paint_flags.h"
++#include "components/global_media_controls/public/views/media_button_press_feedback.h"
++#include "ui/color/color_provider.h"
+ #include "ui/compositor/scoped_layer_animation_settings.h"
++#include "ui/compositor/transform_recorder.h"
+ #include "ui/gfx/animation/animation.h"
++#include "ui/gfx/geometry/rrect_f.h"
++#include "ui/gfx/geometry/transform_util.h"
++#include "ui/strings/grit/ax_strings.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/focus_ring.h"
++#include "ui/views/controls/slider.h"
++#include "ui/views/paint_info.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC)
++class PipVolumeSlider final : public views::Slider, public views::SliderListener {
++  METADATA_HEADER(PipVolumeSlider, views::Slider)
++
++ public:
++  using ChangeCallback = base::RepeatingCallback<void(double)>;
++
++  explicit PipVolumeSlider(ChangeCallback change)
++      : views::Slider(this), change_(std::move(change)) {
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 7)));
++    SetValueIndicatorRadius(6);
++    SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
++    views::FocusRing::Install(this);
++    GetViewAccessibility().SetName(
++        l10n_util::GetStringUTF16(IDS_AX_MEDIA_VOLUME_SLIDER_HELP));
++  }
++
++  void SetPointerOverTrack(bool over) {
++    if (over != pointer_over_track_) {
++      pointer_over_track_ = over;
++      SchedulePaint();
++    }
++  }
++
++  bool dragging() const { return dragging_; }
++
++ private:
++  void OnPaint(gfx::Canvas* canvas) override {
++    const gfx::Rect track = GetContentsBounds();
++    const bool show_thumb = pointer_over_track_ || dragging_ || HasFocus();
++    const float height = show_thumb ? 4 : 3;
++    const float radius = GetValueIndicatorRadius();
++    const float fraction = GetValue();
++    const float thumb_x = track.x() + radius +
++                          fraction * (track.width() - 2 * radius);
++    const float center_y = gfx::RectF(track).CenterPoint().y();
++
++    cc::PaintFlags paint;
++    paint.setAntiAlias(true);
++    paint.setColor(GetColorProvider()->GetColor(ui::kColorSysStateDisabled));
++    canvas->DrawRoundRect(gfx::RectF(track.x(), center_y - height / 2,
++                                    track.width(), height),
++                          height / 2, paint);
++    paint.setColor(GetColorProvider()->GetColor(kColorPipWindowForeground));
++    if (fraction > 0) {
++      canvas->DrawRoundRect(
++          gfx::RectF(track.x(), center_y - height / 2,
++                     fraction == 1 ? track.width() : thumb_x - track.x(),
++                     height),
++          height / 2, paint);
++    }
++    if (show_thumb) {
++      canvas->DrawCircle(gfx::PointF(thumb_x, center_y), radius, paint);
++    }
++  }
++
++  void OnMouseCaptureLost() override {
++    views::Slider::OnMouseCaptureLost();
++    SliderDragEnded(this);
++  }
++
++  void SliderValueChanged(views::Slider* sender,
++                          float value,
++                          float old_value,
++                          views::SliderChangeReason reason) override {
++    SchedulePaint();
++    if (reason == views::SliderChangeReason::kByUser) {
++      change_.Run(value);
++    }
++  }
++
++  void SliderDragStarted(views::Slider* sender) override {
++    dragging_ = true;
++    SchedulePaint();
++  }
++
++  void SliderDragEnded(views::Slider* sender) override {
++    dragging_ = false;
++    SchedulePaint();
++  }
++
++  ChangeCallback change_;
++  bool dragging_ = false;
++  bool pointer_over_track_ = false;
++};
++
++BEGIN_METADATA(PipVolumeSlider)
++END_METADATA
++
++class PipVolumePill final : public views::View, public gfx::AnimationDelegate {
++  METADATA_HEADER(PipVolumePill, views::View)
++
++ public:
++  static constexpr int kSliderWidth = 78;
++  static constexpr int kHorizontalPaintInset = 4;
++  static constexpr int kVerticalPaintInset = 2;
++
++  explicit PipVolumePill(base::RepeatingClosure layout)
++      : layout_(std::move(layout)) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    layer()->SetBackgroundBlur(kPipGlassBackdropBlur);
++    expansion_.SetSlideDuration(base::Milliseconds(120));
++    expansion_.SetTweenType(gfx::Tween::EASE_IN_OUT);
++  }
++
++  gfx::Rect GetGlassBounds() const {
++    gfx::Rect bounds = GetLocalBounds();
++    bounds.Inset(gfx::Insets::VH(kVerticalPaintInset, kHorizontalPaintInset));
++    return bounds;
++  }
++
++  int SliderWidth() const {
++    return std::lround(kSliderWidth * expansion_.GetCurrentValue());
++  }
++
++  void UpdateExpansion(bool hovered, bool keep_open, bool visible) {
++    if (!hovered || keep_open || expansion_.GetCurrentValue() > 0) {
++      hover_delay_.Stop();
++      SetExpanded(hovered || keep_open, visible);
++    } else if (!hover_delay_.IsRunning() && !expansion_.IsShowing()) {
++      // Match the inline delay. Moving away before it expires keeps the
++      // speaker compact. Keyboard focus and a slider drag bypass the wait.
++      hover_delay_.Start(
++          FROM_HERE, base::Milliseconds(200),
++          base::BindOnce(&PipVolumePill::SetExpanded, base::Unretained(this),
++                         true, true));
++    }
++  }
++
++  void SetPressed(bool pressed) {
++    if (press_.SetPressed(pressed)) {
++      UpdateBackdropBounds();
++      SchedulePaint();
++    }
++  }
++
++ private:
++  void OnBoundsChanged(const gfx::Rect& previous_bounds) override {
++    UpdateBackdropBounds();
++  }
++
++  void UpdateBackdropBounds() {
++    const gfx::RectF bounds = PressedGlassBounds();
++    layer()->SetBackdropFilterBounds(gfx::RRectF(bounds, bounds.height() / 2));
++  }
++
++  void SetExpanded(bool expanded, bool animate) {
++    if (!animate || !gfx::Animation::ShouldRenderRichAnimation()) {
++      const double value = expanded ? 1 : 0;
++      if (expansion_.is_animating() || expansion_.GetCurrentValue() != value) {
++        expansion_.Reset(value);
++        layout_.Run();
++      }
++    } else if (expanded != expansion_.IsShowing()) {
++      if (expanded) {
++        expansion_.Show();
++      } else {
++        expansion_.Hide();
++      }
++    }
++  }
++
++  float PressScale() const {
++    const gfx::Size size = GetGlassBounds().size();
++    if (size.width() <= size.height()) {
++      return press_.scale();
++    }
++    // An expanded pill grows by the same number of points as the speaker.
++    return 1 + (press_.scale() - 1) * size.height() / size.width();
++  }
++
++  gfx::RectF PressedGlassBounds() const {
++    const float growth = PressScale() - 1;
++    gfx::RectF glass(GetGlassBounds());
++    glass.Inset(gfx::InsetsF::VH(-glass.height() * growth / 2,
++                                 -glass.width() * growth / 2));
++    return glass;
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    gfx::RectF glass = PressedGlassBounds();
++    cc::PaintFlags paint;
++    paint.setAntiAlias(true);
++    paint.setColor(SkColorSetA(SK_ColorWHITE, kPipGlassTintAlpha));
++    canvas->DrawRoundRect(glass, glass.height() / 2, paint);
++
++    // The pressed glow belongs to the glass fill. Keep the rim's own tint.
++    gfx::RectF fill = glass;
++    fill.Inset(1);
++    paint.setColor(SkColorSetA(SK_ColorWHITE, press_.fill_alpha()));
++    canvas->DrawRoundRect(fill, fill.height() / 2, paint);
++
++    glass.Inset(0.5f);
++    paint.setStyle(cc::PaintFlags::kStroke_Style);
++    paint.setStrokeWidth(1);
++    paint.setColor(SkColorSetA(SK_ColorWHITE, kPipGlassRimAlpha));
++    canvas->DrawRoundRect(glass, glass.height() / 2, paint);
++  }
++
++  void PaintChildren(const views::PaintInfo& paint_info) override {
++    ui::TransformRecorder recorder(paint_info.context());
++    if (const float scale = PressScale(); scale != 1) {
++      // Scale the artwork around the same point as the surface. The view
++      // geometry still supplies the unscaled slider and speaker hit targets.
++      gfx::PointF center = gfx::RectF(GetGlassBounds()).CenterPoint();
++      center.Scale(paint_info.paint_recording_scale_x(),
++                   paint_info.paint_recording_scale_y());
++      recorder.Transform(gfx::TransformAboutPivot(
++          center, gfx::Transform::MakeScale(scale)));
++    }
++    views::View::PaintChildren(paint_info);
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    if (animation == &expansion_) {
++      layout_.Run();
++    } else {
++      UpdateBackdropBounds();
++      SchedulePaint();
++    }
++  }
++
++  void AnimationEnded(const gfx::Animation* animation) override {
++    AnimationProgressed(animation);
++  }
++
++  base::RepeatingClosure layout_;
++  base::OneShotTimer hover_delay_;
++  gfx::SlideAnimation expansion_{this};
++  global_media_controls::MediaGlassPressAnimation press_{this};
++};
++
++BEGIN_METADATA(PipVolumePill)
++END_METADATA
++#endif
++
+ namespace {
+ 
+ // Lower bound size of the window is a fixed value to allow for minimal sizes
+@@ -120,6 +369,12 @@
+ 
+ // Size for action buttons.
+ constexpr gfx::Size kActionButtonSize(28, 28);
++#if BUILDFLAG(IS_MAC)
++constexpr gfx::Size kPlaybackFooterButtonSize(kPipGlassButtonDiameter,
++                                              kPipGlassButtonDiameter);
++#else
++constexpr gfx::Size kPlaybackFooterButtonSize = kActionButtonSize;
++#endif
+ 
+ constexpr int kTopControlsHeight = 34;
+ constexpr int kBottomControlsHorizontalMargin = 12;
+@@ -473,6 +728,15 @@
+       }),
+       .play_pause = base::BindRepeating(&VideoOverlayWindowViews::TogglePlayPause,
+                                        weak_window),
++      .background_click = base::BindRepeating(
++          [](base::WeakPtr<VideoOverlayWindowViews> window) {
++            if (window && window->show_play_pause_button_ &&
++                !window->IsOverlayViewShown() &&
++                !window->HasVideoConferenceControls()) {
++              window->TogglePlayPause();
++            }
++          },
++          weak_window),
+       .skip_back = base::BindRepeating(&VideoOverlayWindowViews::Replay10Seconds,
+                                       weak_window),
+       .skip_forward = base::BindRepeating(
+@@ -803,6 +1067,9 @@
+   MaybeUpdateMeetsUserInteraction(*event);
+ 
+   views::Widget::OnKeyEvent(event);
++#if BUILDFLAG(IS_MAC)
++  UpdateMacVolumeControl(display::Screen::Get()->GetCursorScreenPoint());
++#endif
+ }
+ 
+ void VideoOverlayWindowViews::OnMouseEvent(ui::MouseEvent* event) {
+@@ -1003,8 +1270,9 @@
+   hover_reveal_ = hover;
+ 
+   MacControlReveal reveal = MacControlReveal::kHidden;
+-  if (can_show_controls && dragging_progress) {
+-    // Keep the scrubber alive until Views delivers the end of the drag.
++  if (can_show_controls &&
++      (dragging_progress || (volume_slider_ && volume_slider_->dragging()))) {
++    // Keep the active slider alive until Views delivers the end of the drag.
+     reveal = compact ? MacControlReveal::kAll : MacControlReveal::kFooter;
+   } else if (can_show_controls && force_controls_visible_.has_value()) {
+     reveal = *force_controls_visible_ ? MacControlReveal::kAll
+@@ -1020,6 +1288,7 @@
+   footer_controls_visible_ = footer_hovered_;
+   center_controls_container_view_->SetVisible(
+       center_controls_visible_ && force_controls_visible_.has_value());
++  UpdateMacVolumeControl(cursor);
+   UpdateScrubberThumbVisibility(cursor);
+   UpdateNativeTransportControls();
+   const bool wanted_visibility =
+@@ -1211,6 +1480,26 @@
+   progress_view_->SetRoundThumbHover(local_cursor);
+ }
+ 
++void VideoOverlayWindowViews::UpdateMacVolumeControl(
++    const gfx::Point& cursor) {
++  if (!volume_slider_) {
++    return;
++  }
++
++  const bool visible = footer_controls_visible_ && show_playback_controls_ &&
++                       !HasVideoConferenceControls();
++  const auto pill_cursor =
++      views::View::ConvertPointFromScreen(volume_pill_, cursor);
++  const bool hovered = visible && volume_pill_->GetGlassBounds().Contains(pill_cursor);
++  const bool keep_open =
++      visible && (volume_slider_->dragging() ||
++                  (keyboard_controls_visible_ &&
++                   (toggle_mute_button_->HasFocus() || volume_slider_->HasFocus())));
++  volume_pill_->UpdateExpansion(hovered, keep_open, visible);
++  volume_slider_->SetPointerOverTrack(
++      hovered && volume_slider_clip_->GetBoundsInScreen().Contains(cursor));
++}
++
+ void VideoOverlayWindowViews::UpdateNativeTransportControls() {
+   auto* mac_widget =
+       static_cast<VideoOverlayWindowNativeWidgetMac*>(native_widget());
+@@ -1431,6 +1720,7 @@
+   bool center_visible = true;
+   bool footer_visible = true;
+   bool track_controls_visible = true;
++  bool live_caption_hit = GetLiveCaptionButtonBounds().Contains(point);
+ #if BUILDFLAG(IS_MAC)
+   // Native transport buttons handle their own hit testing. The legacy Views
+   // bounds should only reserve space while those controls are drawn.
+@@ -1439,6 +1729,7 @@
+                     force_controls_visible_.has_value());
+   footer_visible = footer_controls_visible_;
+   track_controls_visible = center_visible;
++  live_caption_hit &= live_caption_button_->GetVisible();
+ #endif
+   if ((back_to_tab_button_->GetVisible() &&
+        GetBackToTabControlsBounds().Contains(point)) ||
+@@ -1456,9 +1747,16 @@
+       (track_controls_visible &&
+        (GetNextTrackControlsBounds().Contains(point) ||
+         GetPreviousTrackControlsBounds().Contains(point))) ||
++#if BUILDFLAG(IS_MAC)
++      (footer_visible && volume_pill_ && show_playback_controls_ &&
++       !HasVideoConferenceControls() &&
++       views::View::ConvertRectToTarget(
++           volume_pill_, playback_controls_container_view_,
++           volume_pill_->GetGlassBounds()).Contains(point)) ||
++#endif
+       (footer_visible && (GetToggleMuteButtonBounds().Contains(point) ||
+                           GetProgressViewBounds().Contains(point) ||
+-                          GetLiveCaptionButtonBounds().Contains(point))) ||
++                          live_caption_hit)) ||
+       GetLiveCaptionDialogBounds().Contains(point)) {
+     return true;
+   }
+@@ -1668,7 +1966,12 @@
+   auto timestamp = std::make_unique<views::Label>(std::u16string(),
+                                                   views::style::CONTEXT_LABEL,
+                                                   views::style::STYLE_BODY_4);
++#if BUILDFLAG(IS_MAC)
++  timestamp->SetAutoColorReadabilityEnabled(false);
++  timestamp->SetEnabledColor(SK_ColorWHITE);
++#else
+   timestamp->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
++#endif
+   timestamp->SetBackgroundColor(SK_ColorTRANSPARENT);
+   timestamp->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+ #if BUILDFLAG(IS_MAC)
+@@ -1677,7 +1980,8 @@
+   timestamp->SetDirectionalityMode(gfx::DIRECTIONALITY_FORCE_LTR);
+   auto remaining_timestamp = std::make_unique<views::Label>(
+       std::u16string(), views::style::CONTEXT_LABEL, views::style::STYLE_BODY_4);
+-  remaining_timestamp->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
++  remaining_timestamp->SetAutoColorReadabilityEnabled(false);
++  remaining_timestamp->SetEnabledColor(SK_ColorWHITE);
+   remaining_timestamp->SetBackgroundColor(SK_ColorTRANSPARENT);
+   remaining_timestamp->SetTabularNumbers(true);
+   remaining_timestamp->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+@@ -1696,7 +2000,7 @@
+   auto live_caption_button = std::make_unique<OverlayWindowLiveCaptionButton>(
+       base::BindRepeating(&VideoOverlayWindowViews::OnLiveCaptionButtonPressed,
+                           base::Unretained(this)));
+-  live_caption_button->SetSize(kActionButtonSize);
++  live_caption_button->SetSize(kPlaybackFooterButtonSize);
+   live_caption_button->SetIsLiveCaptionDialogOpen(false);
+   live_caption_button->SetVisible(false);
+ 
+@@ -1734,11 +2038,15 @@
+   if (base::FeatureList::IsEnabled(media::kPictureInPictureMuteControl)) {
+     toggle_mute_button = std::make_unique<ToggleMuteButton>(base::BindRepeating(
+         [](VideoOverlayWindowViews* overlay) {
+-          bool new_mute = !overlay->controller_->GetMuteStatus();
++#if BUILDFLAG(IS_MAC)
++          const bool new_mute = !overlay->toggle_mute_button_->is_muted();
++#else
++          const bool new_mute = !overlay->controller_->GetMuteStatus();
++#endif
+           overlay->controller_->RequestMute(new_mute);
+         },
+         base::Unretained(this)));
+-    toggle_mute_button->SetSize(kActionButtonSize);
++    toggle_mute_button->SetSize(kPlaybackFooterButtonSize);
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -1860,10 +2168,16 @@
+ #if BUILDFLAG(IS_MAC)
+   playback_timeline_view_ = timeline =
+       footer_controls->AddChildView(std::make_unique<views::View>());
++  timeline->SetPaintToLayer();
++  timeline->layer()->SetFillsBoundsOpaquely(false);
++  timeline->layer()->SetBackgroundBlur(kPipGlassBackdropBlur);
++  timeline->layer()->SetRoundedCornerRadius(
++      gfx::RoundedCornersF(kPipGlassButtonDiameter / 2.0f));
++  timeline->layer()->SetIsFastRoundedCorner(true);
+   timeline->SetBackground(views::CreatePillBackground(
+       SkColorSetA(SK_ColorWHITE, kPipGlassTintAlpha), 1));
+   timeline->SetBorder(views::CreateRoundedRectBorder(
+-      1, kActionButtonSize.height() / 2,
++      1, kPipGlassButtonDiameter / 2,
+       SkColorSetA(SK_ColorWHITE, kPipGlassRimAlpha)));
+ #endif
+   progress_view_ = timeline->AddChildView(std::move(progress_view));
+@@ -1887,8 +2201,32 @@
+       std::move(toggle_microphone_button));
+ 
+   if (toggle_mute_button) {
++#if BUILDFLAG(IS_MAC)
++    volume_pill_ = footer_controls->AddChildView(std::make_unique<PipVolumePill>(
++        base::BindRepeating(
++            [](VideoOverlayWindowViews* overlay) {
++              overlay->LayoutMacPlaybackFooter(
++                  overlay->footer_controls_container_view_->GetLocalBounds());
++            },
++            base::Unretained(this))));
++    toggle_mute_button->SetGlassPressCallback(base::BindRepeating(
++        &PipVolumePill::SetPressed, base::Unretained(volume_pill_.get())));
++    toggle_mute_button_ =
++        volume_pill_->AddChildView(std::move(toggle_mute_button));
++    volume_slider_clip_ =
++        volume_pill_->AddChildView(std::make_unique<views::View>());
++    volume_slider_ = volume_slider_clip_->AddChildView(std::make_unique<PipVolumeSlider>(
++        base::BindRepeating(
++            [](VideoOverlayWindowViews* overlay, double volume) {
++              overlay->toggle_mute_button_->SetVolume(volume);
++              overlay->controller_->RequestVolume(volume);
++            },
++            base::Unretained(this))));
++    volume_slider_clip_->SetVisible(false);
++#else
+     toggle_mute_button_ =
+         footer_controls->AddChildView(std::move(toggle_mute_button));
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -2267,16 +2605,30 @@
+   constexpr int kPillHorizontalPadding = 10;
+   constexpr int kTimestampHeight = 16;
+   constexpr int kMinScrubberWidth = 44;
+-  const int control_height = kActionButtonSize.height();
++  const int control_height = kPipGlassButtonDiameter;
+   // Equal insets place the speaker's center on the bottom corner diagonal.
+-  const int row_y =
+-      bounds.bottom() - kBottomControlsHorizontalMargin - control_height;
++  const int row_y = bounds.bottom() - kPipControlEdgeInset - control_height;
+   const int text_y = (control_height - kTimestampHeight) / 2;
+-  int right = bounds.right() - kBottomControlsHorizontalMargin;
++  int right = bounds.right() - kPipControlEdgeInset;
+ 
+   if (toggle_mute_button_) {
+-    right -= toggle_mute_button_->width();
+-    toggle_mute_button_->SetPosition({right, row_y});
++    constexpr int kRailLeadingSpace = 6;
++    const int slider_width = volume_pill_->SliderWidth();
++    const int volume_width = toggle_mute_button_->width() + slider_width;
++    right -= volume_width;
++    const int x_inset = PipVolumePill::kHorizontalPaintInset;
++    const int y_inset = PipVolumePill::kVerticalPaintInset;
++    volume_pill_->SetBounds(right - x_inset, row_y - y_inset,
++                            volume_width + 2 * x_inset,
++                            control_height + 2 * y_inset);
++    toggle_mute_button_->SetPosition({x_inset + slider_width, y_inset});
++    volume_slider_clip_->SetBounds(x_inset, y_inset, slider_width, control_height);
++    constexpr int kRailWidth = PipVolumePill::kSliderWidth - kRailLeadingSpace;
++    // Clip the rail as it is revealed. Its range and screen coordinates stay
++    // fixed even if the user starts dragging before the pill finishes opening.
++    volume_slider_->SetBounds(slider_width - kRailWidth, 0, kRailWidth,
++                              control_height);
++    volume_slider_clip_->SetVisible(slider_width > 0);
+     right -= kControlGap;
+   }
+   live_caption_button_->SetPosition(
+@@ -2295,7 +2647,7 @@
+     live_status_->SetSize(live_status_->GetPreferredSize(
+         {std::max(0, right - left), kTimestampHeight}));
+   } else {
+-    const int pill_x = bounds.x() + kBottomControlsHorizontalMargin;
++    const int pill_x = bounds.x() + kPipControlEdgeInset;
+     const int pill_width = std::max(0, right - pill_x);
+     playback_timeline_view_->SetBounds(pill_x, row_y, pill_width,
+                                        control_height);
+@@ -2424,7 +2776,7 @@
+ 
+   // Initialize the mute button state from the controller if the button exists.
+   if (toggle_mute_button_) {
+-    toggle_mute_button_->SetMutedState(controller_->GetMuteStatus());
++    SetMediaMuted(controller_->GetMuteStatus());
+   }
+ 
+   // If this is not the first time the window is shown, this will be a no-op.
+@@ -2567,9 +2919,26 @@
+ }
+ 
+ void VideoOverlayWindowViews::SetMediaMuted(bool muted) {
+-  if (toggle_mute_button_) {
+-    toggle_mute_button_->SetMutedState(muted);
++  if (!toggle_mute_button_) {
++    return;
++  }
++  toggle_mute_button_->SetMutedState(muted);
++#if BUILDFLAG(IS_MAC)
++  // Show the effective volume. The mute button retains the media's saved
++  // volume so unmuting can restore the thumb without a volume change.
++  if (volume_slider_ && (muted || !volume_slider_->dragging())) {
++    volume_slider_->SetValue(muted ? 0 : toggle_mute_button_->volume());
+   }
++#endif
++}
++
++void VideoOverlayWindowViews::SetMediaVolume(double volume, bool muted) {
++#if BUILDFLAG(IS_MAC)
++  if (volume_slider_) {
++    toggle_mute_button_->SetVolume(volume);
++    SetMediaMuted(muted);
++  }
++#endif
+ }
+ 
+ void VideoOverlayWindowViews::SetToggleMicrophoneButtonVisibility(
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_views.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_views.h
+@@ -51,6 +51,8 @@
+ class SkipAdLabelButton;
+ class ToggleMicrophoneButton;
+ class ToggleCameraButton;
++class PipVolumePill;
++class PipVolumeSlider;
+ class ToggleMuteButton;
+ 
+ // The Chrome desktop implementation of VideoOverlayWindow. This will only be
+@@ -98,6 +100,7 @@
+   void SetMicrophoneMuted(bool muted) override;
+   void SetCameraState(bool turned_on) override;
+   void SetMediaMuted(bool muted) override;
++  void SetMediaVolume(double volume, bool muted) override;
+   void SetToggleMicrophoneButtonVisibility(bool is_visible) override;
+   void SetToggleCameraButtonVisibility(bool is_visible) override;
+   void SetHangUpButtonVisibility(bool is_visible) override;
+@@ -334,6 +337,7 @@
+   void EnterVideoFullscreen();
+   void LayoutMacPlaybackFooter(const gfx::Rect& bounds);
+   void UpdateScrubberThumbVisibility(const gfx::Point& cursor);
++  void UpdateMacVolumeControl(const gfx::Point& cursor);
+ #endif
+ 
+   // Update the max size of the widget based on |work_area| and window size.
+@@ -519,6 +523,9 @@
+   raw_ptr<views::View> center_controls_container_view_ = nullptr;
+   raw_ptr<views::View> footer_controls_container_view_ = nullptr;
+   raw_ptr<views::View> playback_timeline_view_ = nullptr;
++  raw_ptr<PipVolumePill> volume_pill_ = nullptr;
++  raw_ptr<views::View> volume_slider_clip_ = nullptr;
++  raw_ptr<PipVolumeSlider> volume_slider_ = nullptr;
+   bool header_hovered_ = false;
+   bool footer_hovered_ = false;
+   bool center_controls_visible_ = false;
+--- a/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ b/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -31,6 +31,7 @@
+     base::RepeatingClosure fullscreen;
+     base::RepeatingClosure open_tab;
+     base::RepeatingClosure play_pause;
++    base::RepeatingClosure background_click;
+     base::RepeatingClosure skip_back;
+     base::RepeatingClosure skip_forward;
+     base::RepeatingClosure previous_track;
