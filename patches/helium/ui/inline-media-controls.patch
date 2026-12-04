@@ -1,0 +1,3536 @@
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_overlay_play_button_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_overlay_play_button_element.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_overlay_play_button_element.h"
+ 
++#include "build/build_config.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/user_metrics_action.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+@@ -45,10 +46,19 @@
+   internal_button_ = MediaControlElementsHelper::CreateDiv(
+       AtomicString("-internal-media-controls-overlay-play-button-internal"),
+       GetShadowRoot());
++  if (BUILDFLAG(IS_MAC)) {
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-glass-press-fill"), internal_button_);
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-play-glyph"), internal_button_);
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-pause-glyph"), internal_button_);
++  }
+ }
+ 
+ void MediaControlOverlayPlayButtonElement::UpdateDisplayType() {
+   SetIsWanted(MediaElement().ShouldShowControls());
++  SetClass("lune-inline-paused", MediaElement().paused());
+ 
+   int state = MediaElement().paused() ? IDS_AX_MEDIA_PLAY_BUTTON
+                                       : IDS_AX_MEDIA_PAUSE_BUTTON;
+@@ -79,8 +89,8 @@
+ 
+   MediaElement().TogglePlayState();
+ 
+-  // If we triggered a play event then we should quickly hide the button.
+-  if (!MediaElement().paused())
++  // The glass center button stays with the panel when playback starts.
++  if (!MediaElement().paused() && !GetMediaControls().UsesGlassControls())
+     SetIsDisplayed(false);
+ 
+   MaybeRecordInteracted();
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_remaining_time_display_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_remaining_time_display_element.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_remaining_time_display_element.h"
+ 
++#include <algorithm>
++#include <cmath>
++
++#include "third_party/blink/renderer/modules/media_controls/media_controls_shared_helper.h"
++
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_impl.h"
+ 
+@@ -30,6 +35,18 @@
+          MediaControlTimeDisplayElement::EstimateElementWidth();
+ }
+ 
++void MediaControlRemainingTimeDisplayElement::UpdatePlaybackClock(
++    double current_time,
++    bool show_remaining) {
++  String time = FormatTime();
++  if (show_remaining && std::isfinite(CurrentValue())) {
++    time = StrCat({String(u"−"), MediaControlsSharedHelpers::FormatTime(
++                                    std::max(0.0, CurrentValue() - current_time))});
++  }
++  if (textContent() != time)
++    setTextContent(time);
++}
++
+ String MediaControlRemainingTimeDisplayElement::FormatTime() const {
+   // For the duration display, we prepend a "/ " to deliminate the current time
+   // from the duration, e.g. "0:12 / 3:45".
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_remaining_time_display_element.h
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_remaining_time_display_element.h
+@@ -16,6 +16,8 @@
+  public:
+   explicit MediaControlRemainingTimeDisplayElement(MediaControlsImpl&);
+ 
++  void UpdatePlaybackClock(double current_time, bool show_remaining);
++
+  private:
+   int EstimateElementWidth() const override;
+ 
+--- a/third_party/blink/renderer/modules/media_controls/media_controls_impl.cc
++++ b/third_party/blink/renderer/modules/media_controls/media_controls_impl.cc
+@@ -24,11 +24,20 @@
+  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include "third_party/blink/public/common/context_menu_data/menu_item_info.h"
++#include "third_party/blink/public/mojom/frame/user_activation_notification_type.mojom-shared.h"
++#include "third_party/blink/renderer/core/input/context_menu_allowed_scope.h"
++#include "third_party/blink/renderer/core/page/context_menu_controller.h"
++#include "third_party/blink/renderer/core/page/context_menu_provider.h"
++#include "third_party/blink/renderer/core/page/page.h"
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_impl.h"
+ 
++#include <algorithm>
+ #include <array>
++#include <cmath>
+ 
+ #include "base/auto_reset.h"
++#include "build/build_config.h"
+ #include "media/base/media_switches.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/task_type.h"
+@@ -46,6 +55,7 @@
+ #include "third_party/blink/renderer/core/events/keyboard_event.h"
+ #include "third_party/blink/renderer/core/events/pointer_event.h"
+ #include "third_party/blink/renderer/core/events/touch_event.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
+@@ -53,7 +63,9 @@
+ #include "third_party/blink/renderer/core/geometry/dom_rect.h"
+ #include "third_party/blink/renderer/core/html/media/autoplay_policy.h"
+ #include "third_party/blink/renderer/core/html/media/html_audio_element.h"
++#include "third_party/blink/renderer/core/html/html_style_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_media_element.h"
++#include "third_party/blink/renderer/core/html/media/media_playback_speed_menu.h"
+ #include "third_party/blink/renderer/core/html/media/html_media_element_controls_list.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+ #include "third_party/blink/renderer/core/html/time_ranges.h"
+@@ -62,12 +74,15 @@
+ #include "third_party/blink/renderer/core/html/track/text_track_container.h"
+ #include "third_party/blink/renderer/core/html/track/text_track_list.h"
+ #include "third_party/blink/renderer/core/html/track/video_track_list.h"
++#include "third_party/blink/renderer/core/input_type_names.h"
+ #include "third_party/blink/renderer/core/keywords.h"
+ #include "third_party/blink/renderer/core/layout/layout_object.h"
++#include "third_party/blink/renderer/core/layout/text_utils.h"
+ #include "third_party/blink/renderer/core/page/spatial_navigation.h"
+ #include "third_party/blink/renderer/core/pointer_type_names.h"
+ #include "third_party/blink/renderer/core/resize_observer/resize_observer.h"
+ #include "third_party/blink/renderer/core/resize_observer/resize_observer_entry.h"
++#include "third_party/blink/renderer/core/style/computed_style.h"
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_animated_arrow_container_element.h"
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_button_panel_element.h"
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_cast_button_element.h"
+@@ -105,14 +120,18 @@
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_rotate_to_fullscreen_delegate.h"
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_shared_helper.h"
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_text_track_manager.h"
++#include "third_party/blink/renderer/modules/mediasession/media_session.h"
+ #include "third_party/blink/renderer/modules/remoteplayback/remote_playback.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/text/platform_locale.h"
+ #include "third_party/blink/renderer/platform/web_test_support.h"
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+ #include "ui/gfx/geometry/size.h"
++#include "ui/strings/grit/ax_strings.h"
+ 
+ namespace blink {
+ 
+@@ -138,6 +157,26 @@
+ // The padding in pixels inside the button panel.
+ constexpr int kAudioButtonPadding = 20;
+ constexpr int kVideoButtonPadding = 26;
++constexpr int kInlineVideoFooterPadding = 24;
++constexpr int kInlineFullscreenFooterPadding = 28;
++constexpr int kInlineTrackMinimumWidth = 80;
++constexpr int kInlineAudioControlGap = 5;
++constexpr int kInlineVideoControlGap = 6;
++constexpr int kInlineVolumeExpandedWidth = 105;
++constexpr int kInlineFullscreenPanelWidth = 640;
++constexpr int kInlineFullscreenOuterPadding = 32;
++constexpr int kInlineCompactWidth = 360;
++constexpr int kInlineFullPlayButtonSize = 72;
++constexpr int kInlineCompactPlayButtonSize = 40;
++constexpr int kInlineFooterHeight = 44;
++constexpr int kInlineGlassButtonSize = 30;
++constexpr int kInlinePresentationInset = 12;
++constexpr int kInlinePresentationMinimumHeight =
++    kInlinePresentationInset + kInlineGlassButtonSize + kInlineFooterHeight;
++
++using MediaSessionAction = media_session::mojom::blink::MediaSessionAction;
++constexpr int kInlineFullTransportHeight =
++    kInlineFullPlayButtonSize + 2 * kInlineFooterHeight;
+ 
+ const char kShowDefaultPosterCSSClass[] = "use-default-poster";
+ const char kActAsAudioControlsCSSClass[] = "audio-only";
+@@ -156,6 +195,53 @@
+ // The number of seconds to jump when double tapping.
+ constexpr int kNumberOfSecondsToJump = 10;
+ 
++double InlineClockWidthInDigits(const String& clock) {
++  // One separator takes about half a digit. Two separators take about .8.
++  const auto length = clock.length();
++  return length - (length >= 7 ? .8 : .5);
++}
++
++double InlineTrackWidthOutsideRail(double time,
++                                   bool live_audio,
++                                   const ComputedStyle* clock_style) {
++  const String clock = MediaControlsSharedHelpers::FormatTime(time);
++  const double clock_digits = InlineClockWidthInDigits(clock);
++  const SimpleFontData* font = clock_style
++      ? clock_style->GetFont()->PrimaryFontWithDigitZero()
++      : nullptr;
++  // Before the controls receive their first style, use a conservative width.
++  const double digit_width = font
++      ? font->GetFontMetrics().ZeroWidth() / clock_style->EffectiveZoom()
++      : 8;
++  double elapsed_width = clock_digits * digit_width;
++  double remaining_width = live_audio ? 0 : elapsed_width + digit_width;
++  if (font) {
++    elapsed_width = std::max<double>(
++        elapsed_width,
++        ComputeTextWidth(clock, *clock_style) / clock_style->EffectiveZoom());
++    if (!live_audio) {
++      remaining_width = std::max<double>(
++          remaining_width,
++          ComputeTextWidth(StrCat({String(u"−"), clock}), *clock_style) /
++              clock_style->EffectiveZoom());
++    }
++  }
++  constexpr int kClockPaddingAndGap = 2 + 8;
++  constexpr int kTrackStartInset = 10;
++  const double end_inset = live_audio ? 13.5 : 10;
++  const int clock_count = live_audio ? 1 : 2;
++  return kTrackStartInset + end_inset + elapsed_width + remaining_width +
++         clock_count * kClockPaddingAndGap;
++}
++
++void SetInlineGlassButtonCount(Element& pill, int count) {
++  const AtomicString attribute("data-lune-glass-slots");
++  const AtomicString value = AtomicString::Number(count);
++  if (pill.getAttribute(attribute) != value) {
++    pill.setAttribute(attribute, value, ASSERT_NO_EXCEPTION);
++  }
++}
++
+ void MaybeParserAppendChild(Element* parent, Element* child) {
+   DCHECK(parent);
+   if (child)
+@@ -171,17 +257,7 @@
+     return false;
+   }
+ 
+-  // A MediaStream is not seekable.
+-  if (media_element.GetLoadType() == WebMediaPlayer::kLoadTypeMediaStream)
+-    return false;
+-
+-  // Don't allow for live infinite streams.
+-  if (media_element.duration() == std::numeric_limits<double>::infinity() &&
+-      media_element.getReadyState() > HTMLMediaElement::kHaveNothing) {
+-    return false;
+-  }
+-
+-  return true;
++  return CanShowMediaPlaybackSpeed(media_element);
+ }
+ 
+ bool ShouldShowTrackSelectionButton(WebMediaPlayer::TrackType track_type,
+@@ -262,6 +338,100 @@
+ 
+ }  // namespace
+ 
++class MediaControlsImpl::InlineMediaSessionObserver final
++    : public GarbageCollected<InlineMediaSessionObserver>,
++      public MediaSession::ActionObserver {
++ public:
++  explicit InlineMediaSessionObserver(MediaControlsImpl& controls)
++      : controls_(controls) {}
++
++  void Attach(LocalDOMWindow& window) {
++    session_ = MediaSession::mediaSession(*window.navigator());
++    session_->AddActionObserver(this);
++  }
++
++  void Detach() {
++    if (session_) {
++      session_->RemoveActionObserver(this);
++      session_.Clear();
++    }
++  }
++
++  MediaSession* Session() const { return session_.Get(); }
++
++  void OnMediaSessionActionsChanged() override {
++    controls_->UpdateInlineTransportActions();
++    controls_->ComputeWhichControlsFit();
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(controls_);
++    visitor->Trace(session_);
++    MediaSession::ActionObserver::Trace(visitor);
++  }
++
++ private:
++  Member<MediaControlsImpl> controls_;
++  Member<MediaSession> session_;
++};
++
++class MediaControlsImpl::InlineTransportButton final
++    : public MediaControlInputElement {
++ public:
++  enum class Action { kPrevious, kBack, kForward, kNext, kExitFullscreen };
++
++  InlineTransportButton(MediaControlsImpl& controls,
++                        Action action,
++                        const char* pseudo_id,
++                        int label)
++      : MediaControlInputElement(controls), action_(action) {
++    setType(input_type_names::kButton);
++    SetShadowPseudoId(AtomicString(pseudo_id));
++    setAttribute(html_names::kAriaLabelAttr,
++                 AtomicString(GetLocale().QueryString(label)));
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-glass-press-fill"), GetShadowRoot());
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-transport-glyph"), GetShadowRoot());
++  }
++
++  bool WillRespondToMouseClickEvents() override { return !IsDisabled(); }
++
++ private:
++  const char* GetNameForHistograms() const override { return "InlineTransport"; }
++
++  void DefaultEventHandler(Event& event) override {
++    if (!IsDisabled() && (event.type() == event_type_names::kClick ||
++                          event.type() == event_type_names::kGesturetap)) {
++      MediaControlsImpl& controls = GetMediaControls();
++      switch (action_) {
++        case Action::kPrevious:
++        case Action::kNext:
++          if (MediaSession* session =
++                  controls.inline_media_session_observer_->Session()) {
++            session->InvokeActionHandler(action_ == Action::kPrevious
++                                             ? MediaSessionAction::kPreviousTrack
++                                             : MediaSessionAction::kNextTrack);
++          }
++          break;
++        case Action::kBack:
++          controls.SkipInlineMediaBy(-kNumberOfSecondsToJump);
++          break;
++        case Action::kForward:
++          controls.SkipInlineMediaBy(kNumberOfSecondsToJump);
++          break;
++        case Action::kExitFullscreen:
++          controls.ExitFullscreen();
++          break;
++      }
++      event.SetDefaultHandled();
++    }
++    MediaControlInputElement::DefaultEventHandler(event);
++  }
++
++  const Action action_;
++};
++
+ class MediaControlsImpl::BatchedControlUpdate {
+   STACK_ALLOCATED();
+ 
+@@ -493,6 +663,33 @@
+ 
+   MediaControlsResourceLoader::InjectMediaControlsUAStyleSheet();
+ 
++  if (controls->UsesGlassControls()) {
++    // Resolve the live pulse keyframes in the media element's shadow scope.
++    auto* style = MakeGarbageCollected<HTMLStyleElement>(
++        media_element.GetDocument());
++    style->setTextContent(String(R"CSS(
++[pseudo="-internal-lune-media-controls-live-pulse"] {
++  display: none;
++}
++
++.lune-inline-live-audio.state-playing:not(.lune-inline-reduced-motion)
++[pseudo="-internal-lune-media-controls-live-pulse"] {
++  display: block;
++  position: absolute;
++  inset: 0 auto 0 0;
++  width: 25%;
++  background: linear-gradient(to right, transparent, currentColor, transparent);
++  animation: lune-inline-live-progress 2.8s linear infinite;
++}
++
++@keyframes lune-inline-live-progress {
++  0% { transform: translateX(-100%); opacity: 0; }
++  14%, 62% { opacity: .34; }
++  80%, 100% { transform: translateX(400%); opacity: 0; }
++}
++)CSS"));
++    shadow_root.ParserAppendChild(style);
++  }
+   shadow_root.ParserAppendChild(controls);
+   return controls;
+ }
+@@ -569,7 +766,8 @@
+   overlay_enclosure_ =
+       MakeGarbageCollected<MediaControlOverlayEnclosureElement>(*this);
+ 
+-  if (RuntimeEnabledFeatures::MediaControlsOverlayPlayButtonEnabled()) {
++  if (RuntimeEnabledFeatures::MediaControlsOverlayPlayButtonEnabled() ||
++      (UsesGlassControls() && ShouldShowVideoControls())) {
+     overlay_play_button_ =
+         MakeGarbageCollected<MediaControlOverlayPlayButtonElement>(*this);
+   }
+@@ -657,7 +855,62 @@
+   overflow_menu_ =
+       MakeGarbageCollected<MediaControlOverflowMenuButtonElement>(*this);
+ 
++  if (UsesGlassControls()) {
++    inline_media_session_observer_ =
++        MakeGarbageCollected<InlineMediaSessionObserver>(*this);
++    inline_transport_ = MakeGarbageCollected<HTMLDivElement>(GetDocument());
++    inline_transport_->SetShadowPseudoId(
++        AtomicString("-internal-lune-media-transport"));
++    using Action = InlineTransportButton::Action;
++    previous_track_button_ = MakeGarbageCollected<InlineTransportButton>(
++        *this, Action::kPrevious, "-internal-lune-media-previous-track",
++        IDS_AX_MEDIA_PREVIOUS_TRACK_BUTTON);
++    skip_back_button_ = MakeGarbageCollected<InlineTransportButton>(
++        *this, Action::kBack, "-internal-lune-media-skip-back",
++        IDS_AX_MEDIA_SKIP_BACK_TEN_SECONDS_BUTTON);
++    skip_forward_button_ = MakeGarbageCollected<InlineTransportButton>(
++        *this, Action::kForward, "-internal-lune-media-skip-forward",
++        IDS_AX_MEDIA_SKIP_FORWARD_TEN_SECONDS_BUTTON);
++    next_track_button_ = MakeGarbageCollected<InlineTransportButton>(
++        *this, Action::kNext, "-internal-lune-media-next-track",
++        IDS_AX_MEDIA_NEXT_TRACK_BUTTON);
++    exit_fullscreen_button_ = MakeGarbageCollected<InlineTransportButton>(
++        *this, Action::kExitFullscreen, "-internal-lune-media-exit-fullscreen",
++        IDS_AX_MEDIA_EXIT_FULL_SCREEN_BUTTON);
++    for (Element* button : {
++             static_cast<Element*>(fullscreen_button_.Get()),
++             static_cast<Element*>(picture_in_picture_button_.Get())}) {
++      if (button) {
++        MediaControlElementsHelper::CreateDiv(
++            AtomicString("-internal-lune-media-transport-glyph"),
++            button->GetShadowRoot());
++      }
++    }
++    for (Element* button : {static_cast<Element*>(play_button_.Get()),
++                            static_cast<Element*>(overflow_menu_.Get())}) {
++      MediaControlElementsHelper::CreateDiv(
++          AtomicString("-internal-lune-media-glass-press-fill"),
++          button->GetShadowRoot());
++    }
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-glass-press-fill"),
++        volume_control_container_);
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-play-glyph"),
++        play_button_->GetShadowRoot());
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-pause-glyph"),
++        play_button_->GetShadowRoot());
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-more-glyph"),
++        overflow_menu_->GetShadowRoot());
++  }
++
+   PopulatePanel();
++  if (UsesGlassControls()) {
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-audio-backdrop"), enclosure_);
++  }
+   enclosure_->ParserAppendChild(panel_);
+ 
+   ParserAppendChild(enclosure_);
+@@ -722,7 +975,22 @@
+   UpdateCSSClassFromState();
+ }
+ 
++bool MediaControlsImpl::UsesGlassControls() const {
++#if BUILDFLAG(IS_MAC)
++  return !RuntimeEnabledFeatures::MobileLayoutThemeEnabled();
++#else
++  return false;
++#endif
++}
++
+ void MediaControlsImpl::PopulatePanel() {
++  const bool inline_glass = UsesGlassControls();
++  SetClass("lune-inline-glass", inline_glass);
++  if (inline_glass) {
++    const Settings* settings = GetDocument().GetSettings();
++    SetClass("lune-inline-reduced-motion",
++             settings && settings->GetPrefersReducedMotion());
++  }
+   // Clear the panels.
+   panel_->SetInnerHTMLWithoutTrustedTypes("");
+   if (media_button_panel_)
+@@ -734,28 +1002,62 @@
+     if (display_cutout_fullscreen_button_)
+       panel_->ParserAppendChild(display_cutout_fullscreen_button_);
+ 
+-    MaybeParserAppendChild(panel_, overlay_play_button_);
++    if (inline_glass) {
++      MediaControlElementsHelper::CreateDiv(
++          AtomicString("-internal-lune-media-video-backdrop"), panel_);
++      auto* presentation = MediaControlElementsHelper::CreateDiv(
++          AtomicString("-internal-lune-media-presentation-controls"), panel_);
++      presentation->classList().Add(AtomicString("lune-inline-glass-group"));
++      MediaControlElementsHelper::CreateDiv(
++          AtomicString("-internal-lune-media-glass-press-fill"), presentation);
++      presentation->ParserAppendChild(fullscreen_button_);
++      MaybeParserAppendChild(presentation, picture_in_picture_button_);
++      panel_->ParserAppendChild(exit_fullscreen_button_);
++      if (!overlay_play_button_) {
++        overlay_play_button_ =
++            MakeGarbageCollected<MediaControlOverlayPlayButtonElement>(*this);
++      }
++      PopulateInlineTransport(*panel_, *overlay_play_button_);
++    } else if (RuntimeEnabledFeatures::MediaControlsOverlayPlayButtonEnabled()) {
++      MaybeParserAppendChild(panel_, overlay_play_button_);
++    }
+     panel_->ParserAppendChild(media_button_panel_);
+     button_panel = media_button_panel_;
+   }
+ 
+-  button_panel->ParserAppendChild(play_button_);
+-  button_panel->ParserAppendChild(current_time_display_);
+-  button_panel->ParserAppendChild(duration_display_);
+-
+-  if (ShouldShowVideoControls()) {
+-    MediaControlElementsHelper::CreateDiv(
+-        AtomicString("-internal-media-controls-button-spacer"), button_panel);
++  if (inline_glass && ShouldShowAudioControls()) {
++    PopulateInlineTransport(*button_panel, *play_button_);
++  } else {
++    button_panel->ParserAppendChild(play_button_);
+   }
++  if (inline_glass) {
++    auto* track = MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-controls-play-track"), button_panel);
++    track->ParserAppendChild(current_time_display_);
++    track->ParserAppendChild(timeline_);
++    auto* live_progress = MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-controls-live-progress"), track);
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-controls-live-pulse"), live_progress);
++    track->ParserAppendChild(duration_display_);
++  } else {
++    button_panel->ParserAppendChild(current_time_display_);
++    button_panel->ParserAppendChild(duration_display_);
+ 
+-  panel_->ParserAppendChild(timeline_);
++    if (ShouldShowVideoControls()) {
++      MediaControlElementsHelper::CreateDiv(
++          AtomicString("-internal-media-controls-button-spacer"), button_panel);
++    }
++    panel_->ParserAppendChild(timeline_);
++  }
+ 
+   MaybeParserAppendChild(volume_control_container_, volume_slider_);
+   volume_control_container_->ParserAppendChild(mute_button_);
+   button_panel->ParserAppendChild(volume_control_container_);
+ 
+-  button_panel->ParserAppendChild(fullscreen_button_);
+-
++  if (!inline_glass) {
++    button_panel->ParserAppendChild(fullscreen_button_);
++  }
+   button_panel->ParserAppendChild(overflow_menu_);
+ 
+   // Attach hover background divs.
+@@ -764,6 +1066,63 @@
+   AttachHoverBackground(overflow_menu_);
+ }
+ 
++void MediaControlsImpl::PopulateInlineTransport(
++    Element& parent,
++    MediaControlInputElement& play) {
++  inline_transport_->SetInnerHTMLWithoutTrustedTypes("");
++  if (ShouldShowAudioControls()) {
++    MediaControlElementsHelper::CreateDiv(
++        AtomicString("-internal-lune-media-glass-press-fill"), inline_transport_);
++  }
++  inline_transport_->ParserAppendChild(previous_track_button_);
++  inline_transport_->ParserAppendChild(skip_back_button_);
++  inline_transport_->ParserAppendChild(&play);
++  inline_transport_->ParserAppendChild(skip_forward_button_);
++  inline_transport_->ParserAppendChild(next_track_button_);
++  parent.ParserAppendChild(inline_transport_);
++}
++
++void MediaControlsImpl::UpdateInlineTransportActions() {
++  if (!inline_media_session_observer_) {
++    return;
++  }
++  const MediaSession* session = inline_media_session_observer_->Session();
++  const bool previous =
++      session && session->HasActionHandler(MediaSessionAction::kPreviousTrack);
++  const bool next =
++      session && session->HasActionHandler(MediaSessionAction::kNextTrack);
++  previous_track_button_->SetIsWanted(previous || next);
++  next_track_button_->SetIsWanted(previous || next);
++  previous_track_button_->SetBooleanAttribute(html_names::kDisabledAttr,
++                                              !previous);
++  next_track_button_->SetBooleanAttribute(html_names::kDisabledAttr, !next);
++
++  const double duration = MediaElement().duration();
++  const bool can_skip = std::isfinite(duration) && duration > 0 &&
++                        MediaElement().seekable()->length() != 0;
++  skip_back_button_->SetIsWanted(can_skip);
++  skip_forward_button_->SetIsWanted(can_skip);
++}
++
++void MediaControlsImpl::SkipInlineMediaBy(int seconds) {
++  const double duration = MediaElement().duration();
++  if (!std::isfinite(duration)) {
++    return;
++  }
++  const double time =
++      std::clamp(MediaElement().currentTime() + seconds, 0.0, duration);
++  MediaSession* session = inline_media_session_observer_->Session();
++  if (session && session->HasActionHandler(MediaSessionAction::kSeekTo)) {
++    session->InvokeActionHandler(
++        MediaSessionAction::kSeekTo,
++        mojom::blink::MediaSessionActionDetails::NewSeekTo(
++            mojom::blink::MediaSessionSeekToDetails::New(base::Seconds(time),
++                                                       false)));
++  } else if (MediaElement().CanSeekTo(time)) {
++    MediaElement().setCurrentTime(time);
++  }
++}
++
+ void MediaControlsImpl::AttachHoverBackground(Element* element) {
+   MediaControlElementsHelper::CreateDiv(
+       AtomicString("-internal-media-controls-button-hover-background"),
+@@ -781,6 +1140,10 @@
+   // m_windowEventListener doesn't need to be re-attached as it's only needed
+   // when a menu is visible.
+   media_event_listener_->Attach();
++  if (inline_media_session_observer_ && GetDocument().domWindow()) {
++    inline_media_session_observer_->Attach(*GetDocument().domWindow());
++    UpdateInlineTransportActions();
++  }
+   if (orientation_lock_delegate_)
+     orientation_lock_delegate_->Attach();
+   if (rotate_to_fullscreen_delegate_)
+@@ -947,6 +1310,9 @@
+   Hide();
+ 
+   media_event_listener_->Detach();
++  if (inline_media_session_observer_) {
++    inline_media_session_observer_->Detach();
++  }
+   if (orientation_lock_delegate_)
+     orientation_lock_delegate_->Detach();
+   if (rotate_to_fullscreen_delegate_)
+@@ -1180,6 +1546,9 @@
+ }
+ 
+ bool MediaControlsImpl::ShouldHideMediaControls(unsigned behavior_flags) const {
++  if (native_inline_menu_open_) {
++    return false;
++  }
+   // Never hide for a media element without visual representation.
+   auto* video_element = DynamicTo<HTMLVideoElement>(MediaElement());
+   if (!video_element || !MediaElement().HasVideo() ||
+@@ -1313,9 +1682,35 @@
+ }
+ 
+ void MediaControlsImpl::UpdateCurrentTimeDisplay() {
+-  timeline_->SetIsWanted(!IsLivePlayback());
++  const bool inline_glass = UsesGlassControls();
++  const bool show_timeline = !IsLivePlayback() &&
++      (!inline_glass || std::isfinite(MediaElement().duration()) ||
++       State() < kStopped);
++  timeline_->SetIsWanted(show_timeline);
++  if (inline_glass) {
++    SetClass("lune-inline-no-timeline", !show_timeline);
++    const double duration = MediaElement().duration();
++    const bool live_audio = ShouldShowAudioControls() && !show_timeline &&
++                            !std::isfinite(duration);
++    SetClass("lune-inline-live-audio", live_audio);
++    const double clock_limit =
++        live_audio ? MediaElement().currentTime() : duration;
++    const AtomicString attribute("data-lune-clock-width");
++    const AtomicString value = AtomicString::Number(InlineClockWidthInDigits(
++        MediaControlsSharedHelpers::FormatTime(clock_limit)));
++    if (getAttribute(attribute) != value) {
++      setAttribute(attribute, value, ASSERT_NO_EXCEPTION);
++      if (live_audio && isConnected()) {
++        ComputeWhichControlsFit();
++      }
++    }
++  }
+   if (panel_->IsWanted()) {
+-    current_time_display_->SetCurrentValue(MediaElement().currentTime());
++    const double current_time = MediaElement().currentTime();
++    current_time_display_->SetCurrentValue(current_time);
++    if (UsesGlassControls()) {
++      duration_display_->UpdatePlaybackClock(current_time, inline_glass);
++    }
+   }
+ }
+ 
+@@ -1453,11 +1848,9 @@
+   // Current size of the media controls.
+   gfx::Size controls_size = size_;
+ 
+-  // The video controls are more than one row so we need to allocate vertical
+-  // room and hide the overlay play button if there is not enough room.
+   if (ShouldShowVideoControls()) {
+-    // Allocate vertical room for overlay play button if necessary.
+-    if (overlay_play_button_) {
++    if (overlay_play_button_ &&
++        RuntimeEnabledFeatures::MediaControlsOverlayPlayButtonEnabled()) {
+       const gfx::Size overlay_play_button_size =
+           overlay_play_button_->GetSizeOrDefault();
+       const gfx::Size play_button_size = play_button_->GetSizeOrDefault();
+@@ -1477,6 +1870,8 @@
+       } else {
+         overlay_play_button_->SetDoesFit(false);
+       }
++    } else if (overlay_play_button_) {
++      overlay_play_button_->SetDoesFit(false);
+     }
+ 
+     controls_size.Enlarge(-kVideoButtonPadding, 0);
+@@ -1508,10 +1903,8 @@
+     }
+   }
+ 
+-  // Go through the elements and if they are sticky allocate them to the panel
+-  // if we have enough room. If not (or they are not sticky) then add them to
+-  // the overflow menu. Once we have run out of room add_elements will be
+-  // made false and no more elements will be added.
++  // Allocate sticky buttons to the footer until it runs out of room. The
++  // presentation buttons have their own row and do not use footer space.
+   MediaControlElementBase* last_element = nullptr;
+   bool add_elements = true;
+   bool overflow_wanted = false;
+@@ -1572,6 +1965,173 @@
+   UpdateOverflowMenuItemCSSClass();
+ }
+ 
++void MediaControlsImpl::UpdateGlassControlsFit() {
++  const bool video = ShouldShowVideoControls();
++  const bool in_fullscreen = Fullscreen::FullscreenElementFrom(GetDocument());
++  const bool fullscreen_video = video && MediaElement().IsFullscreen();
++  const int footer_width = fullscreen_video
++      ? std::min(kInlineFullscreenPanelWidth,
++                 size_.width() - kInlineFullscreenOuterPadding)
++      : size_.width();
++  const int padding = !video ? kAudioButtonPadding
++      : fullscreen_video ? kInlineFullscreenFooterPadding : kInlineVideoFooterPadding;
++  const int gap = video ? kInlineVideoControlGap : kInlineAudioControlGap;
++
++  const bool compact = size_.width() < kInlineCompactWidth ||
++                       size_.height() < kInlineFullTransportHeight;
++  const int play_diameter = compact ? kInlineCompactPlayButtonSize
++                                    : kInlineFullPlayButtonSize;
++  const bool show_overlay = video && overlay_play_button_ &&
++      size_.width() >= kMinWidthForOverlayPlayButton &&
++      size_.height() >= play_diameter + 2 * kInlineFooterHeight;
++  if (overlay_play_button_) {
++    overlay_play_button_->SetDoesFit(show_overlay);
++  }
++  play_button_->SetIsWanted(!show_overlay);
++  play_button_->SetDoesFit(true);
++  if (media_button_panel_) {
++    media_button_panel_->SetDoesFit(true);
++  }
++
++  // Count the gap as part of each control's cost and credit the first gap.
++  int room = footer_width - padding + gap;
++  const int button_cost = kInlineGlassButtonSize + gap;
++  const auto reserve = [&](int width) {
++    if (room < width) {
++      return false;
++    }
++    room -= width;
++    return true;
++  };
++  if (!show_overlay) {
++    room -= button_cost;
++  }
++  const bool show_mute = mute_button_->IsWanted() && reserve(button_cost);
++  mute_button_->SetDoesFit(show_mute);
++  volume_control_container_->SetIsWanted(show_mute);
++
++  const bool has_track = timeline_->IsWanted() || !video;
++  const bool show_track = has_track && reserve(kInlineTrackMinimumWidth + gap);
++  SetClass("lune-inline-hide-track", !show_track);
++  SetClass("lune-inline-play-only", !show_overlay && !show_mute);
++  timeline_->SetDoesFit(show_track);
++  current_time_display_->SetDoesFit(show_track);
++  duration_display_->SetDoesFit(show_track);
++
++  const bool has_room_for_extra_controls = show_track || !has_track;
++  const bool can_expand_volume = show_mute && volume_slider_ &&
++                                 volume_slider_->IsWanted();
++  constexpr int kVolumeExpansionWidth =
++      kInlineVolumeExpandedWidth - kInlineGlassButtonSize;
++
++  // Keep both clocks ahead of the transport pairs and ellipsis.
++  const double duration = MediaElement().duration();
++  const bool live_audio =
++      !video && !timeline_->IsWanted() && !std::isfinite(duration);
++  const double clock_time = live_audio ? MediaElement().currentTime() : duration;
++  const double track_width_outside_rail = show_track
++      ? InlineTrackWidthOutsideRail(clock_time, live_audio,
++                                    panel_->GetComputedStyle()) +
++            (GetDocument().InForcedColorsMode() ? 2 : 0)
++      : 0;
++  const int track_width_with_clocks = std::max(
++      kInlineTrackMinimumWidth,
++      static_cast<int>(std::ceil(track_width_outside_rail / .5)));
++  const bool show_clocks =
++      show_track && reserve(track_width_with_clocks - kInlineTrackMinimumWidth);
++  const bool fit_optional_controls =
++      has_room_for_extra_controls && (show_clocks || !show_track);
++  constexpr int kTransportPairWidth = 2 * kInlineGlassButtonSize;
++  const bool full_video_transport = show_overlay && !compact;
++  const bool show_tracks = previous_track_button_->IsWanted() &&
++      (video ? full_video_transport
++             : fit_optional_controls && reserve(kTransportPairWidth));
++  const bool show_skips = skip_back_button_->IsWanted() &&
++      (video ? full_video_transport
++             : fit_optional_controls && reserve(kTransportPairWidth));
++  previous_track_button_->SetDoesFit(show_tracks);
++  next_track_button_->SetDoesFit(show_tracks);
++  skip_back_button_->SetDoesFit(show_skips);
++  skip_forward_button_->SetDoesFit(show_skips);
++  const int audio_slots = 1 + 2 * show_tracks + 2 * show_skips;
++  const bool grouped_audio_transport = !video && audio_slots > 1;
++  inline_transport_->classList().toggle(
++      AtomicString("lune-inline-glass-group"), grouped_audio_transport,
++      ASSERT_NO_EXCEPTION);
++  if (grouped_audio_transport) {
++    SetInlineGlassButtonCount(*inline_transport_, audio_slots);
++  }
++
++  const bool fullscreen_available = IsFullscreenEnabled();
++  const bool pip_available = picture_in_picture_button_ &&
++                             picture_in_picture_button_->IsWanted() &&
++                             !picture_in_picture_button_->IsDisabled();
++  const int presentation_slots = fullscreen_available + pip_available;
++  const bool show_presentation = video && !in_fullscreen &&
++      presentation_slots > 0 &&
++      size_.height() >= kInlinePresentationMinimumHeight &&
++      size_.width() >= 2 * kInlinePresentationInset +
++                           kInlineGlassButtonSize * presentation_slots;
++  fullscreen_button_->SetDoesFit(show_presentation && fullscreen_available);
++  fullscreen_button_->SetOverflowElementIsWanted(false);
++  if (picture_in_picture_button_) {
++    picture_in_picture_button_->SetDoesFit(show_presentation && pip_available);
++    picture_in_picture_button_->SetOverflowElementIsWanted(false);
++  }
++  if (show_presentation) {
++    SetInlineGlassButtonCount(*fullscreen_button_->parentElement(),
++                              presentation_slots);
++  }
++
++  bool has_menu = MediaElement().SupportsLoop() ||
++                  playback_speed_button_->IsWanted();
++  if (!in_fullscreen) {
++    has_menu |= (download_button_->IsWanted() &&
++                 !download_button_->IsDisabled()) ||
++                fullscreen_available || pip_available;
++  } else if (fullscreen_video) {
++    for (auto* button : InlineFullscreenOverflowButtons()) {
++      has_menu |= button->IsWanted() && !button->IsDisabled();
++    }
++  }
++  has_menu |= overflow_menu_->IsDisabled();
++  const bool fits_transport = video ||
++      ((!previous_track_button_->IsWanted() || show_tracks) &&
++       (!skip_back_button_->IsWanted() || show_skips));
++  const bool show_menu = has_menu && fit_optional_controls && fits_transport &&
++                         reserve(button_cost);
++  overflow_menu_->SetIsWanted(has_menu);
++  overflow_menu_->SetDoesFit(show_menu);
++
++  // Clock visibility depends on the closed row. Opening the slider can
++  // borrow space from the rail while retaining its 25% minimum share.
++  SetClass("lune-inline-hide-clocks", !show_clocks);
++  const int closed_track_width =
++      (show_clocks ? track_width_with_clocks : kInlineTrackMinimumWidth) + room;
++  const int expanded_track_min_width = show_clocks
++      ? std::max(kInlineTrackMinimumWidth,
++                 static_cast<int>(std::ceil(track_width_outside_rail / .75)))
++      : kInlineTrackMinimumWidth;
++  const bool expand_volume = can_expand_volume && has_room_for_extra_controls &&
++      (show_track
++           ? closed_track_width - kVolumeExpansionWidth >= expanded_track_min_width
++           : room >= kVolumeExpansionWidth);
++  SetClass("lune-inline-mute-only", !expand_volume);
++  if (volume_slider_ && volume_slider_->DoesFit() != expand_volume) {
++    volume_slider_->SetDoesFit(expand_volume);
++    if (!expand_volume) {
++      volume_slider_wanted_timer_.Stop();
++      volume_slider_->CloseSlider();
++      volume_control_container_->CloseContainer();
++    } else if (volume_control_container_->IsHovered() ||
++               mute_button_->IsFocused()) {
++      OpenVolumeSliderIfNecessary();
++    }
++  }
++
++  MaybeRecordElementsDisplayed();
++}
++
+ // This method is responsible for adding css class to overflow menu list
+ // items to achieve the animation that items appears one after another when
+ // open the overflow menu.
+@@ -1600,6 +2160,12 @@
+ }
+ 
+ void MediaControlsImpl::UpdateSizingCSSClass() {
++  if (UsesGlassControls()) {
++    SetClass("lune-inline-compact",
++             UsesGlassControls() && ShouldShowVideoControls() &&
++                 (size_.width() < kInlineCompactWidth ||
++                  size_.height() < kInlineFullTransportHeight));
++  }
+   MediaControlsSizingClass sizing_class =
+       MediaControls::GetSizingClass(size_.width());
+ 
+@@ -2026,6 +2592,7 @@
+ 
+   // Update the timeline (the UI with the seek marker).
+   timeline_->SetDuration(duration);
++  UpdateInlineTransportActions();
+   if (!was_finite_duration && std::isfinite(duration)) {
+     download_button_->SetIsWanted(
+         download_button_->ShouldDisplayDownloadButton());
+@@ -2131,6 +2698,9 @@
+ 
+ void MediaControlsImpl::OnEnteredFullscreen() {
+   fullscreen_button_->SetIsFullscreen(true);
++  if (UsesGlassControls()) {
++    OnControlsListUpdated();
++  }
+   if (display_cutout_fullscreen_button_)
+     display_cutout_fullscreen_button_->SetIsWanted(true);
+ 
+@@ -2140,6 +2710,9 @@
+ 
+ void MediaControlsImpl::OnExitedFullscreen() {
+   fullscreen_button_->SetIsFullscreen(false);
++  if (UsesGlassControls()) {
++    OnControlsListUpdated();
++  }
+   if (display_cutout_fullscreen_button_)
+     display_cutout_fullscreen_button_->SetIsWanted(false);
+ 
+@@ -2195,13 +2768,24 @@
+ 
+ void MediaControlsImpl::OnLoadingProgress() {
+   timeline_->OnProgress();
++  if (skip_back_button_) {
++    const bool was_wanted = skip_back_button_->IsWanted();
++    UpdateInlineTransportActions();
++    if (was_wanted != skip_back_button_->IsWanted()) {
++      ComputeWhichControlsFit();
++    }
++  }
+ }
+ 
+ void MediaControlsImpl::ComputeWhichControlsFit() {
+   // Hide all controls that don't fit, and show the ones that do.
+   // This might be better suited for a layout, but since JS media controls
+   // won't benefit from that anwyay, we just do it here like JS will.
+-  UpdateOverflowMenuWanted();
++  if (UsesGlassControls()) {
++    UpdateGlassControlsFit();
++  } else {
++    UpdateOverflowMenuWanted();
++  }
+   UpdateScrubbingMessageFits();
+ }
+ 
+@@ -2330,8 +2914,121 @@
+   return overflow_list_ ? overflow_list_->IsWanted() : false;
+ }
+ 
++std::array<MediaControlInputElement*, 4>
++MediaControlsImpl::InlineFullscreenOverflowButtons() const {
++  return {toggle_closed_captions_button_.Get(),
++          audio_track_selector_button_.Get(), video_track_selector_button_.Get(),
++          cast_button_.Get()};
++}
++
++class MediaControlsImpl::InlineMenuProvider final : public ContextMenuProvider {
++ public:
++  explicit InlineMenuProvider(MediaControlsImpl& controls)
++      : controls_(&controls) {}
++
++  bool IsMediaControlsMenu() const override { return true; }
++
++  std::vector<MenuItemInfo> PopulateContextMenu() override {
++    auto& media = controls_->MediaElement();
++    std::vector<MenuItemInfo> items;
++    if (controls_->playback_speed_button_->IsWanted()) {
++      items.push_back(MakeMediaPlaybackSpeedMenu(media));
++    }
++    if (!Fullscreen::FullscreenElementFrom(media.GetDocument())) {
++      if (controls_->IsFullscreenEnabled()) {
++        AppendButton(*controls_->fullscreen_button_, items);
++      }
++      auto* pip = controls_->picture_in_picture_button_.Get();
++      if (pip && pip->IsWanted() && !pip->IsDisabled()) {
++        AppendButton(*pip, items);
++      }
++      auto& download = *controls_->download_button_;
++      if (download.IsWanted() && !download.IsDisabled()) {
++        if (media.SupportsLoop() || !items.empty()) {
++          auto separator =
++              MakeMediaMenuItem(kMediaMenuDownloadSeparator, String());
++          separator.type = MenuItemInfo::kSeparator;
++          items.push_back(std::move(separator));
++        }
++        AppendButton(download, items);
++      }
++    } else if (media.IsFullscreen()) {
++      for (auto* button : controls_->InlineFullscreenOverflowButtons()) {
++        if (button->IsWanted() && !button->IsDisabled()) {
++          AppendButton(*button, items);
++        }
++      }
++    }
++    return items;
++  }
++
++  bool KeepMenuOpenAfterSelection(unsigned id) const override {
++    return IsMediaPlaybackSpeedCommand(id);
++  }
++
++  void ContextMenuItemSelected(unsigned id) override {
++    auto& media = controls_->MediaElement();
++    if (!media.isConnected()) {
++      return;
++    }
++    if (id < buttons_.size()) {
++      LocalFrame::NotifyUserActivation(
++          media.GetDocument().GetFrame(),
++          mojom::blink::UserActivationNotificationType::kInteraction);
++      buttons_[id]->ActivateOverflowMenuItem();
++    } else if (IsMediaPlaybackSpeedCommand(id) &&
++               CanShowMediaPlaybackSpeed(media)) {
++      SetMediaPlaybackSpeed(media, id);
++    }
++  }
++
++  void ContextMenuCleared() override {
++    controls_->native_inline_menu_open_ = false;
++    controls_->StartHideMediaControlsTimer();
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(controls_);
++    visitor->Trace(buttons_);
++    ContextMenuProvider::Trace(visitor);
++  }
++
++ private:
++  void AppendButton(MediaControlInputElement& button,
++                    std::vector<MenuItemInfo>& items) {
++    items.push_back(
++        MakeMediaMenuItem(buttons_.size(), button.GetOverflowMenuString()));
++    buttons_.push_back(&button);
++  }
++
++  Member<MediaControlsImpl> controls_;
++  HeapVector<Member<MediaControlInputElement>> buttons_;
++};
++
++bool MediaControlsImpl::ShowNativeInlineMenu() {
++  LocalFrame* frame = GetDocument().GetFrame();
++  if (!frame || !frame->GetPage() || !overflow_menu_->isConnected()) {
++    return false;
++  }
++  auto* rect = overflow_menu_->GetBoundingClientRect();
++  const float zoom = frame->LayoutZoomFactor();
++  ContextMenuAllowedScope scope;
++  ContextMenuController& controller = frame->GetPage()->GetContextMenuController();
++  controller.ClearContextMenu();
++  native_inline_menu_open_ = true;
++  controller.ShowContextMenuAtPoint(
++      frame, (rect->x() + rect->width() / 2) * zoom,
++      (rect->bottom() - 1) * zoom,
++      MakeGarbageCollected<InlineMenuProvider>(*this));
++  return native_inline_menu_open_;
++}
++
+ void MediaControlsImpl::ToggleOverflowMenu() {
+   DCHECK(overflow_list_);
++  if (UsesGlassControls() && !overflow_list_->IsWanted() &&
++      ShowNativeInlineMenu()) {
++    return;
++  }
+ 
+   overflow_list_->SetIsWanted(!overflow_list_->IsWanted());
+ }
+@@ -2386,7 +3083,7 @@
+ }
+ 
+ bool MediaControlsImpl::ShouldOpenVolumeSlider() const {
+-  if (!volume_slider_) {
++  if (!volume_slider_ || (UsesGlassControls() && !volume_slider_->DoesFit())) {
+     return false;
+   }
+ 
+@@ -2435,6 +3132,13 @@
+   visitor->Trace(resize_observer_);
+   visitor->Trace(panel_);
+   visitor->Trace(overlay_play_button_);
++  visitor->Trace(inline_transport_);
++  visitor->Trace(previous_track_button_);
++  visitor->Trace(skip_back_button_);
++  visitor->Trace(skip_forward_button_);
++  visitor->Trace(next_track_button_);
++  visitor->Trace(exit_fullscreen_button_);
++  visitor->Trace(inline_media_session_observer_);
+   visitor->Trace(overlay_enclosure_);
+   visitor->Trace(play_button_);
+   visitor->Trace(current_time_display_);
+--- a/third_party/blink/renderer/modules/media_controls/media_controls_impl.h
++++ b/third_party/blink/renderer/modules/media_controls/media_controls_impl.h
+@@ -27,6 +27,8 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_MEDIA_CONTROLS_MEDIA_CONTROLS_IMPL_H_
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_MEDIA_CONTROLS_MEDIA_CONTROLS_IMPL_H_
+ 
++#include <array>
++
+ #include "third_party/blink/public/platform/web_media_player.h"
+ #include "third_party/blink/renderer/core/geometry/dom_rect_read_only.h"
+ #include "third_party/blink/renderer/core/html/html_div_element.h"
+@@ -50,6 +52,7 @@
+ class MediaControlCurrentTimeDisplayElement;
+ class MediaControlDownloadButtonElement;
+ class MediaControlFullscreenButtonElement;
++class MediaControlInputElement;
+ class MediaControlLoadingPanelElement;
+ class MediaControlMuteButtonElement;
+ class MediaControlDisplayCutoutFullscreenButtonElement;
+@@ -161,6 +164,10 @@
+   void BeginScrubbing(bool);
+   void EndScrubbing();
+   void UpdateCurrentTimeDisplay();
++  bool UsesGlassControls() const;
++  bool ShowNativeInlineMenu();
++  class InlineMenuProvider;
++  bool native_inline_menu_open_ = false;
+ 
+   // Methods used for Download In-product help.
+   const MediaControlOverflowMenuButtonElement& OverflowButton() const;
+@@ -251,7 +258,15 @@
+   // check that the element is a video element first.
+   HTMLVideoElement& VideoElement();
+ 
++  class InlineTransportButton;
++  class InlineMediaSessionObserver;
++
+   void InitializeControls();
++  void PopulateInlineTransport(Element& parent, MediaControlInputElement& play);
++  std::array<MediaControlInputElement*, 4> InlineFullscreenOverflowButtons()
++      const;
++  void UpdateInlineTransportActions();
++  void SkipInlineMediaBy(int seconds);
+   void PopulatePanel();
+ 
+   // Attach hover background div to buttons
+@@ -302,6 +317,7 @@
+ 
+   void HidePopupMenu();
+   void UpdateOverflowMenuWanted() const;
++  void UpdateGlassControlsFit();
+   void UpdateOverflowMenuItemCSSClass() const;
+   void UpdateScrubbingMessageFits() const;
+   void UpdateSizingCSSClass();
+@@ -383,6 +399,13 @@
+   // Media control elements.
+   Member<MediaControlOverlayEnclosureElement> overlay_enclosure_;
+   Member<MediaControlOverlayPlayButtonElement> overlay_play_button_;
++  Member<HTMLDivElement> inline_transport_;
++  Member<InlineTransportButton> previous_track_button_;
++  Member<InlineTransportButton> skip_back_button_;
++  Member<InlineTransportButton> skip_forward_button_;
++  Member<InlineTransportButton> next_track_button_;
++  Member<InlineTransportButton> exit_fullscreen_button_;
++  Member<InlineMediaSessionObserver> inline_media_session_observer_;
+   Member<MediaControlCastButtonElement> overlay_cast_button_;
+   Member<MediaControlPanelEnclosureElement> enclosure_;
+   Member<MediaControlPanelElement> panel_;
+--- a/third_party/blink/renderer/modules/media_controls/resources/mediaControls.css
++++ b/third_party/blink/renderer/modules/media_controls/resources/mediaControls.css
+@@ -1752,3 +1752,873 @@
+       border: 1px solid WindowText;
+     }
+ }
++
++
++/* macOS inline media controls */
++:is(audio, video)::-webkit-media-controls.lune-inline-glass {
++  font-family: system-ui, sans-serif;
++  --lune-ink: white;
++  --lune-track-ink: white;
++  --lune-glass: rgba(255, 255, 255, .102);
++  --lune-control-blur: blur(4px);
++  --lune-player-background-blur: blur(2px);
++  --lune-motion: .12s;
++  --lune-symbol-display: block;
++  --lune-glass-rim: rgba(255, 255, 255, .188);
++  --lune-glass-hover: color-mix(in srgb, var(--lune-glass) 96%, black);
++  --lune-inset-hover: rgb(0 0 0 / 8%);
++  --lune-footer-control-height: 30px;
++  --lune-video-footer-height: 36px;
++  --lune-video-footer-inset: 12px;
++  --lune-volume-rail-width: 62px;
++  --lune-glass-press-in: .035s;
++  --lune-glass-scale-release: .10s;
++  --lune-glass-glow-release: .42s;
++  --lune-glass-press-scale: 1.06;
++  --lune-glass-pressed: rgb(255 255 255 / 13%);
++  --lune-glass-fill-opacity: 0;
++  --lune-glass-fill-duration: var(--lune-glass-glow-release);
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-webkit-media-controls-panel"] {
++  --lune-video-footer-bottom: calc(var(--lune-video-footer-inset) -
++      (var(--lune-video-footer-height) - var(--lune-footer-control-height)) / 2);
++  --lune-video-fade-duration: .14s;
++  background: none;
++  visibility: visible;
++  /* Transition visibility so the panel still receives transitionend. An
++     opacity transition here would change each child's backdrop root. */
++  transition: visibility var(--lune-video-fade-duration);
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-webkit-media-controls-panel"].transparent {
++  opacity: 1;
++  visibility: hidden;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-webkit-media-controls-panel"] > :not(
++    [pseudo="-internal-lune-media-transport"], [pseudo="-internal-media-controls-button-panel"]),
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] > input,
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-media-controls-button-panel"] > * {
++  opacity: var(--lune-video-control-opacity, var(--lune-video-control-visible, 1));
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-webkit-media-controls-panel"].transparent {
++  --lune-video-control-opacity: 0;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] > input:disabled {
++  --lune-video-control-visible: .4;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) :is(
++    [pseudo="-internal-lune-media-video-backdrop"],
++    [pseudo="-internal-lune-media-controls-play-track"]) {
++  transition: opacity var(--lune-video-fade-duration) ease;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-media-controls-button-panel"] {
++  opacity: 1;
++}
++
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-media-controls-button-panel"] {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  height: var(--lune-video-footer-height);
++  margin-bottom: var(--lune-video-footer-bottom);
++  padding: 0 var(--lune-video-footer-inset);
++  overflow: visible;
++}
++
++video:fullscreen::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-webkit-media-controls-panel"] {
++  --lune-video-footer-inset: 14px;
++  position: absolute;
++  left: 50%;
++  bottom: 32px;
++  width: min(640px, calc(100% - 32px));
++  height: min(160px, calc(100% - 48px));
++  min-width: 0;
++  transform: translateX(-50%);
++  border-radius: calc(var(--lune-video-footer-inset) + var(--lune-footer-control-height) / 2);
++  background: none;
++}
++
++[pseudo="-internal-lune-media-video-backdrop"],
++[pseudo="-internal-lune-media-audio-backdrop"] {
++  display: none;
++  position: absolute;
++  inset: 0;
++  border-radius: inherit;
++  pointer-events: none;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-video-backdrop"] {
++  display: block;
++  /* The PiP scrim falls from 64/255 at each edge to 36/255 over 70px. */
++  background: linear-gradient(to bottom,
++      rgb(0 0 0 / 25.098%) 0,
++      rgb(0 0 0 / 14.118%) min(70px, 50%),
++      rgb(0 0 0 / 14.118%) max(calc(100% - 70px), 50%),
++      rgb(0 0 0 / 25.098%) 100%);
++}
++
++video:fullscreen::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-video-backdrop"] {
++  /* Keep the tinted backdrop beside the controls to avoid compounding it. */
++  background: rgb(0 0 0 / 40%);
++  backdrop-filter: var(--lune-player-background-blur);
++}
++
++video:fullscreen::-webkit-media-controls.lune-inline-glass [pseudo="-internal-media-controls-button-panel"] {
++  z-index: 1;
++}
++
++[pseudo="-internal-lune-media-transport"] {
++  display: flex;
++  flex: none;
++  align-items: center;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] {
++  position: absolute;
++  top: 50%;
++  left: 50%;
++  z-index: 1;
++  transform: translate(-50%, -50%);
++  gap: 16px;
++  pointer-events: none;
++}
++
++video:fullscreen::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] {
++  /* Span the space from the top of the panel to the top of the timeline pill. */
++  top: 0;
++  bottom: calc(var(--lune-video-footer-bottom) +
++      (var(--lune-video-footer-height) + var(--lune-footer-control-height)) / 2);
++  transform: translateX(-50%);
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] input {
++  pointer-events: auto;
++}
++
++video::-webkit-media-controls.lune-inline-glass.state-scrubbing:not(.audio-only) [pseudo="-internal-lune-media-transport"] {
++  visibility: hidden;
++}
++
++audio::-webkit-media-controls.lune-inline-glass {
++  justify-content: center;
++}
++
++audio::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-enclosure"],
++video::-webkit-media-controls.lune-inline-glass.audio-only [pseudo="-webkit-media-controls-enclosure"] {
++  position: relative;
++  max-height: 50px;
++  background: none;
++  border-radius: 25px;
++}
++
++audio::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-audio-backdrop"],
++video::-webkit-media-controls.lune-inline-glass.audio-only [pseudo="-internal-lune-media-audio-backdrop"] {
++  display: block;
++  background: rgb(0 0 0 / 32%);
++  backdrop-filter: var(--lune-player-background-blur);
++}
++
++audio::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"],
++video::-webkit-media-controls.lune-inline-glass.audio-only [pseudo="-webkit-media-controls-panel"] {
++  gap: 5px;
++  min-width: 0;
++  padding-inline: clamp(0px, (100% - var(--lune-footer-control-height)) / 2, 10px);
++}
++
++audio::-webkit-media-controls.lune-inline-glass.lune-inline-hide-track [pseudo="-webkit-media-controls-panel"],
++video::-webkit-media-controls.lune-inline-glass.audio-only.lune-inline-hide-track [pseudo="-webkit-media-controls-panel"] {
++  justify-content: center;
++}
++
++video::-webkit-media-controls.lune-inline-glass.lune-inline-hide-track:not(.audio-only, .lune-inline-play-only)
++    [pseudo="-internal-media-controls-button-panel"] {
++  justify-content: flex-end;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-play-only
++    :is([pseudo="-internal-lune-media-transport"], [pseudo="-internal-media-controls-button-panel"]) {
++  max-width: 100%;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-play-only
++    [pseudo="-webkit-media-controls-play-button"] {
++  flex-shrink: 1;
++  min-width: 0;
++}
++
++video::-webkit-media-controls.lune-inline-glass.lune-inline-play-only:not(.audio-only)
++    [pseudo="-internal-media-controls-button-panel"] {
++  min-width: 0;
++  justify-content: center;
++  padding-inline: clamp(0px, (100% - var(--lune-footer-control-height)) / 2, var(--lune-video-footer-inset));
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"] {
++  font-variant-numeric: tabular-nums;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] {
++  box-sizing: border-box;
++  display: flex;
++  flex: 1 1 0;
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++  --lune-track-start-inset: 10px;
++  --lune-track-end-inset: 10px;
++  --lune-track-gap: 8px;
++  --lune-clock-padding: 2px;
++  --lune-thumb-radius: 6px;
++  --lune-track-cap-center: calc(var(--lune-footer-control-height) / 2);
++  align-items: center;
++  gap: var(--lune-track-gap);
++  --lune-elapsed-width: calc(var(--lune-elapsed-digits) * 1ch);
++  --lune-remaining-width: calc(var(--lune-elapsed-width) + 1ch);
++  --lune-clockless-track: 0;
++  min-width: 0;
++  height: var(--lune-footer-control-height);
++  padding-inline: var(--lune-track-start-inset) var(--lune-track-end-inset);
++  overflow: hidden;
++  border-radius: calc(var(--lune-footer-control-height) / 2);
++  background-color: var(--lune-glass);
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-no-timeline [pseudo="-internal-lune-media-controls-play-track"] :is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-time-remaining-display"]) {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-hide-track [pseudo="-internal-lune-media-controls-play-track"] {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-hide-clocks [pseudo="-internal-lune-media-controls-play-track"] {
++  --lune-clockless-track: 1;
++}
++
++[pseudo="-internal-lune-media-controls-live-progress"] {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-live-audio [pseudo="-internal-lune-media-controls-play-track"] {
++  /* Keep the cap of the 3px rail concentric with the pill. */
++  --lune-track-end-inset: calc(var(--lune-track-cap-center) - 1.5px);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-live-audio [pseudo="-internal-lune-media-controls-live-progress"] {
++  display: block;
++  flex: 1 1 0;
++  position: relative;
++  min-width: 0;
++  height: 3px;
++  /* With neither clock present, the live rail has matching cap centers. */
++  margin-inline-start: if(style(--lune-clockless-track: 1):
++      calc(var(--lune-track-end-inset) - var(--lune-track-start-inset)); else: 0px);
++  overflow: hidden;
++  border-radius: 2px;
++  color: var(--lune-track-ink);
++  background-color: color-mix(in srgb, var(--lune-track-ink) 28%, transparent);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] [pseudo="-webkit-media-controls-timeline"] {
++  flex: 1 1 0;
++  width: 0;
++  min-width: 0;
++  height: 4px;
++  /* The painted rail is inset by the thumb radius inside the range input.
++     With the clocks hidden, put its endpoints at the pill cap centers. */
++  margin: 0;
++  margin-inline-start: if(style(--lune-clockless-track: 1):
++      calc(var(--lune-track-cap-center) - var(--lune-track-start-inset) - var(--lune-thumb-radius));
++      else: calc(-1 * var(--lune-thumb-radius)));
++  margin-inline-end: if(style(--lune-clockless-track: 1):
++      calc(var(--lune-track-cap-center) - var(--lune-track-end-inset) - var(--lune-thumb-radius));
++      else: calc(-1 * var(--lune-thumb-radius)));
++  padding: 10px 0;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] :is(
++    [pseudo="-webkit-media-controls-current-time-display"],
++    [pseudo="-webkit-media-controls-time-remaining-display"]) {
++  display: if(style(--lune-clockless-track: 1): none; else: block);
++  flex: 0 0 auto;
++  box-sizing: content-box;
++  height: auto;
++  min-inline-size: 0;
++  margin: 0;
++  padding: 0;
++  padding-inline-start: var(--lune-clock-padding);
++  font-family: system-ui, sans-serif;
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++  line-height: 1;
++  color: white;
++  opacity: 1;
++  text-shadow: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] [pseudo="-webkit-media-controls-current-time-display"] {
++  text-align: right;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass {
++  --lune-elapsed-digits: attr(data-lune-clock-width type(<number>), 3.5);
++}
++
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] [pseudo="-webkit-media-controls-current-time-display"] {
++  min-inline-size: var(--lune-elapsed-width);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] [pseudo="-webkit-media-controls-time-remaining-display"] {
++  min-inline-size: var(--lune-remaining-width);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"] :is(
++    [pseudo="-webkit-media-controls-play-button"],
++    [pseudo="-internal-media-controls-overflow-button"]) {
++  box-sizing: border-box;
++  flex: 0 0 var(--lune-footer-control-height);
++  width: var(--lune-footer-control-height);
++  min-width: var(--lune-footer-control-height);
++  height: var(--lune-footer-control-height);
++  min-height: var(--lune-footer-control-height);
++  margin: 0;
++  padding: 0;
++  border: 0;
++  border-radius: 50%;
++  position: relative;
++  color: var(--lune-ink);
++  transition: transform var(--lune-glass-scale-release) ease-out,
++              opacity var(--lune-video-fade-duration, 0s) ease;
++  background-image: none;
++  background-color: var(--lune-glass);
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"] :is(
++    [pseudo="-webkit-media-controls-play-button"],
++    [pseudo="-internal-media-controls-overflow-button"]):enabled:hover {
++  background-color: var(--lune-glass-hover);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"] :is(
++    [pseudo="-webkit-media-controls-play-button"],
++    [pseudo="-internal-media-controls-overflow-button"]):enabled:active {
++  --lune-glass-fill-opacity: 1;
++  --lune-glass-fill-duration: var(--lune-glass-press-in);
++  transform: scale(var(--lune-glass-press-scale));
++  transition-duration: var(--lune-glass-press-in),
++                       var(--lune-video-fade-duration, 0s);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-internal-lune-media-previous-track"],
++    [pseudo="-internal-lune-media-skip-back"],
++    [pseudo="-internal-lune-media-skip-forward"],
++    [pseudo="-internal-lune-media-next-track"],
++    [pseudo="-internal-lune-media-exit-fullscreen"]) {
++  --lune-transport-size: var(--lune-footer-control-height);
++  --lune-transport-glyph-size: 18px;
++  appearance: none;
++  box-sizing: border-box;
++  position: relative;
++  flex: none;
++  width: var(--lune-transport-size);
++  height: var(--lune-transport-size);
++  padding: 0;
++  margin: 0;
++  border: 0;
++  border-radius: 50%;
++  background: var(--lune-glass);
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++  transition: transform var(--lune-glass-scale-release) ease-out,
++              opacity var(--lune-video-fade-duration, 0s) ease;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.audio-only) [pseudo="-internal-lune-media-transport"] input:not([pseudo="-webkit-media-controls-overlay-play-button"]) {
++  --lune-transport-size: 40px;
++  --lune-transport-glyph-size: 20px;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-internal-lune-media-previous-track"],
++    [pseudo="-internal-lune-media-skip-back"],
++    [pseudo="-internal-lune-media-skip-forward"],
++    [pseudo="-internal-lune-media-next-track"],
++    [pseudo="-internal-lune-media-exit-fullscreen"]):enabled:hover {
++  background-color: var(--lune-glass-hover);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-internal-lune-media-previous-track"],
++    [pseudo="-internal-lune-media-skip-back"],
++    [pseudo="-internal-lune-media-skip-forward"],
++    [pseudo="-internal-lune-media-next-track"],
++    [pseudo="-internal-lune-media-exit-fullscreen"]):enabled:active {
++  --lune-glass-fill-opacity: 1;
++  --lune-glass-fill-duration: var(--lune-glass-press-in);
++  transform: scale(var(--lune-glass-press-scale));
++  transition-duration: var(--lune-glass-press-in),
++                       var(--lune-video-fade-duration, 0s);
++}
++
++[pseudo="-internal-lune-media-transport"] input:disabled {
++  opacity: .4;
++}
++
++[pseudo="-internal-lune-media-transport"] > [pseudo="-internal-lune-media-glass-press-fill"] {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group {
++  --lune-glass-slot-count: attr(data-lune-glass-slots type(<number>), 1);
++  position: relative;
++  isolation: isolate;
++  border-radius: calc(var(--lune-footer-control-height) / 2);
++  background-color: var(--lune-glass);
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++  transition: transform var(--lune-glass-scale-release) ease-out,
++              opacity var(--lune-video-fade-duration, 0s) ease;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group > [pseudo="-internal-lune-media-glass-press-fill"] {
++  display: block;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group[pseudo] > :is(input, input:enabled:hover, input:enabled:active) {
++  --lune-glass-fill-opacity: 0;
++  background: none;
++  backdrop-filter: none;
++  box-shadow: none;
++  transform: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group[data-lune-glass-slots="1"]:has(> input:enabled:hover) {
++  background-color: var(--lune-glass-hover);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group:not([data-lune-glass-slots="1"]) > input:enabled:hover {
++  /* Scale the AppKit toolbar's 30pt inset on a 36pt slot to this pill. */
++  --lune-audio-transport-inset-size: calc(var(--lune-footer-control-height) * 5 / 6);
++  background: radial-gradient(circle closest-side,
++      var(--lune-inset-hover) calc(100% - .5px), transparent)
++      center / var(--lune-audio-transport-inset-size)
++      var(--lune-audio-transport-inset-size) no-repeat;
++}
++
++video::-webkit-media-controls.lune-inline-glass div[pseudo="-internal-lune-media-presentation-controls"] {
++  display: flex;
++  position: absolute;
++  top: 12px;
++  left: 12px;
++  z-index: 1;
++}
++
++:is(video:fullscreen, :fullscreen video)::-webkit-media-controls.lune-inline-glass div[pseudo="-internal-lune-media-presentation-controls"] {
++  display: none;
++}
++
++video::-webkit-media-controls.lune-inline-glass div[pseudo="-internal-lune-media-presentation-controls"] > input {
++  --lune-transport-glyph-size: 20px;
++  appearance: none;
++  position: relative;
++  box-sizing: border-box;
++  flex: 0 0 var(--lune-footer-control-height);
++  width: var(--lune-footer-control-height);
++  min-width: var(--lune-footer-control-height);
++  height: var(--lune-footer-control-height);
++  margin: 0;
++  padding: 0;
++  border: 0;
++  border-radius: 50%;
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-presentation-controls"] > [pseudo="-webkit-media-controls-fullscreen-button"] {
++  --lune-transport-glyph: var(--lune-inline-enter-fullscreen);
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-presentation-controls"] > [pseudo="-internal-media-controls-picture-in-picture-button"] {
++  --lune-transport-glyph: var(--lune-inline-enter-pip);
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-presentation-controls"] > [pseudo="-internal-media-controls-picture-in-picture-button"].on {
++  --lune-transport-glyph: var(--lune-inline-exit-pip);
++}
++
++[pseudo="-internal-lune-media-transport-glyph"] {
++  display: var(--lune-symbol-display, none);
++  position: absolute;
++  inset: 0;
++  background: var(--lune-ink);
++  mask: var(--lune-transport-glyph) var(--lune-transport-glyph-position, center) / var(--lune-transport-glyph-size) no-repeat;
++  pointer-events: none;
++}
++
++[pseudo="-internal-lune-media-previous-track"] {
++  --lune-transport-glyph: var(--lune-inline-previous-track);
++}
++
++[pseudo="-internal-lune-media-next-track"] {
++  --lune-transport-glyph: var(--lune-inline-next-track);
++}
++
++[pseudo="-internal-lune-media-skip-back"] {
++  --lune-transport-glyph: var(--lune-inline-skip-back);
++}
++
++[pseudo="-internal-lune-media-skip-forward"] {
++  --lune-transport-glyph: var(--lune-inline-skip-forward);
++}
++
++:is([pseudo="-internal-lune-media-skip-back"], [pseudo="-internal-lune-media-skip-forward"]) {
++  --lune-transport-glyph-position: calc(50% + .5px) calc(50% - 1px);
++}
++
++video::-webkit-media-controls.lune-inline-glass input[pseudo="-internal-lune-media-exit-fullscreen"] {
++  --lune-transport-size: 28px;
++  --lune-transport-glyph: var(--lune-inline-exit-fullscreen);
++  --lune-transport-glyph-size: 20px;
++  display: none;
++}
++
++video:fullscreen::-webkit-media-controls.lune-inline-glass input[pseudo="-internal-lune-media-exit-fullscreen"] {
++  display: block;
++  position: absolute;
++  z-index: 2;
++  top: 12px;
++  left: 12px;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input::-internal-media-controls-button-hover-background {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass div[pseudo="-webkit-media-controls-volume-control-container"] {
++  flex: 0 0 auto;
++  height: var(--lune-footer-control-height);
++  /* Speaker and rail widths plus the difference between the cap radii. */
++  --lune-volume-expanded-width: calc(var(--lune-footer-control-height) * 1.5 +
++      var(--lune-volume-rail-width) - 2px);
++  --lune-glass-slot-count: calc(var(--lune-volume-expanded-width) /
++      var(--lune-footer-control-height));
++  min-width: var(--lune-volume-expanded-width);
++  isolation: isolate;
++  overflow: hidden;
++  border-radius: calc(var(--lune-footer-control-height) / 2);
++  background-color: var(--lune-glass);
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++  transition: min-width var(--lune-motion) ease-in-out,
++              transform var(--lune-glass-scale-release) ease-out,
++              opacity var(--lune-video-fade-duration, 0s) ease;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass .lune-inline-glass-group:has(> input:enabled:active),
++:is(audio, video)::-webkit-media-controls.lune-inline-glass div[pseudo="-webkit-media-controls-volume-control-container"]:has(input[pseudo="-webkit-media-controls-mute-button"]:enabled:active) {
++  --lune-glass-fill-opacity: 1;
++  --lune-glass-fill-duration: var(--lune-glass-press-in);
++  /* Cap added width at the growth of one button even on wider pills. */
++  transform: scale(calc(1 + (var(--lune-glass-press-scale) - 1) /
++      var(--lune-glass-slot-count)));
++  transition-duration: var(--lune-motion), var(--lune-glass-press-in),
++                       var(--lune-video-fade-duration, 0s);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass :is(
++    .lune-inline-glass-group,
++    [pseudo="-internal-lune-media-controls-play-track"],
++    [pseudo="-webkit-media-controls-volume-control-container"],
++    [pseudo="-internal-media-controls-overflow-button"],
++    [pseudo="-internal-lune-media-previous-track"],
++    [pseudo="-internal-lune-media-skip-back"],
++    [pseudo="-internal-lune-media-skip-forward"],
++    [pseudo="-internal-lune-media-next-track"],
++    [pseudo="-internal-lune-media-exit-fullscreen"]),
++:is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-panel"] [pseudo="-webkit-media-controls-play-button"],
++video::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-overlay-play-button"] {
++  backdrop-filter: var(--lune-control-blur);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass div[pseudo="-webkit-media-controls-volume-control-container"]:is(.closed, :not(:hover, :has(input[pseudo="-webkit-media-controls-volume-slider"]:active, input:focus-visible))) {
++  --lune-glass-slot-count: 1;
++  min-width: var(--lune-footer-control-height);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-mute-only [pseudo="-webkit-media-controls-volume-control-container"] {
++  --lune-glass-slot-count: 1;
++  min-width: var(--lune-footer-control-height);
++  /* Disqualification on resize closes the slider in the same layout. */
++  transition: transform var(--lune-glass-scale-release) ease-out,
++              opacity var(--lune-video-fade-duration, 0s) ease;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-mute-only [pseudo="-webkit-media-controls-volume-control-container"]:has(input:enabled:active) {
++  transition-duration: var(--lune-glass-press-in), var(--lune-video-fade-duration, 0s);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-mute-only [pseudo="-webkit-media-controls-volume-control-container"]:has(input:enabled:hover) {
++  background-color: var(--lune-glass-hover);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass div[pseudo="-webkit-media-controls-volume-control-hover-background"] {
++  display: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass:not(.lune-inline-mute-only) div[pseudo="-webkit-media-controls-volume-control-container"]:has(input[pseudo="-webkit-media-controls-mute-button"]:enabled:hover) > div[pseudo="-webkit-media-controls-volume-control-hover-background"] {
++  display: block;
++  pointer-events: none;
++  inset: 3px 3px auto auto;
++  width: 24px;
++  height: 24px;
++  border-radius: 50%;
++  background: var(--lune-inset-hover);
++  opacity: 1;
++  transition: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-mute-button"] {
++  flex: 0 0 var(--lune-footer-control-height);
++  width: var(--lune-footer-control-height);
++  min-width: var(--lune-footer-control-height);
++  height: var(--lune-footer-control-height);
++  min-height: var(--lune-footer-control-height);
++  margin: 0;
++  padding: 0;
++  background: var(--lune-ink);
++  mask: var(--lune-inline-audio, url(ic_volume_up_white.svg)) center / 20px no-repeat;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-mute-button"].muted {
++  mask-image: var(--lune-inline-muted, url(ic_volume_off_white.svg));
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-volume-slider"] {
++  flex: 0 0 auto;
++  width: var(--lune-volume-rail-width);
++  margin: 0;
++  padding: 13px 0;
++  transition: width var(--lune-motion) ease-in-out;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-volume-slider"].closed,
++:is(audio, video)::-webkit-media-controls.lune-inline-glass div[pseudo="-webkit-media-controls-volume-control-container"]:not(:hover, :has(input[pseudo="-webkit-media-controls-volume-slider"]:active, input:focus-visible)) input[pseudo="-webkit-media-controls-volume-slider"] {
++  width: 0;
++  visibility: hidden;
++  opacity: 0;
++}
++
++video::-webkit-media-controls.lune-inline-glass:not(.state-buffering, .state-loading-metadata-playing) [pseudo="-internal-media-controls-loading-panel"] {
++  visibility: hidden;
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-webkit-media-controls-overlay-play-button"] {
++  --lune-play-diameter: 72px;
++  --lune-play-glyph: 46px;
++  overflow: visible;
++  color: var(--lune-ink);
++  z-index: 1;
++  margin: 0;
++  padding: 0;
++  border-radius: 50%;
++  transform: translate(-50%, -50%);
++  transition: opacity var(--lune-video-fade-duration) ease,
++              transform var(--lune-glass-scale-release) ease-out;
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-transport"] input[pseudo="-webkit-media-controls-overlay-play-button"] {
++  position: relative;
++  inset: auto;
++  flex: none;
++  transform: none;
++}
++
++video::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-transport"] input[pseudo="-webkit-media-controls-overlay-play-button"]:enabled:active {
++  /* Scale the host so the circle stays within its input's paint bounds. */
++  transform: scale(var(--lune-glass-press-scale));
++  transition-duration: var(--lune-video-fade-duration), var(--lune-glass-press-in);
++}
++
++video::-webkit-media-controls.lune-inline-glass.lune-inline-compact [pseudo="-webkit-media-controls-overlay-play-button"] {
++  --lune-play-diameter: 40px;
++  --lune-play-glyph: 35px;
++}
++
++video::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-overlay-play-button"]::-internal-media-controls-overlay-play-button-internal {
++  box-sizing: border-box;
++  width: var(--lune-play-diameter);
++  height: var(--lune-play-diameter);
++  background-color: var(--lune-glass);
++  position: relative;
++  background-image: none;
++  box-shadow: inset 0 0 0 1px var(--lune-glass-rim);
++}
++
++video::-webkit-media-controls.lune-inline-glass :is(
++    input[pseudo="-webkit-media-controls-overlay-play-button"]:enabled:hover,
++    input[pseudo="-webkit-media-controls-overlay-play-button"]:focus-visible)::-internal-media-controls-overlay-play-button-internal {
++  background-color: var(--lune-glass-hover);
++}
++
++video::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-overlay-play-button"]:enabled:active::-internal-media-controls-overlay-play-button-internal {
++  --lune-glass-fill-opacity: 1;
++  --lune-glass-fill-duration: var(--lune-glass-press-in);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass.lune-inline-reduced-motion {
++  --lune-motion: 0s;
++  --lune-glass-press-scale: 1;
++  --lune-glass-press-in: 0s;
++  --lune-glass-scale-release: 0s;
++  --lune-glass-glow-release: 0s;
++}
++
++[pseudo="-internal-lune-media-glass-press-fill"] {
++  display: var(--lune-symbol-display, none);
++  position: absolute;
++  inset: 1px;
++  border-radius: inherit;
++  background-color: var(--lune-glass-pressed);
++  opacity: var(--lune-glass-fill-opacity);
++  transition: opacity var(--lune-glass-fill-duration) ease-out;
++  pointer-events: none;
++}
++
++[pseudo="-internal-lune-media-play-glyph"],
++[pseudo="-internal-lune-media-pause-glyph"],
++[pseudo="-internal-lune-media-more-glyph"] {
++  display: var(--lune-symbol-display, none);
++  position: absolute;
++  inset: 0;
++  background: var(--lune-ink);
++  mask-position: center;
++  mask-repeat: no-repeat;
++  mask-size: var(--lune-play-glyph, 23px);
++  pointer-events: none;
++}
++
++[pseudo="-internal-lune-media-play-glyph"],
++[pseudo="-internal-lune-media-pause-glyph"] {
++  transform: scale(0);
++  transition: transform var(--lune-motion) ease-in-out;
++}
++
++[pseudo="-internal-lune-media-play-glyph"] {
++  mask-image: var(--lune-inline-play, url(ic_play_arrow_white.svg));
++}
++
++[pseudo="-internal-lune-media-pause-glyph"] {
++  mask-image: var(--lune-inline-pause, url(ic_pause_white.svg));
++}
++
++[pseudo="-internal-lune-media-more-glyph"] {
++  mask-image: var(--lune-inline-more, url(ic_menu_white.svg));
++  mask-size: 19px;
++}
++
++:is([pseudo="-webkit-media-controls-overlay-play-button"],
++    [pseudo="-webkit-media-controls-play-button"]) {
++  --lune-play-scale: 0;
++  --lune-pause-scale: 1;
++  --lune-play-delay: 0s;
++  --lune-pause-delay: var(--lune-motion);
++}
++
++:is([pseudo="-webkit-media-controls-overlay-play-button"].lune-inline-paused,
++    [pseudo="-webkit-media-controls-play-button"].pause) {
++  --lune-play-scale: 1;
++  --lune-pause-scale: 0;
++  --lune-play-delay: var(--lune-motion);
++  --lune-pause-delay: 0s;
++}
++
++[pseudo="-internal-lune-media-play-glyph"] {
++  transform: scale(var(--lune-play-scale, 0));
++  transition-delay: var(--lune-play-delay, 0s);
++}
++
++[pseudo="-internal-lune-media-pause-glyph"] {
++  transform: scale(var(--lune-pause-scale, 0));
++  transition-delay: var(--lune-pause-delay, 0s);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"])::-internal-media-controls-segmented-track {
++  background: color-mix(in srgb, var(--lune-track-ink) 28%, transparent);
++  box-shadow: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"])::-internal-media-controls-segmented-track {
++  transform: scaleY(.75);
++  transition: transform var(--lune-motion) ease-in-out;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-timeline"]::-internal-media-controls-segmented-track {
++  background: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-timeline"]::-internal-track-segment-background {
++  inset-inline: var(--lune-thumb-radius);
++  width: auto;
++  border-radius: inherit;
++  background: color-mix(in srgb, var(--lune-track-ink) 28%, transparent);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-timeline"]::-internal-track-segment-highlight-before,
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-volume-slider"]::-internal-track-segment-highlight-after {
++  background: var(--lune-track-ink);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input[pseudo="-webkit-media-controls-timeline"]::-internal-track-segment-highlight-after {
++  background: transparent;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"]):is(:hover, :focus-visible, :active)::-internal-media-controls-segmented-track {
++  transform: scaleY(1);
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"])::-webkit-slider-thumb {
++  background: var(--lune-track-ink);
++  box-shadow: none;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"])::-webkit-slider-thumb {
++  opacity: 1;
++  transform: scale(0);
++  transition: transform var(--lune-motion) ease-in-out;
++}
++
++:is(audio, video)::-webkit-media-controls.lune-inline-glass input:is(
++    [pseudo="-webkit-media-controls-timeline"],
++    [pseudo="-webkit-media-controls-volume-slider"]):is(:hover, :focus-visible, :active)::-webkit-slider-thumb {
++  transform: scale(1);
++}
++
++@media ua-forced-colors {
++  :is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] {
++    border: 1px solid CanvasText;
++    background-color: Canvas;
++  }
++
++  :is(audio, video)::-webkit-media-controls.lune-inline-glass [pseudo="-internal-lune-media-controls-play-track"] :is(
++      [pseudo="-webkit-media-controls-current-time-display"],
++      [pseudo="-webkit-media-controls-time-remaining-display"]) {
++    color: CanvasText;
++  }
++}
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -271,6 +271,7 @@
+ #include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+ #include "third_party/blink/public/common/context_menu_data/context_menu_data.h"
++#include "third_party/blink/public/common/context_menu_data/media_menu_flags.h"
+ #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/loader/network_utils.h"
+@@ -280,6 +281,7 @@
+ #include "third_party/blink/public/mojom/frame/frame.mojom.h"
+ #include "third_party/blink/public/mojom/frame/media_player_action.mojom.h"
+ #include "third_party/blink/public/public_buildflags.h"
++#include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "third_party/metrics_proto/omnibox_input_type.pb.h"
+ #include "third_party/omnibox_proto/chrome_aim_entry_point.pb.h"
+ #include "ui/accessibility/accessibility_features.h"
+@@ -1339,6 +1341,15 @@
+ }
+ 
+ void RenderViewContextMenu::InitMenu() {
++  if (params_.media_flags & blink::kMediaControlsMenu) {
++    if (IsCommandIdEnabled(IDC_CONTENT_CONTEXT_LOOP)) {
++      menu_model_.AddCheckItemWithStringId(IDC_CONTENT_CONTEXT_LOOP,
++                                          IDS_CONTENT_CONTEXT_LOOP);
++    }
++    AppendCustomItems();
++    return;
++  }
++
+   RenderViewContextMenuBase::InitMenu();
+ 
+   MaybeAppendGlicSmartSuggestionItem();
+@@ -2486,10 +2497,18 @@
+ void RenderViewContextMenu::AppendAudioItems() {
+   AppendMediaItems();
+   menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
++  const bool media_menu =
++      params_.media_flags & blink::kMediaElementMenuHasCustomActions;
++  if (media_menu && IsCommandIdEnabled(IDC_CONTENT_CONTEXT_SAVEAVAS)) {
++    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
++                                    IDS_MEDIA_OVERFLOW_MENU_DOWNLOAD);
++  }
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_OPENAVNEWTAB,
+                                   IDS_CONTENT_CONTEXT_OPENAUDIONEWTAB);
+-  menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
+-                                  IDS_CONTENT_CONTEXT_SAVEAUDIOAS);
++  if (!media_menu) {
++    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
++                                    IDS_CONTENT_CONTEXT_SAVEAUDIOAS);
++  }
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_COPYAVLOCATION,
+                                   IDS_CONTENT_CONTEXT_COPYAUDIOLOCATION);
+   AppendMediaRouterItem();
+@@ -2506,7 +2525,10 @@
+   const bool use_submenu =
+       base::FeatureList::IsEnabled(features::kMenuSimplification);
+ 
+-  if (use_submenu) {
++  const bool media_menu =
++      params_.media_flags & blink::kMediaElementMenuHasCustomActions;
++
++  if (use_submenu && !media_menu) {
+     menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_PICTUREINPICTURE,
+                                     IDS_CONTENT_CONTEXT_PICTUREINPICTURE);
+ 
+@@ -2524,6 +2546,10 @@
+ 
+   AppendMediaItems();
+   menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
++  if (media_menu && IsCommandIdEnabled(IDC_CONTENT_CONTEXT_SAVEAVAS)) {
++    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
++                                    IDS_MEDIA_OVERFLOW_MENU_DOWNLOAD);
++  }
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_OPENAVNEWTAB,
+                                   IDS_CONTENT_CONTEXT_OPENVIDEONEWTAB);
+ 
+@@ -2537,7 +2563,7 @@
+                                       IDS_CONTENT_CONTEXT_SAVEVIDEOFRAMEAS);
+   }
+ 
+-  if (!use_submenu) {
++  if (!use_submenu && !media_menu) {
+     menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
+                                     IDS_CONTENT_CONTEXT_SAVEVIDEOAS);
+   }
+@@ -2547,7 +2573,7 @@
+                                       IDS_CONTENT_CONTEXT_COPYVIDEOFRAME);
+   }
+ 
+-  if (use_submenu) {
++  if (use_submenu && !media_menu) {
+     menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
+                                     IDS_CONTENT_CONTEXT_SAVEVIDEOAS);
+   }
+@@ -2556,8 +2582,12 @@
+                                   IDS_CONTENT_CONTEXT_COPYVIDEOLOCATION);
+ 
+   if (!use_submenu) {
+-    menu_model_.AddCheckItemWithStringId(IDC_CONTENT_CONTEXT_PICTUREINPICTURE,
+-                                         IDS_CONTENT_CONTEXT_PICTUREINPICTURE);
++    if (!media_menu) {
++      menu_model_.AddCheckItemWithStringId(IDC_CONTENT_CONTEXT_PICTUREINPICTURE,
++                                           IDS_CONTENT_CONTEXT_PICTUREINPICTURE);
++    }
++    AppendMediaRouterItem();
++  } else if (media_menu) {
+     AppendMediaRouterItem();
+   }
+ 
+@@ -2612,10 +2642,26 @@
+ }
+ 
+ void RenderViewContextMenu::AppendMediaItems() {
++  const bool media_menu =
++      params_.media_flags & blink::kMediaElementMenuHasCustomActions;
++  if (media_menu) {
++    AppendCustomItem(blink::kMediaMenuPlayPause);
++  }
+   menu_model_.AddCheckItemWithStringId(IDC_CONTENT_CONTEXT_LOOP,
+                                        IDS_CONTENT_CONTEXT_LOOP);
++  if (media_menu) {
++    AppendCustomItem(blink::kMediaMenuPlaybackSpeed);
++  }
+   menu_model_.AddCheckItemWithStringId(IDC_CONTENT_CONTEXT_CONTROLS,
+                                        IDS_CONTENT_CONTEXT_CONTROLS);
++  if (media_menu && !source_web_contents_->IsFullscreen()) {
++    AppendCustomItem(blink::kMediaMenuFullscreen);
++    if (IsCommandIdEnabled(IDC_CONTENT_CONTEXT_PICTUREINPICTURE)) {
++      menu_model_.AddItem(
++          IDC_CONTENT_CONTEXT_PICTUREINPICTURE,
++          GetLabelForCommandId(IDC_CONTENT_CONTEXT_PICTUREINPICTURE));
++    }
++  }
+ }
+ 
+ void RenderViewContextMenu::AppendPluginItems() {
+@@ -3868,9 +3914,16 @@
+ 
+ std::u16string RenderViewContextMenu::GetLabelForCommandId(
+     int command_id) const {
+-  if (command_id == IDC_CONTENT_CONTEXT_PICTUREINPICTURE &&
+-      base::FeatureList::IsEnabled(features::kMenuSimplification)) {
+-    return l10n_util::GetStringUTF16(IDS_CONTENT_CONTEXT_PICTUREINPICTURE);
++  if (command_id == IDC_CONTENT_CONTEXT_PICTUREINPICTURE) {
++    if (params_.media_flags & blink::kMediaElementMenuHasCustomActions) {
++      return l10n_util::GetStringUTF16(
++          IsCommandIdChecked(command_id)
++              ? IDS_COMMAND_BAR_EXIT_PICTURE_IN_PICTURE
++              : IDS_COMMAND_BAR_ENTER_PICTURE_IN_PICTURE);
++    }
++    if (base::FeatureList::IsEnabled(features::kMenuSimplification)) {
++      return l10n_util::GetStringUTF16(IDS_CONTENT_CONTEXT_PICTUREINPICTURE);
++    }
+   }
+   return RenderViewContextMenuBase::GetLabelForCommandId(command_id);
+ }
+--- a/third_party/blink/renderer/core/page/context_menu_controller.cc
++++ b/third_party/blink/renderer/core/page/context_menu_controller.cc
+@@ -35,12 +35,16 @@
+ #include "base/feature_list.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/metrics/histogram_functions.h"
++#include "build/build_config.h"
+ #include "components/shared_highlighting/core/common/shared_highlighting_features.h"
+ #include "third_party/blink/public/common/context_menu_data/context_menu_data.h"
++#include "third_party/blink/public/common/context_menu_data/media_menu_flags.h"
+ #include "third_party/blink/public/common/context_menu_data/edit_flags.h"
++#include "third_party/blink/public/common/context_menu_data/menu_item_info.h"
+ #include "third_party/blink/public/common/dom/dom_node_id.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/mojom/context_menu/context_menu.mojom-blink.h"
++#include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "third_party/blink/public/web/web_local_frame_client.h"
+ #include "third_party/blink/public/web/web_plugin.h"
+ #include "third_party/blink/public/web/web_text_check_client.h"
+@@ -66,6 +70,7 @@
+ #include "third_party/blink/renderer/core/fragment_directive/text_fragment_handler.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
+ #include "third_party/blink/renderer/core/frame/picture_in_picture_controller.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/visual_viewport.h"
+@@ -84,7 +89,9 @@
+ #include "third_party/blink/renderer/core/html/html_plugin_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_audio_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_media_element.h"
++#include "third_party/blink/renderer/core/html/media/html_media_element_controls_list.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
++#include "third_party/blink/renderer/core/html/media/media_playback_speed_menu.h"
+ #include "third_party/blink/renderer/core/html_names.h"
+ #include "third_party/blink/renderer/core/input/context_menu_allowed_scope.h"
+ #include "third_party/blink/renderer/core/input/event_handler.h"
+@@ -100,6 +107,7 @@
+ #include "third_party/blink/renderer/platform/bindings/script_regexp.h"
+ #include "third_party/blink/renderer/platform/exported/wrapped_resource_response.h"
+ #include "third_party/blink/renderer/platform/graphics/dom_node_id.h"
++#include "third_party/blink/renderer/platform/text/platform_locale.h"
+ #include "third_party/blink/renderer/platform/wtf/text/character_visitor.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+ #include "ui/base/mojom/menu_source_type.mojom-blink.h"
+@@ -199,6 +207,77 @@
+   data.link_text = anchor->innerText().Utf8();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++class MediaElementContextMenuProvider final : public ContextMenuProvider {
++ public:
++  explicit MediaElementContextMenuProvider(HTMLMediaElement& media)
++      : media_(&media), should_play_(media.paused()) {}
++
++  std::vector<MenuItemInfo> PopulateContextMenu() override {
++    std::vector<MenuItemInfo> items;
++    if (media_->error()) {
++      return items;
++    }
++    items.push_back(MakeMediaMenuItem(
++        kMediaMenuPlayPause, media_->GetLocale().QueryString(
++                                 should_play_ ? IDS_MEDIA_OVERFLOW_MENU_PLAY
++                                              : IDS_MEDIA_OVERFLOW_MENU_PAUSE)));
++    if (CanShowMediaPlaybackSpeed(*media_)) {
++      items.push_back(MakeMediaPlaybackSpeedMenu(*media_));
++    }
++    if (CanEnterFullscreen()) {
++      items.push_back(MakeMediaMenuItem(
++          kMediaMenuFullscreen,
++          media_->GetLocale().QueryString(
++              IDS_MEDIA_OVERFLOW_MENU_ENTER_FULLSCREEN)));
++    }
++    return items;
++  }
++
++  bool KeepMenuOpenAfterSelection(unsigned action) const override {
++    return IsMediaPlaybackSpeedCommand(action);
++  }
++
++  void ContextMenuItemSelected(unsigned action) override {
++    if (!media_->isConnected() || media_->error()) {
++      return;
++    }
++    LocalFrame* frame = media_->GetDocument().GetFrame();
++    if (action == kMediaMenuPlayPause && media_->paused() == should_play_) {
++      LocalFrame::NotifyUserActivation(
++          frame, mojom::blink::UserActivationNotificationType::kInteraction);
++      media_->TogglePlayState();
++    } else if (action == kMediaMenuFullscreen && CanEnterFullscreen()) {
++      LocalFrame::NotifyUserActivation(
++          frame, mojom::blink::UserActivationNotificationType::kInteraction);
++      Fullscreen::RequestFullscreen(*media_);
++    } else if (IsMediaPlaybackSpeedCommand(action) &&
++               CanShowMediaPlaybackSpeed(*media_)) {
++      SetMediaPlaybackSpeed(*media_, action);
++    }
++  }
++
++  void ContextMenuCleared() override {}
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(media_);
++    ContextMenuProvider::Trace(visitor);
++  }
++
++ private:
++  bool CanEnterFullscreen() const {
++    return IsA<HTMLVideoElement>(*media_) && media_->HasVideo() &&
++           !Fullscreen::FullscreenElementFrom(media_->GetDocument()) &&
++           (!media_->ControlsListInternal()->ShouldHideFullscreen() ||
++            media_->UserWantsControlsVisible()) &&
++           Fullscreen::FullscreenEnabled(media_->GetDocument());
++  }
++
++  Member<HTMLMediaElement> media_;
++  const bool should_play_;
++};
++#endif
++
+ }  // namespace
+ 
+ ContextMenuController::ContextMenuController(Page* page) : page_(page) {}
+@@ -232,6 +311,9 @@
+ 
+ void ContextMenuController::HandleContextMenuEvent(MouseEvent* mouse_event) {
+   DCHECK(mouse_event->type() == event_type_names::kContextmenu);
++  if (menu_provider_) {
++    ClearContextMenu();
++  }
+   LocalFrame* frame =
+       mouse_event->RawTarget()->ToNode()->GetDocument().GetFrame();
+   PhysicalOffset location =
+@@ -257,8 +339,11 @@
+ void ContextMenuController::CustomContextMenuItemSelected(unsigned action) {
+   if (!menu_provider_)
+     return;
++  const bool keep_open = menu_provider_->KeepMenuOpenAfterSelection(action);
+   menu_provider_->ContextMenuItemSelected(action);
+-  ClearContextMenu();
++  if (!keep_open) {
++    ClearContextMenu();
++  }
+ }
+ 
+ Node* ContextMenuController::GetContextMenuNodeWithImageContents() {
+@@ -878,9 +963,24 @@
+   }
+   data.referrer_policy = selected_frame->DomWindow()->GetReferrerPolicy();
+ 
++#if BUILDFLAG(IS_MAC)
++  if (!menu_provider_ &&
++      (data.media_type == mojom::blink::ContextMenuDataMediaType::kAudio ||
++       data.media_type == mojom::blink::ContextMenuDataMediaType::kVideo)) {
++    if (auto* media = DynamicTo<HTMLMediaElement>(result.InnerNode())) {
++      menu_provider_ = MakeGarbageCollected<MediaElementContextMenuProvider>(
++          *media);
++      data.media_flags |= blink::kMediaElementMenuHasCustomActions;
++    }
++  }
++#endif
++
+   if (menu_provider_) {
+     // Filter out custom menu elements and add them into the data.
+     data.custom_items = menu_provider_->PopulateContextMenu();
++    if (menu_provider_->IsMediaControlsMenu()) {
++      data.media_flags |= blink::kMediaControlsMenu;
++    }
+   }
+ 
+   // TODO(crbug.com/369219144): Should this be DynamicTo<HTMLAnchorElementBase>?
+--- a/third_party/blink/renderer/core/page/context_menu_provider.h
++++ b/third_party/blink/renderer/core/page/context_menu_provider.h
+@@ -44,6 +44,10 @@
+   virtual ~ContextMenuProvider() = default;
+   virtual void Trace(Visitor* visitor) const {}
+ 
++  virtual bool IsMediaControlsMenu() const { return false; }
++  virtual bool KeepMenuOpenAfterSelection(unsigned action) const {
++    return false;
++  }
+   virtual std::vector<MenuItemInfo> PopulateContextMenu() = 0;
+   virtual void ContextMenuItemSelected(unsigned action) = 0;
+   virtual void ContextMenuCleared() = 0;
+--- a/third_party/blink/renderer/modules/media_controls/BUILD.gn
++++ b/third_party/blink/renderer/modules/media_controls/BUILD.gn
+@@ -103,8 +103,13 @@
+     "media_controls_text_track_manager.h",
+   ]
+ 
++  if (is_mac) {
++    sources += [ "media_controls_symbols_mac.mm" ]
++  }
++
+   deps = [
+     ":media_controls_resources",
++    "//third_party/blink/renderer/modules/mediasession",
+     "//services/service_manager/public/cpp",
+     "//third_party/blink/public/strings:strings_grit",
+     "//third_party/blink/renderer/modules/device_orientation",
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_input_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_input_element.cc
+@@ -152,6 +152,13 @@
+   overflow_menu_subtitle_ = nullptr;
+ }
+ 
++void MediaControlInputElement::ActivateOverflowMenuItem() {
++  if (overflow_element_ && !IsDisabled()) {
++    overflow_element_->DispatchSimulatedClick(
++        nullptr, SimulatedClickCreationScope::kFromUserAgent);
++  }
++}
++
+ bool MediaControlInputElement::OverflowElementIsWanted() {
+   return overflow_element_ && overflow_element_->IsWanted();
+ }
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_input_element.h
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_input_element.h
+@@ -24,6 +24,8 @@
+   HTMLElement* CreateOverflowElement(MediaControlInputElement*);
+ 
+   bool OverflowElementIsWanted();
++  String GetOverflowMenuString() const;
++  void ActivateOverflowMenuItem();
+ 
+   // Implements MediaControlElementBase.
+   void SetOverflowElementIsWanted(bool) final;
+@@ -85,10 +87,6 @@
+ 
+   bool IsMediaControlElement() const final;
+ 
+-  // Returns a string representation of the media control element. Used for
+-  // the overflow menu.
+-  String GetOverflowMenuString() const;
+-
+   // Returns a subtitle for the overflow menu text, or a null String if there
+   // should not be a subtitle.
+   virtual String GetOverflowMenuSubtitleString() const;
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_playback_speed_list_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_playback_speed_list_element.cc
+@@ -4,8 +4,6 @@
+ 
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_playback_speed_list_element.h"
+ 
+-#include <array>
+-
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_scroll_into_view_options.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_boolean_scrollintoviewoptions.h"
+@@ -19,6 +17,7 @@
+ #include "third_party/blink/renderer/core/html/forms/html_label_element.h"
+ #include "third_party/blink/renderer/core/html/html_span_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_media_element.h"
++#include "third_party/blink/renderer/core/html/media/media_playback_speed_menu.h"
+ #include "third_party/blink/renderer/core/input_type_names.h"
+ #include "third_party/blink/renderer/core/keywords.h"
+ #include "third_party/blink/renderer/modules/media_controls/media_controls_impl.h"
+@@ -30,23 +29,6 @@
+ 
+ namespace {
+ 
+-
+-struct PlaybackSpeed {
+-  const int display_name;
+-  const double playback_rate;
+-};
+-
+-constexpr auto kPlaybackSpeeds = std::to_array<PlaybackSpeed>({
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_0_25X_TITLE, 0.25},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_0_5X_TITLE, 0.5},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_0_75X_TITLE, 0.75},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_NORMAL_TITLE, 1.0},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_1_25X_TITLE, 1.25},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_1_5X_TITLE, 1.5},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_1_75X_TITLE, 1.75},
+-    {IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_2X_TITLE, 2.0},
+-});
+-
+ const QualifiedName& PlaybackRateAttrName() {
+   // Save the playback rate in an attribute.
+   DEFINE_STATIC_LOCAL(QualifiedName, playback_rate_attr,
+@@ -54,7 +36,7 @@
+   return playback_rate_attr;
+ }
+ 
+-}  // anonymous namespace
++}  // namespace
+ 
+ class MediaControlPlaybackSpeedListElement::RequestAnimationFrameCallback final
+     : public FrameCallback {
+@@ -129,8 +111,7 @@
+ }
+ 
+ Element* MediaControlPlaybackSpeedListElement::CreatePlaybackSpeedListItem(
+-    const int display_name,
+-    const double playback_rate) {
++    double playback_rate) {
+   auto* playback_speed_item =
+       MakeGarbageCollected<HTMLLabelElement>(GetDocument());
+   playback_speed_item->SetShadowPseudoId(
+@@ -156,7 +137,8 @@
+ 
+   // Set playback speed label into an aria-hidden span so that aria will not
+   // repeat the contents twice.
+-  auto playback_speed_label = GetLocale().QueryString(display_name);
++  auto playback_speed_label =
++      FormatMediaPlaybackSpeed(GetLocale(), playback_rate);
+   auto* playback_speed_label_span =
+       MakeGarbageCollected<HTMLSpanElement>(GetDocument());
+   playback_speed_label_span->setInnerText(playback_speed_label);
+@@ -195,13 +177,12 @@
+   checked_item_ = nullptr;
+ 
+   // Construct a menu for playback speeds.
+-  for (unsigned i = 0; i < std::size(kPlaybackSpeeds); i++) {
+-    auto& playback_speed = kPlaybackSpeeds[i];
+-    auto* playback_speed_item = CreatePlaybackSpeedListItem(
+-        playback_speed.display_name, playback_speed.playback_rate);
++  for (unsigned i = 0; i < std::size(kMediaPlaybackSpeeds); i++) {
++    auto* playback_speed_item =
++        CreatePlaybackSpeedListItem(kMediaPlaybackSpeeds[i]);
+     playback_speed_item->setAttribute(
+         html_names::kAriaSetsizeAttr,
+-        AtomicString::Number(std::size(kPlaybackSpeeds)));
++        AtomicString::Number(std::size(kMediaPlaybackSpeeds)));
+     playback_speed_item->setAttribute(html_names::kAriaPosinsetAttr,
+                                       AtomicString::Number(i + 1));
+     playback_speed_item->setAttribute(html_names::kRoleAttr,
+--- a/third_party/blink/renderer/modules/media_controls/media_controls_resource_loader.cc
++++ b/third_party/blink/renderer/modules/media_controls/media_controls_resource_loader.cc
+@@ -25,6 +25,10 @@
+ 
+ namespace blink {
+ 
++#if BUILDFLAG(IS_MAC)
++String InlineMediaControlSymbolCSS();
++#endif
++
+ MediaControlsResourceLoader::MediaControlsResourceLoader()
+     : UAStyleSheetLoader() {}
+ 
+@@ -80,7 +84,12 @@
+     return StrCat({GetMediaControlsCSS(), GetMediaControlsAndroidCSS(),
+                    GetMediaInterstitialsStyleSheet()});
+   }
++#if BUILDFLAG(IS_MAC)
++  return StrCat({GetMediaControlsCSS(), InlineMediaControlSymbolCSS(),
++                 GetMediaInterstitialsStyleSheet()});
++#else
+   return StrCat({GetMediaControlsCSS(), GetMediaInterstitialsStyleSheet()});
++#endif
+ }
+ 
+ void MediaControlsResourceLoader::InjectMediaControlsUAStyleSheet() {
+--- /dev/null
++++ b/third_party/blink/renderer/modules/media_controls/media_controls_symbols_mac.mm
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++
++#include "base/apple/foundation_util.h"
++#include "base/base64.h"
++#include "base/no_destructor.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
++
++namespace blink {
++
++namespace {
++
++String SymbolMask(NSString* symbol,
++                  CGFloat point_size,
++                  CGFloat canvas,
++                  CGFloat horizontal_offset,
++                  std::optional<double> variable_value = std::nullopt) {
++  @autoreleasepool {
++    NSImage* image =
++        variable_value
++            ? [NSImage imageWithSystemSymbolName:symbol
++                                   variableValue:*variable_value
++                         accessibilityDescription:nil]
++            : [NSImage imageWithSystemSymbolName:symbol
++                       accessibilityDescription:nil];
++    image = [image imageWithSymbolConfiguration:
++        [NSImageSymbolConfiguration configurationWithPointSize:point_size
++                                                        weight:NSFontWeightMedium]];
++    if (!image) {
++      return {};
++    }
++
++    constexpr int kScale = 2;
++    const int pixels = canvas * kScale;
++    NSBitmapImageRep* bitmap = [[NSBitmapImageRep alloc]
++        initWithBitmapDataPlanes:nullptr pixelsWide:pixels pixelsHigh:pixels
++        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
++        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
++    NSGraphicsContext* context =
++        [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
++    if (!context) {
++      return {};
++    }
++    NSSize size = image.size;
++    const CGFloat fit = std::min<CGFloat>(
++        kScale, (pixels - 2.0) / std::max(size.width, size.height));
++    size.width *= fit;
++    size.height *= fit;
++    [NSGraphicsContext saveGraphicsState];
++    NSGraphicsContext.currentContext = context;
++    const NSRect rect = NSMakeRect((pixels - size.width) / 2 +
++                                      horizontal_offset * kScale,
++                                  (pixels - size.height) / 2,
++                                  size.width, size.height);
++    [NSColor.clearColor setFill];
++    NSRectFillUsingOperation(NSMakeRect(0, 0, pixels, pixels),
++                            NSCompositingOperationCopy);
++    [image drawInRect:rect fromRect:NSZeroRect
++            operation:NSCompositingOperationSourceOver fraction:1];
++    [NSGraphicsContext restoreGraphicsState];
++
++    NSData* data = [bitmap representationUsingType:NSBitmapImageFileTypePNG
++                                         properties:@{}];
++    if (!data.length) {
++      return {};
++    }
++    const auto encoded = base::Base64Encode(base::apple::NSDataToSpan(data));
++    StringBuilder url;
++    url.Append("url(data:image/png;base64,");
++    url.Append(encoded.c_str());
++    url.Append(")");
++    return url.ReleaseString();
++  }
++}
++
++void AppendSymbol(StringBuilder& css,
++                  const char* property,
++                  NSString* symbol,
++                  CGFloat point_size,
++                  CGFloat canvas,
++                  CGFloat horizontal_offset) {
++  const String mask = SymbolMask(symbol, point_size, canvas, horizontal_offset);
++  if (!mask.empty()) {
++    css.Append(property);
++    css.Append(":");
++    css.Append(mask);
++    css.Append(";");
++  }
++}
++
++}  // namespace
++
++String InlineMediaSpeakerMask(int volume_percent) {
++  // Keep the masks shared and bounded during repeated volume drags.
++  static base::NoDestructor<std::array<String, 101>> masks;
++  String& mask = (*masks)[volume_percent];
++  if (mask.IsNull()) {
++    mask = SymbolMask(@"speaker.wave.3.fill", 16, 20, 0, volume_percent / 100.0);
++  }
++  return mask;
++}
++
++String InlineMediaControlSymbolCSS() {
++  StringBuilder css;
++  css.Append(":is(audio,video)::-webkit-media-controls.lune-inline-glass{");
++  AppendSymbol(css, "--lune-inline-play", @"play.fill", 33, 46, 1);
++  AppendSymbol(css, "--lune-inline-pause", @"pause.fill", 33, 46, 0);
++  AppendSymbol(css, "--lune-inline-muted", @"speaker.slash.fill", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-more", @"ellipsis", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-previous-track", @"backward.fill", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-next-track", @"forward.fill", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-skip-back", @"gobackward.10", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-skip-forward", @"goforward.10", 16, 20, 0);
++  AppendSymbol(css, "--lune-inline-enter-fullscreen",
++               @"arrow.up.left.and.arrow.down.right", 14, 20, 0);
++  AppendSymbol(css, "--lune-inline-exit-fullscreen",
++               @"arrow.down.right.and.arrow.up.left", 14, 20, 0);
++  AppendSymbol(css, "--lune-inline-enter-pip", @"pip.enter", 14, 20, 0);
++  AppendSymbol(css, "--lune-inline-exit-pip", @"pip.exit", 14, 20, 0);
++  css.Append("}");
++  return css.ReleaseString();
++}
++
++}  // namespace blink
+--- a/components/renderer_context_menu/context_menu_content_type.cc
++++ b/components/renderer_context_menu/context_menu_content_type.cc
+@@ -8,6 +8,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
+ #include "printing/buildflags/buildflags.h"
++#include "third_party/blink/public/common/context_menu_data/media_menu_flags.h"
+ #include "third_party/blink/public/mojom/context_menu/context_menu.mojom.h"
+ 
+ using blink::mojom::ContextMenuDataMediaType;
+@@ -32,7 +33,9 @@
+ bool ContextMenuContentType::SupportsGroup(int group) {
+   const bool has_selection = !params_.selection_text.empty();
+ 
+-  if (supports_custom_items_ && !params_.custom_items.empty()) {
++  if (supports_custom_items_ && !params_.custom_items.empty() &&
++      !(params_.media_flags &
++        blink::kMediaElementMenuHasCustomActions)) {
+     if (group == ITEM_GROUP_CUSTOM)
+       return true;
+ 
+@@ -69,7 +72,9 @@
+ 
+   switch (group) {
+     case ITEM_GROUP_CUSTOM:
+-      return supports_custom_items_ && !params_.custom_items.empty();
++      return supports_custom_items_ && !params_.custom_items.empty() &&
++             !(params_.media_flags &
++               blink::kMediaElementMenuHasCustomActions);
+ 
+     case ITEM_GROUP_PAGE: {
+       bool is_candidate =
+--- a/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm
++++ b/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm
+@@ -16,6 +16,8 @@
+ #include "chrome/browser/headless/headless_mode_util.h"
+ #import "components/remote_cocoa/app_shim/menu_controller_cocoa_delegate_impl.h"
+ #include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/context_menu_data/media_menu_flags.h"
++#import "ui/base/cocoa/helium_menu_choice_picker.h"
+ #include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/interaction/element_tracker_mac.h"
+ #include "ui/color/color_provider.h"
+@@ -24,6 +26,108 @@
+ #include "ui/views/interaction/element_tracker_views.h"
+ #include "ui/views/widget/widget.h"
+ 
++@interface LunePlaybackSpeedMenuButton : HeliumMenuChoiceButton
++- (instancetype)initWithItem:(NSMenuItem*)item labelInset:(CGFloat)labelInset;
++@end
++
++@implementation LunePlaybackSpeedMenuButton {
++  NSMenu* _choices;
++  NSMenuItem* _currentSpeed;
++  NSTextField* _label;
++  NSTextField* _value;
++  NSImageView* _arrows;
++  HeliumMenuChoicePicker* _picker;
++}
++
++- (instancetype)initWithItem:(NSMenuItem*)item labelInset:(CGFloat)labelInset {
++  self = [super initWithFrame:NSMakeRect(0, 0, 200, 24)];
++  if (!self) {
++    return nil;
++  }
++  _choices = item.submenu;
++  [_choices update];
++  for (NSMenuItem* choice in _choices.itemArray) {
++    if (choice.state == NSControlStateValueOn) {
++      _currentSpeed = choice;
++      break;
++    }
++  }
++  self.autoresizingMask = NSViewWidthSizable;
++  self.enabled = item.enabled;
++  self.bordered = NO;
++  self.title = @"";
++  self.target = self;
++  self.action = @selector(openChoices:);
++  self.accessibilityRole = NSAccessibilityPopUpButtonRole;
++  self.accessibilityLabel = item.title;
++  self.accessibilityValue = _currentSpeed.title;
++  _label = [NSTextField labelWithString:item.title];
++  _value = [NSTextField labelWithString:_currentSpeed.title ?: @"—"];
++  _arrows = [NSImageView
++      imageViewWithImage:ui::CreateMenuSymbol(@"chevron.up.chevron.down")];
++  _label.font = _value.font = [NSFont menuFontOfSize:0];
++  CGFloat contentWidth = _label.intrinsicContentSize.width +
++                         _value.intrinsicContentSize.width + labelInset + 52;
++  [self setFrameSize:NSMakeSize(MAX(NSWidth(self.frame), contentWidth), 24)];
++  for (NSView* view in @[ _label, _value, _arrows ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    view.accessibilityElement = NO;
++    [self addSubview:view];
++    [view.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active =
++        YES;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [_label.leadingAnchor constraintEqualToAnchor:self.leadingAnchor
++                                        constant:labelInset],
++    [_arrows.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
++                                          constant:-19],
++    [_arrows.widthAnchor constraintEqualToConstant:10],
++    [_arrows.heightAnchor constraintEqualToConstant:13],
++    [_value.trailingAnchor constraintEqualToAnchor:_arrows.leadingAnchor
++                                          constant:-4],
++    [_value.leadingAnchor
++        constraintGreaterThanOrEqualToAnchor:_label.trailingAnchor
++                                    constant:12]
++  ]];
++  return self;
++}
++
++- (void)openChoices:(id)sender {
++  if (!self.enabled || _picker || !_value.window) {
++    return;
++  }
++  _picker = [[HeliumMenuChoicePicker alloc] init];
++  self.choicePickerOpen = YES;
++  NSMenuItem* choice = [_picker trackChoices:_choices.itemArray
++                                     current:_currentSpeed
++                                   fromValue:_value];
++  _picker = nil;
++  self.choicePickerOpen = NO;
++  if (choice) {
++    [NSApp sendAction:choice.action to:choice.target from:choice];
++    _currentSpeed.state = NSControlStateValueOff;
++    _currentSpeed = choice;
++    _currentSpeed.state = NSControlStateValueOn;
++    _value.stringValue = choice.title;
++    self.accessibilityValue = choice.title;
++  }
++}
++
++@end
++
++@interface LuneMediaMenuController : MenuControllerCocoa
++@property(nonatomic, weak) LunePlaybackSpeedMenuButton* playbackSpeedRow;
++@end
++
++@implementation LuneMediaMenuController
++@synthesize playbackSpeedRow = _playbackSpeedRow;
++
++- (void)menu:(NSMenu*)menu willHighlightItem:(NSMenuItem*)item {
++  LunePlaybackSpeedMenuButton* row = self.playbackSpeedRow;
++  row.menuRowHighlighted = item.view == row;
++}
++@end
++
+ namespace {
+ 
+ // Retrieves an NSMenuItem which has the specified command_id. This function
+@@ -84,18 +188,64 @@
+ 
+   menu_controller_delegate_ = [[MenuControllerCocoaDelegateImpl alloc]
+       initWithParams:MenuControllerParamsForWidget(widget)];
+-  menu_controller_ =
+-      [[MenuControllerCocoa alloc] initWithModel:&menu_model_
+-                                   isContextMenu:YES
+-                                        delegate:menu_controller_delegate_];
++  LuneMediaMenuController* menu_controller =
++      [[LuneMediaMenuController alloc] initWithModel:&menu_model_
++                                       isContextMenu:YES
++                                            delegate:menu_controller_delegate_];
++  menu_controller_ = menu_controller;
++
++  NSMenu* menu = menu_controller_.menu;
++  const bool inline_media_menu = params_.media_flags & blink::kMediaControlsMenu;
++  NSMenuItem* speed_item = nil;
++  if (inline_media_menu ||
++      (params_.media_flags & blink::kMediaElementMenuHasCustomActions)) {
++    speed_item = GetMenuItemByID(
++        &menu_model_, menu,
++        ConvertToContentCustomCommandId(blink::kMediaMenuPlaybackSpeed));
++    if (speed_item.hasSubmenu) {
++      // AppKit reserves the state-mark gutter only when the menu shows
++      // a mark. Allowing a state column alone doesn't indent plain items.
++      bool has_visible_state = false;
++      for (size_t i = 0; i < menu_model_.GetItemCount(); ++i) {
++        const auto type = menu_model_.GetTypeAt(i);
++        if ((type == ui::MenuModel::TYPE_CHECK ||
++             type == ui::MenuModel::TYPE_RADIO) &&
++            menu_model_.IsVisibleAt(i) && menu_model_.IsItemCheckedAt(i)) {
++          has_visible_state = true;
++          break;
++        }
++      }
++      constexpr CGFloat kLabelInset = 16;
++      constexpr CGFloat kStateColumnWidth = 14;
++      const CGFloat labelInset =
++          kLabelInset +
++          (menu.showsStateColumn && has_visible_state ? kStateColumnWidth : 0);
++      LunePlaybackSpeedMenuButton* button =
++          [[LunePlaybackSpeedMenuButton alloc] initWithItem:speed_item
++                                                labelInset:labelInset];
++      speed_item.submenu = nil;
++      speed_item.view = button;
++      menu_controller.playbackSpeedRow = button;
++      speed_item.target = button;
++      speed_item.action = @selector(openChoices:);
++    }
++  }
+ 
+   NSPoint position =
+       NSMakePoint(params_.x, NSHeight(parent_view_.bounds) - params_.y);
++  if (inline_media_menu || speed_item) {
++    // Use the same tracking style as the toolbar menu so the inline picker
++    // can open its attached panel while the parent AppKit menu is tracking.
++    base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
++    base::mac::ScopedSendingEvent sending_event;
++    [menu popUpMenuPositioningItem:nil atLocation:position inView:parent_view_];
++    return;
++  }
+   position = [parent_view_ convertPoint:position toView:nil];
+   NSEvent* clickEvent = ui::EventForPositioningContextMenuRelativeToWindow(
+       position, [parent_view_ window]);
+ 
+-  ui::ShowContextMenu(menu_controller_.menu, clickEvent, parent_view_,
++  ui::ShowContextMenu(menu, clickEvent, parent_view_,
+                       /*allow_nested_tasks=*/true,
+                       views::ElementTrackerViews::GetContextForWidget(widget));
+ }
+--- /dev/null
++++ b/third_party/blink/public/common/context_menu_data/media_menu_flags.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_CONTEXT_MENU_DATA_MEDIA_MENU_FLAGS_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_CONTEXT_MENU_DATA_MEDIA_MENU_FLAGS_H_
++
++namespace blink {
++
++// Additional bits in ContextMenuData::media_flags describing built-in
++// media menu actions supplied by the renderer.
++inline constexpr int kMediaControlsMenu = 1 << 16;
++inline constexpr int kMediaElementMenuHasCustomActions = 1 << 17;
++
++// Fixed custom actions used to place renderer actions among browser commands.
++inline constexpr unsigned kMediaMenuPlayPause = 1;
++inline constexpr unsigned kMediaMenuFullscreen = 2;
++inline constexpr unsigned kMediaMenuFirstRate = 100;
++inline constexpr unsigned kMediaMenuPlaybackSpeed = 200;
++inline constexpr unsigned kMediaMenuDownloadSeparator = 201;
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_CONTEXT_MENU_DATA_MEDIA_MENU_FLAGS_H_
+--- a/components/renderer_context_menu/render_view_context_menu_base.h
++++ b/components/renderer_context_menu/render_view_context_menu_base.h
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/containers/span.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/observer_list.h"
+@@ -229,11 +230,12 @@
+ 
+   std::unique_ptr<ContextMenuContentType> content_type_;
+ 
+- private:
+   bool AppendCustomItems();
++  void AppendCustomItem(int action);
+ 
++ private:
+   void AddCustomItemsToMenu(
+-      const std::vector<blink::mojom::CustomContextMenuItemPtr>& items,
++      base::span<const blink::mojom::CustomContextMenuItemPtr> items,
+       size_t depth,
+       size_t* total_items,
+       std::vector<std::unique_ptr<ui::SimpleMenuModel>>* submenus,
+--- a/chrome/browser/renderer_context_menu/BUILD.gn
++++ b/chrome/browser/renderer_context_menu/BUILD.gn
+@@ -78,6 +78,7 @@
+   sources = [ "context_menu_content_type_factory.cc" ]
+ 
+   deps = [
++    "//third_party/blink/public/strings:strings_grit",
+     ":renderer_context_menu",
+     "//base",
+     "//base:i18n",
+--- a/components/renderer_context_menu/render_view_context_menu_base.cc
++++ b/components/renderer_context_menu/render_view_context_menu_base.cc
+@@ -82,7 +82,7 @@
+ }  // namespace
+ 
+ void RenderViewContextMenuBase::AddCustomItemsToMenu(
+-    const std::vector<blink::mojom::CustomContextMenuItemPtr>& items,
++    base::span<const blink::mojom::CustomContextMenuItemPtr> items,
+     size_t depth,
+     size_t* total_items,
+     std::vector<std::unique_ptr<ui::SimpleMenuModel>>* submenus,
+@@ -379,6 +379,18 @@
+   return total_items > 0;
+ }
+ 
++void RenderViewContextMenuBase::AppendCustomItem(int action) {
++  const base::span items(params_.custom_items);
++  for (size_t index = 0; index < items.size(); ++index) {
++    if (items[index]->action == action) {
++      size_t total_items = 0;
++      AddCustomItemsToMenu(items.subspan(index, size_t{1}), 0, &total_items,
++                           &custom_submenus_, this, &menu_model_);
++      return;
++    }
++  }
++}
++
+ bool RenderViewContextMenuBase::IsCommandIdKnown(
+     int id,
+     bool* enabled) const {
+--- /dev/null
++++ b/third_party/blink/renderer/core/html/media/media_playback_speed_menu.h
+@@ -0,0 +1,85 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_HTML_MEDIA_MEDIA_PLAYBACK_SPEED_MENU_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_HTML_MEDIA_MEDIA_PLAYBACK_SPEED_MENU_H_
++
++#include <array>
++
++#include "third_party/blink/public/common/context_menu_data/media_menu_flags.h"
++#include "third_party/blink/public/common/context_menu_data/menu_item_info.h"
++#include "third_party/blink/public/strings/grit/blink_strings.h"
++#include "third_party/blink/renderer/core/html/media/html_media_element.h"
++#include "third_party/blink/renderer/core/html/media/html_media_element_controls_list.h"
++#include "third_party/blink/renderer/platform/text/platform_locale.h"
++#include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++
++namespace blink {
++
++inline constexpr auto kMediaPlaybackSpeeds =
++    std::to_array<double>({0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0});
++
++inline String FormatMediaPlaybackSpeed(Locale& locale, double rate) {
++  if (rate == 1.0) {
++    return locale.QueryString(IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED_NORMAL_TITLE);
++  }
++  return StrCat({locale.ConvertToLocalizedNumber(String::Number(rate)), "x"});
++}
++
++inline bool CanShowMediaPlaybackSpeed(HTMLMediaElement& media) {
++  if (media.ControlsListInternal()->ShouldHidePlaybackRate() &&
++      !media.UserWantsControlsVisible()) {
++    return false;
++  }
++
++  return media.GetLoadType() != WebMediaPlayer::kLoadTypeMediaStream &&
++         !(media.duration() == std::numeric_limits<double>::infinity() &&
++           media.getReadyState() > HTMLMediaElement::kHaveNothing);
++}
++
++inline MenuItemInfo MakeMediaMenuItem(unsigned action, String title) {
++  MenuItemInfo item;
++  item.action = action;
++  if (!title.empty()) {
++    title.Ensure16Bit();
++    item.label.assign(title.Span16().begin(), title.Span16().end());
++  }
++  item.enabled = true;
++  item.force_show_accelerator_for_item = false;
++  return item;
++}
++
++inline MenuItemInfo MakeMediaPlaybackSpeedMenu(HTMLMediaElement& media) {
++  Locale& locale = media.GetLocale();
++  auto item = MakeMediaMenuItem(
++      kMediaMenuPlaybackSpeed,
++      locale.QueryString(IDS_MEDIA_OVERFLOW_MENU_PLAYBACK_SPEED));
++  item.type = MenuItemInfo::kSubMenu;
++
++  unsigned command = kMediaMenuFirstRate;
++  for (double rate : kMediaPlaybackSpeeds) {
++    auto choice =
++        MakeMediaMenuItem(command++, FormatMediaPlaybackSpeed(locale, rate));
++    choice.type = MenuItemInfo::kCheckableOption;
++    choice.checked = media.playbackRate() == rate;
++    item.sub_menu_items.push_back(std::move(choice));
++  }
++  return item;
++}
++
++inline bool IsMediaPlaybackSpeedCommand(unsigned command) {
++  return command >= kMediaMenuFirstRate &&
++         command - kMediaMenuFirstRate < kMediaPlaybackSpeeds.size();
++}
++
++inline void SetMediaPlaybackSpeed(HTMLMediaElement& media, unsigned command) {
++  const double rate =
++      kMediaPlaybackSpeeds[command - kMediaMenuFirstRate];
++  media.setDefaultPlaybackRate(rate);
++  media.setPlaybackRate(rate);
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_HTML_MEDIA_MEDIA_PLAYBACK_SPEED_MENU_H_
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_playback_speed_list_element.h
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_playback_speed_list_element.h
+@@ -32,8 +32,7 @@
+   void RefreshPlaybackSpeedListMenu();
+ 
+   // Creates the playback speed element in the list.
+-  Element* CreatePlaybackSpeedListItem(const int display_name,
+-                                       const double playback_rate);
++  Element* CreatePlaybackSpeedListItem(double playback_rate);
+ 
+   // Creates the header element of the playback speed list.
+   Element* CreatePlaybackSpeedHeaderItem();
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_mute_button_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_mute_button_element.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_mute_button_element.h"
+ 
++#include <algorithm>
++#include <cmath>
++
++#include "build/build_config.h"
++
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/user_metrics_action.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+@@ -14,8 +19,18 @@
+ #include "third_party/blink/renderer/platform/text/platform_locale.h"
+ #include "ui/strings/grit/ax_strings.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "third_party/blink/renderer/core/css/css_property_name.h"
++#include "third_party/blink/renderer/core/css/css_unparsed_declaration_value.h"
++#include "third_party/blink/renderer/core/css/css_variable_data.h"
++#endif
++
+ namespace blink {
+ 
++#if BUILDFLAG(IS_MAC)
++String InlineMediaSpeakerMask(int volume_percent);
++#endif
++
+ MediaControlMuteButtonElement::MediaControlMuteButtonElement(
+     MediaControlsImpl& media_controls)
+     : MediaControlInputElement(media_controls) {
+@@ -28,10 +43,26 @@
+ }
+ 
+ void MediaControlMuteButtonElement::UpdateDisplayType() {
+-  // TODO(mlamouri): checking for volume == 0 because the mute button will look
+-  // 'muted' when the volume is 0 even if the element is not muted. This allows
+-  // the painting and the display type to actually match.
+-  bool muted = MediaElement().muted() || MediaElement().volume() == 0;
++  const double volume = MediaElement().volume();
++  const bool inline_glass = GetMediaControls().UsesGlassControls();
++  const bool muted = MediaElement().muted() || (!inline_glass && volume == 0);
++#if BUILDFLAG(IS_MAC)
++  if (inline_glass && !IsOverflowElement()) {
++    const int percent = std::lround(std::clamp(volume, 0.0, 1.0) * 100);
++    if (percent != inline_volume_percent_) {
++      inline_volume_percent_ = percent;
++      const String mask = InlineMediaSpeakerMask(percent);
++      if (!mask.empty()) {
++        const AtomicString property("--lune-inline-audio");
++        auto* data = CSSVariableData::Create(
++            mask, /*is_animation_tainted=*/false, /*is_attr_tainted=*/false,
++            CSSVariableData::HasReferences(false));
++        SetInlineStyleProperty(CSSPropertyName(property),
++                               *MakeGarbageCollected<CSSUnparsedDeclarationValue>(data));
++      }
++    }
++  }
++#endif
+   setAttribute(
+       html_names::kAriaLabelAttr,
+       AtomicString(GetLocale().QueryString(muted ? IDS_AX_MEDIA_UNMUTE_BUTTON
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_mute_button_element.h
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_mute_button_element.h
+@@ -5,6 +5,7 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_MEDIA_CONTROLS_ELEMENTS_MEDIA_CONTROL_MUTE_BUTTON_ELEMENT_H_
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_MEDIA_CONTROLS_ELEMENTS_MEDIA_CONTROL_MUTE_BUTTON_ELEMENT_H_
+ 
++#include "build/build_config.h"
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_input_element.h"
+ 
+ namespace blink {
+@@ -28,6 +29,9 @@
+ 
+  private:
+   void DefaultEventHandler(Event&) override;
++#if BUILDFLAG(IS_MAC)
++  int inline_volume_percent_ = -1;
++#endif
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_overflow_menu_button_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_overflow_menu_button_element.cc
+@@ -22,9 +22,6 @@
+   setAttribute(
+       html_names::kAriaLabelAttr,
+       AtomicString(GetLocale().QueryString(IDS_AX_MEDIA_OVERFLOW_BUTTON)));
+-  setAttribute(
+-      html_names::kTitleAttr,
+-      AtomicString(GetLocale().QueryString(IDS_AX_MEDIA_OVERFLOW_BUTTON_HELP)));
+   setAttribute(html_names::kAriaHaspopupAttr, AtomicString("menu"));
+   SetShadowPseudoId(AtomicString("-internal-media-controls-overflow-button"));
+   SetIsWanted(false);
+--- a/third_party/blink/renderer/core/css/fullscreen.css
++++ b/third_party/blink/renderer/core/css/fullscreen.css
+@@ -23,6 +23,10 @@
+   interactivity: auto;
+ }
+ 
++video:fullscreen {
++  border-radius: 0 !important;
++}
++
+ iframe:fullscreen {
+   border: none !important;
+   padding: 0 !important;
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_slider_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_slider_element.cc
+@@ -5,6 +5,8 @@
+ #include "third_party/blink/renderer/modules/media_controls/elements/media_control_slider_element.h"
+ 
+ #include "third_party/blink/renderer/core/dom/shadow_root.h"
++#include "third_party/blink/renderer/core/css/css_primitive_value.h"
++#include "third_party/blink/renderer/core/css/css_property_names.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/html/html_div_element.h"
+ #include "third_party/blink/renderer/core/html/shadow/shadow_element_names.h"
+@@ -25,7 +27,14 @@
+ void SetSegmentDivFraction(HTMLDivElement* segment,
+                            double fraction,
+                            int width,
+-                           float zoom_factor) {
++                           float zoom_factor,
++                           bool use_relative_width) {
++  if (use_relative_width) {
++    segment->SetInlineStyleProperty(CSSPropertyID::kWidth, fraction * 100,
++                                    CSSPrimitiveValue::UnitType::kPercentage);
++    return;
++  }
++
+   const int segment_width =
+       ClampTo<int>(floor((fraction * width) / zoom_factor));
+ 
+@@ -75,8 +84,10 @@
+ };
+ 
+ MediaControlSliderElement::MediaControlSliderElement(
+-    MediaControlsImpl& media_controls)
++    MediaControlsImpl& media_controls,
++    bool use_relative_segment_widths)
+     : MediaControlInputElement(media_controls),
++      use_relative_segment_widths_(use_relative_segment_widths),
+       segment_highlight_before_(nullptr),
+       segment_highlight_after_(nullptr),
+       resize_observer_(ResizeObserver::Create(
+@@ -128,15 +139,17 @@
+ void MediaControlSliderElement::SetBeforeSegmentFraction(double fraction) {
+   DCHECK(segment_highlight_before_);
+   before_segment_fraction_ = fraction;
+-  SetSegmentDivFraction(segment_highlight_before_, before_segment_fraction_,
+-                        TrackWidth(), ZoomFactor());
++  SetSegmentDivFraction(segment_highlight_before_, fraction,
++                        use_relative_segment_widths_ ? 0 : TrackWidth(),
++                        ZoomFactor(), use_relative_segment_widths_);
+ }
+ 
+ void MediaControlSliderElement::SetAfterSegmentFraction(double fraction) {
+   DCHECK(segment_highlight_after_);
+   after_segment_fraction_ = fraction;
+-  SetSegmentDivFraction(segment_highlight_after_, after_segment_fraction_,
+-                        TrackWidth(), ZoomFactor());
++  SetSegmentDivFraction(segment_highlight_after_, fraction,
++                        use_relative_segment_widths_ ? 0 : TrackWidth(),
++                        ZoomFactor(), use_relative_segment_widths_);
+ }
+ 
+ int MediaControlSliderElement::TrackWidth() {
+@@ -150,10 +163,10 @@
+ }
+ 
+ void MediaControlSliderElement::NotifyElementSizeChanged() {
+-  SetSegmentDivFraction(segment_highlight_before_, before_segment_fraction_,
+-                        TrackWidth(), ZoomFactor());
+-  SetSegmentDivFraction(segment_highlight_after_, after_segment_fraction_,
+-                        TrackWidth(), ZoomFactor());
++  if (!use_relative_segment_widths_) {
++    SetBeforeSegmentFraction(before_segment_fraction_);
++    SetAfterSegmentFraction(after_segment_fraction_);
++  }
+ }
+ 
+ void MediaControlSliderElement::Trace(Visitor* visitor) const {
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_slider_element.h
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_slider_element.h
+@@ -32,7 +32,8 @@
+ 
+   class MediaControlSliderElementResizeObserverDelegate;
+ 
+-  MediaControlSliderElement(MediaControlsImpl&);
++  explicit MediaControlSliderElement(MediaControlsImpl&,
++                                     bool use_relative_segment_widths = false);
+ 
+   void SetupBarSegments();
+   void SetBeforeSegmentFraction(double fraction);
+@@ -45,6 +46,7 @@
+   float ZoomFactor() const;
+ 
+  private:
++  const bool use_relative_segment_widths_;
+   double before_segment_fraction_ = 0.0;
+   double after_segment_fraction_ = 0.0;
+ 
+--- a/third_party/blink/renderer/modules/media_controls/elements/media_control_timeline_element.cc
++++ b/third_party/blink/renderer/modules/media_controls/elements/media_control_timeline_element.cc
+@@ -60,7 +60,8 @@
+ // +-div#thumb (created by the HTMLSliderElement)
+ MediaControlTimelineElement::MediaControlTimelineElement(
+     MediaControlsImpl& media_controls)
+-    : MediaControlSliderElement(media_controls),
++    : MediaControlSliderElement(media_controls,
++                                media_controls.UsesGlassControls()),
+       render_timeline_timer_(
+           GetDocument().GetTaskRunner(TaskType::kInternalMedia),
+           this,
+@@ -281,15 +282,16 @@
+ 
+   double current_fraction = current_time / duration;
+ 
+-  // Transform the current_fraction to always align with the center of thumb
+-  // At time 0, the thumb's center is 6px away from beginning of progress bar
+-  // At the end of video, thumb's center is -6px away from end of progress bar
+-  // Convert 6px into ratio respect to progress bar width since
+-  // current_fraction is range from 0 to 1
+-  double width = TrackWidth() / ZoomFactor();
+-  if (width != 0 && current_fraction != 0 && !MediaElement().ended()) {
+-    double offset = kThumbRadius / width;
+-    current_fraction += offset - (2 * offset * current_fraction);
++  if (GetMediaControls().UsesGlassControls()) {
++    // The painted rail spans the same range as the center of the thumb.
++    current_fraction = std::clamp(current_fraction, 0.0, 1.0);
++  } else {
++    // The full-width legacy rail requires an offset for the thumb's radius.
++    double width = TrackWidth() / ZoomFactor();
++    if (width != 0 && current_fraction != 0 && !MediaElement().ended()) {
++      double offset = kThumbRadius / width;
++      current_fraction += offset - (2 * offset * current_fraction);
++    }
+   }
+ 
+   double before_segment_fraction = current_fraction;
+--- a/third_party/blink/renderer/modules/mediasession/media_session.cc
++++ b/third_party/blink/renderer/modules/mediasession/media_session.cc
+@@ -365,8 +365,25 @@
+   return ToResolvedUndefinedPromise(script_state);
+ }
+ 
++void MediaSession::AddActionObserver(ActionObserver* observer) {
++  action_observers_.insert(observer);
++}
++
++void MediaSession::RemoveActionObserver(ActionObserver* observer) {
++  action_observers_.erase(observer);
++}
++
++bool MediaSession::HasActionHandler(
++    media_session::mojom::blink::MediaSessionAction action) const {
++  return action_handlers_.Contains(MojomActionToActionEnum(action));
++}
++
+ void MediaSession::NotifyActionChange(V8MediaSessionAction::Enum action,
+                                       ActionChangeType type) {
++  for (auto& observer : action_observers_) {
++    observer->OnMediaSessionActionsChanged();
++  }
++
+   mojom::blink::MediaSessionService* service = GetService();
+   if (!service)
+     return;
+@@ -486,11 +503,16 @@
+         mojom::blink::UserActivationNotificationType::kInteraction);
+   }
+ 
+-  auto v8_action = MojomActionToActionEnum(action);
++  InvokeActionHandler(action, std::move(details));
++}
+ 
++bool MediaSession::InvokeActionHandler(
++    media_session::mojom::blink::MediaSessionAction action,
++    mojom::blink::MediaSessionActionDetailsPtr details) {
++  auto v8_action = MojomActionToActionEnum(action);
+   auto iter = action_handlers_.find(v8_action);
+   if (iter == action_handlers_.end())
+-    return;
++    return false;
+ 
+   const auto* blink_details =
+       mojo::TypeConverter<const blink::MediaSessionActionDetails*,
+@@ -498,12 +520,14 @@
+           ConvertWithV8Action(details, v8_action);
+ 
+   iter->value->InvokeAndReportException(this, blink_details);
++  return true;
+ }
+ 
+ void MediaSession::Trace(Visitor* visitor) const {
+   visitor->Trace(client_receiver_);
+   visitor->Trace(metadata_);
+   visitor->Trace(action_handlers_);
++  visitor->Trace(action_observers_);
+   visitor->Trace(service_);
+   ScriptWrappable::Trace(visitor);
+   Supplement<Navigator>::Trace(visitor);
+--- a/third_party/blink/renderer/modules/mediasession/media_session.h
++++ b/third_party/blink/renderer/modules/mediasession/media_session.h
+@@ -12,6 +12,7 @@
+ #include "third_party/blink/renderer/modules/modules_export.h"
+ #include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_map.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/mojo/heap_mojo_receiver.h"
+ #include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
+@@ -69,6 +70,17 @@
+   // internally when a new MediaMetadata object is set.
+   void OnMetadataChanged();
+ 
++  class ActionObserver : public GarbageCollectedMixin {
++   public:
++    virtual void OnMediaSessionActionsChanged() = 0;
++  };
++
++  void AddActionObserver(ActionObserver*);
++  void RemoveActionObserver(ActionObserver*);
++  bool HasActionHandler(media_session::mojom::blink::MediaSessionAction) const;
++  bool InvokeActionHandler(media_session::mojom::blink::MediaSessionAction,
++                           mojom::blink::MediaSessionActionDetailsPtr = nullptr);
++
+   void Trace(Visitor*) const override;
+ 
+  private:
+@@ -101,6 +113,7 @@
+   Member<MediaMetadata> metadata_;
+   HeapHashMap<V8MediaSessionAction::Enum, Member<V8MediaSessionActionHandler>>
+       action_handlers_;
++  HeapHashSet<WeakMember<ActionObserver>> action_observers_;
+   HeapMojoRemote<mojom::blink::MediaSessionService> service_;
+   HeapMojoReceiver<blink::mojom::blink::MediaSessionClient, MediaSession>
+       client_receiver_;
+--- a/ui/strings/ax_strings.grd
++++ b/ui/strings/ax_strings.grd
+@@ -1000,6 +1000,18 @@
+       <message name="IDS_AX_CAROUSEL_SCROLL_DOWN" desc="This is a label used by accessibility to indicate that the button, when pressed, is going to cause the carousel to scroll down.">
+         Scroll down
+       </message>
++      <message name="IDS_AX_MEDIA_PREVIOUS_TRACK_BUTTON" desc="Accessibility label for a media button to play the previous track.">
++        Previous track
++      </message>
++      <message name="IDS_AX_MEDIA_NEXT_TRACK_BUTTON" desc="Accessibility label for a media button to play the next track.">
++        Next track
++      </message>
++      <message name="IDS_AX_MEDIA_SKIP_BACK_TEN_SECONDS_BUTTON" desc="Accessibility label for a media button to skip back by 10 seconds.">
++        Skip back 10 seconds
++      </message>
++      <message name="IDS_AX_MEDIA_SKIP_FORWARD_TEN_SECONDS_BUTTON" desc="Accessibility label for a media button to skip forward by 10 seconds.">
++        Skip forward 10 seconds
++      </message>
+    </messages>
+   </release>
+ </grit>
+--- a/third_party/blink/public/strings/blink_strings.grd
++++ b/third_party/blink/public/strings/blink_strings.grd
+@@ -525,12 +525,22 @@
+       <message name="IDS_MEDIA_OVERFLOW_MENU_CAST" desc="Media controls overflow menu item label for a cast button.">
+         Cast
+       </message>
+-      <message name="IDS_MEDIA_OVERFLOW_MENU_ENTER_FULLSCREEN" desc="Media controls overflow menu item label for a button to enter fullscreen.">
+-        Fullscreen
+-      </message>
+-      <message name="IDS_MEDIA_OVERFLOW_MENU_EXIT_FULLSCREEN" desc="Media controls overflow menu item label for a button to exit fullscreen.">
+-        Exit fullscreen
+-      </message>
++      <if expr="is_macosx">
++        <message name="IDS_MEDIA_OVERFLOW_MENU_ENTER_FULLSCREEN" desc="Media controls menu item label for a button to enter fullscreen.">
++          Enter Full Screen
++        </message>
++        <message name="IDS_MEDIA_OVERFLOW_MENU_EXIT_FULLSCREEN" desc="Media controls overflow menu item label for a button to exit fullscreen.">
++          Exit Full Screen
++        </message>
++      </if>
++      <if expr="not is_macosx">
++        <message name="IDS_MEDIA_OVERFLOW_MENU_ENTER_FULLSCREEN" desc="Media controls overflow menu item label for a button to enter fullscreen.">
++          Fullscreen
++        </message>
++        <message name="IDS_MEDIA_OVERFLOW_MENU_EXIT_FULLSCREEN" desc="Media controls overflow menu item label for a button to exit fullscreen.">
++          Exit fullscreen
++        </message>
++      </if>
+       <message name="IDS_MEDIA_OVERFLOW_MENU_MUTE" desc="Media controls overflow menu item label for a mute button.">
+         Mute
+       </message>
+@@ -548,7 +558,7 @@
+       </message>
+       <if expr="is_macosx">
+         <message name="IDS_MEDIA_OVERFLOW_MENU_ENTER_PICTURE_IN_PICTURE" desc="Media controls overflow menu item label for a button to enter Picture-in-Picture.">
+-          Picture in Picture
++          Enter Picture in Picture
+         </message>
+       </if>
+       <if expr="not is_macosx">
+@@ -558,7 +568,7 @@
+       </if>
+       <if expr="is_macosx">
+         <message name="IDS_MEDIA_OVERFLOW_MENU_EXIT_PICTURE_IN_PICTURE" desc="Media controls overflow menu item label for a button to exit Picture-in-Picture.">
+-          Exit Picture-in-Picture
++          Exit Picture in Picture
+         </message>
+       </if>
+       <if expr="not is_macosx">
