@@ -17,8 +17,10 @@ Fullscreen opens the source video in media fullscreen, with the Move & Resize
 menu disabled for this button. The icon-only **Open Tab** button uses
 `pip.exit` in a round glass surface at the top right. It returns to the source
 and keeps playing. The header shows only the traffic lights and Open Tab.
-Empty areas in all three regions let AppKit drag the window. The separate
-permission prompt identifies the site.
+A background click toggles playback. Moving the pointer by 4 points with the
+button held starts dragging the window from the grab point. Buttons, sliders,
+and resize edges keep their own gestures. The separate permission prompt
+identifies the site.
 
 Play/pause uses a white 33-point SF Symbol inside a 72-point translucent button.
 The ten-second skips, Previous, and Next use white 18-point symbols on
@@ -30,7 +32,9 @@ and Next use the same `backward.fill` and `forward.fill` SF Symbols as Media
 Controls. Below 360 points wide, the playback row shows only Play/Pause in a
 centered 40-point button.
 Play/pause, skips, track buttons, **Open Tab**, and mute share the same glass
-tint, rim, and brighter pressed state. The playback row stays vertically
+tint and rim. The glass controls use 4 pt backdrop blur. Hover immediately
+darkens the control slightly. Pressing brightens the fill and scales the
+control from its center, with less scaling on wider pills. The playback row stays vertically
 centered at all window sizes. Play/pause scales the two symbols through zero
 over 240 ms. Each skip arrow turns once around the button's center in the
 direction it points, easing out over 570 ms while both digits stay still.
@@ -58,17 +62,20 @@ relevant controls available. The pointer stays visible outside the PiP
 window and while another app is active.
 
 The playback footer groups elapsed time, the seek rail and playhead, and
-minus-prefixed remaining time in one glass pill. Both clocks use tabular
-digits. The elapsed clock is right-aligned in a column that reserves room for
+minus-prefixed remaining time in one glass pill. Both clocks use white 12 pt
+tabular digits. The elapsed clock is right-aligned in a column that reserves room for
 the full duration.
 The side padding and clock
 spacing leave room for both times and the seek target at the minimum window
 size. Hovering within the seek target animates the rail thickness and grows
 the thumb from zero to 12 points. The seek target extends past both ends of
-the rail. The separate speaker button has equal 12-point insets from the
-bottom and trailing edge. Clicking it toggles mute and shows `speaker.slash`
-while muted. Both the scrubber and speaker use the standard arrow cursor. Live
-video shows its live status and speaker.
+the rail. The footer and **Open Tab** are 30 points high and use 12-point insets
+from their window edges. Hover the speaker for 200 ms to expand its pill
+toward the left and reveal the volume slider. The entire pill and its contents
+scale together on press. The icon uses `speaker.wave.3.fill` with the waves
+linked to the volume. Clicking it toggles mute, sets the visual slider to zero,
+and shows `speaker.slash.fill` while muted. Both sliders and the speaker use
+the standard arrow cursor. Live video shows its live status and speaker.
 
 See [native tab status indicators](tab-status-indicators.md) for the PiP,
 playing audio and muted audio badges and their hover cards.
@@ -125,3 +132,6 @@ point from 59:00 to 1:00:00.
 With `tnum` enabled, 1:11:18 and 1:44:48 rendered at equal widths in each
 clock column. Both clocks and the scrubber fit at the minimum window size. See the
 [paired adoption checks](../builds/2026-12-03-media-playback-controls.json).
+
+See the [shared player controls adoption](../builds/2026-12-04-inline-media-controls.json)
+for the later glass, volume, and window-gesture checks.

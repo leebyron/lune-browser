@@ -37,6 +37,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Native window naming sheet](native-window-rename.md)
 - [Floating Media Controls](media-toolbar-controls.md)
 - [Automatic Picture-in-Picture](automatic-picture-in-picture.md)
+- [Inline and Full Screen media controls](inline-media-controls.md)
 - [Edge-to-edge macOS frame](edge-to-edge-frame.md)
 - [Native window close controls](native-window-close.md)
 - [Reopen closed browser windows](window-recovery.md)

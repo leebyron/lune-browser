@@ -21,12 +21,14 @@ concentric ten-second symbols use
 14 pt artwork in 28 pt circles. Play and Pause use 20 pt
 artwork in a 40 pt circle, with the Play triangle shifted slightly right.
 The two glyphs scale out and in over 240 ms, following
-[Picture-in-Picture](automatic-picture-in-picture.md). A lone Play/Pause
+[Picture-in-Picture](automatic-picture-in-picture.md). Transport buttons
+use the shared hover and press timing. A lone Play/Pause
 button sits at the trailing edge, vertically centered on the session
 description.
 
 The elapsed time, scrubber, and duration sit directly on the popover in an
-18 pt row for media with a finite duration. Both clocks use tabular digits.
+18 pt row for media with a finite duration. Both clocks use shadowless
+12 pt tabular digits in the native label color.
 The elapsed clock is right-aligned in a column that reserves room for the full
 duration. The scrubber draws a
 continuous opaque AppKit system gray track beneath the played portion and
