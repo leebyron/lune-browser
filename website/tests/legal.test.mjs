@@ -46,7 +46,7 @@ for (const page of legalPages) {
     const output = await readFile(new URL(`../dist/${page.slug}/index.html`, import.meta.url), 'utf8');
     assert.equal(output, renderLegal(source, actualTemplate, page));
     assert.equal(await readFile(new URL(`../dist/${page.slug}.md`, import.meta.url), 'utf8'), source);
-    assert.ok(output.includes(`href="https://lune.computer/${page.slug}"`));
+    assert.ok(output.includes(`href="https://lune.computer/${page.slug}/"`));
     assert.ok(output.includes(`href="/${page.slug}.md"`));
     assert.ok(output.includes(`/commits/main/legal/${page.slug}.md`));
     assert.doesNotMatch(output, /\{\{[A-Z]+\}\}/);

@@ -15,7 +15,7 @@ The site uses plain HTML, CSS, and JavaScript with Cloudflare Workers Static Ass
 
 Each document requires ordered front matter: `status: draft|published`, `revised: YYYY-MM-DD`, and an optional `effective: YYYY-MM-DD`. Dates must be valid; each document must have exactly one H1. Published documents require an effective date and no unresolved “draft” or “placeholder” markers. Drafts receive `noindex, nofollow` without a visible status badge.
 
-Legal pages provide a section navigation, skip link, homepage link, revision/effective dates, Markdown download, and GitHub edit history. Escape raw HTML in Markdown. Serve the Markdown downloads as plain text with `nosniff` through [public/_headers](../public/_headers).
+Legal pages provide a section navigation, skip link, homepage link, revision/effective dates, Markdown download, and GitHub edit history. Escape raw HTML in Markdown. Serve the Markdown downloads as plain text with `nosniff` through [public/_headers](../public/_headers). Each download identifies its HTML page as canonical in the HTTP `Link` header.
 
 The homepage and both legal pages include Open Graph metadata in their static HTML. Each uses its own title, description, and canonical URL with the shared [Maker’s note](../public/assets/makers-note.png) image, dimensions, type, and alt text. Request the large-image card on X. The homepage also identifies Lune as the preferred site name with `WebSite` structured data and permits large search previews with `max-image-preview:large`.
 
