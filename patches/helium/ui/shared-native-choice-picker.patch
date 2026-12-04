@@ -1,0 +1,768 @@
+--- a/chrome/browser/ui/views/toolbar/app_menu_mac.mm
++++ b/chrome/browser/ui/views/toolbar/app_menu_mac.mm
+@@ -28,6 +28,7 @@
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "ui/base/accelerators/platform_accelerator_cocoa.h"
+ #include "ui/base/class_property.h"
++#import "ui/base/cocoa/helium_menu_choice_picker.h"
+ #include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/events/cocoa/cocoa_event_utils.h"
+@@ -216,277 +217,6 @@
+ @synthesize parentCommand = _parentCommand;
+ @end
+ 
+-// Keep the picker inside the tracking menu. The row expands with the menu,
+-// including when another command or a localized shortcut determines its width.
+-@interface HeliumZoomMenuButton : NSButton
+-@end
+-@implementation HeliumZoomMenuButton
+-- (void)keyDown:(NSEvent*)event {
+-  NSString* key = event.charactersIgnoringModifiers;
+-  NSEventModifierFlags modifiers =
+-      NSEventModifierFlagCommand | NSEventModifierFlagControl |
+-      NSEventModifierFlagOption | NSEventModifierFlagShift;
+-  if (self.enabled && !(event.modifierFlags & modifiers) && key.length == 1 &&
+-      ([key characterAtIndex:0] == ' ' ||
+-       [key characterAtIndex:0] == NSRightArrowFunctionKey)) {
+-    if (!event.isARepeat)
+-      [self sendAction:self.action to:self.target];
+-    return;
+-  }
+-  [super keyDown:event];
+-}
+-
+-- (NSView*)hitTest:(NSPoint)point {
+-  return [super hitTest:point] ? self : nil;
+-}
+-@end
+-
+-// NSMenu does not track a second standalone popup while the parent menu is
+-// tracking. Attach the choices to the existing menu window and return control
+-// to its tracking loop after selection or Escape.
+-@interface HeliumInlineZoomPicker : NSObject
+-- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
+-                    current:(NSMenuItem*)current
+-                  fromValue:(NSView*)value;
+-- (void)dismiss;
+-@end
+-
+-@implementation HeliumInlineZoomPicker {
+-  NSPanel* _panel;
+-  NSArray<NSMenuItem*>* _choices;
+-  NSMutableArray<NSButton*>* _buttons;
+-  NSStackView* _stack;
+-  NSInteger _highlight;
+-  NSMenuItem* _result;
+-  BOOL _finished;
+-}
+-
+-- (void)dismiss {
+-  _finished = YES;
+-}
+-
+-- (void)choose:(NSButton*)button {
+-  _result = _choices[button.tag];
+-  [self dismiss];
+-}
+-
+-- (void)highlight:(NSInteger)index {
+-  if (_highlight == index)
+-    return;
+-  if (_highlight >= 0) {
+-    NSButton* old = _buttons[_highlight];
+-    old.layer.backgroundColor = NSColor.clearColor.CGColor;
+-    for (NSTextField* label in old.subviews)
+-      label.textColor = NSColor.labelColor;
+-  }
+-  _highlight = index;
+-  if (_highlight >= 0) {
+-    NSButton* button = _buttons[_highlight];
+-    [button.effectiveAppearance performAsCurrentDrawingAppearance:^{
+-      button.layer.backgroundColor =
+-          NSColor.selectedContentBackgroundColor.CGColor;
+-    }];
+-    for (NSTextField* label in button.subviews)
+-      label.textColor = NSColor.selectedMenuItemTextColor;
+-  }
+-}
+-
+-- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
+-                    current:(NSMenuItem*)current
+-                  fromValue:(NSView*)value {
+-  NSWindow* parent = value.window;
+-  if (!parent || !choices.count)
+-    return nil;
+-  _choices = choices;
+-  _highlight = -1;
+-  _buttons = [[NSMutableArray alloc] init];
+-  const CGFloat rowHeight = 24;
+-  const CGFloat pad = 5;
+-  const CGFloat textInset = 24;
+-  NSRect anchor = [parent convertRectToScreen:[value convertRect:value.bounds
+-                                                          toView:nil]];
+-  NSRect available = NSInsetRect(parent.screen.visibleFrame, 4, 4);
+-  CGFloat widest = 0;
+-  NSFont* font = [NSFont menuFontOfSize:0];
+-  for (NSMenuItem* choice in choices)
+-    widest = MAX(
+-        widest,
+-        [choice.title sizeWithAttributes:@{NSFontAttributeName : font}].width);
+-  CGFloat width = ceil(widest) + textInset + 18;
+-  CGFloat contentHeight = rowHeight * choices.count;
+-  CGFloat height = MIN(contentHeight + 2 * pad, NSHeight(available));
+-  NSInteger currentIndex = [choices indexOfObjectIdenticalTo:current];
+-  if (currentIndex == NSNotFound)
+-    currentIndex = 0;
+-  CGFloat x = std::clamp(NSMinX(anchor) - textInset, NSMinX(available),
+-                         NSMaxX(available) - width);
+-  CGFloat y = std::clamp(
+-      NSMidY(anchor) + pad + (currentIndex + 0.5) * rowHeight - height,
+-      NSMinY(available), NSMaxY(available) - height);
+-  _panel =
+-      [[NSPanel alloc] initWithContentRect:NSMakeRect(x, y, width, height)
+-                                 styleMask:NSWindowStyleMaskBorderless |
+-                                           NSWindowStyleMaskNonactivatingPanel
+-                                   backing:NSBackingStoreBuffered
+-                                     defer:NO];
+-  _panel.opaque = NO;
+-  _panel.backgroundColor = NSColor.clearColor;
+-  _panel.hasShadow = YES;
+-  _panel.hidesOnDeactivate = NO;
+-  _panel.level = parent.level + 1;
+-  _panel.appearance = parent.effectiveAppearance;
+-  NSRect bounds = NSMakeRect(0, 0, width, height);
+-  NSView* content = [[NSView alloc] initWithFrame:bounds];
+-  if (@available(macOS 26, *)) {
+-    NSGlassEffectView* glass = [[NSGlassEffectView alloc] initWithFrame:bounds];
+-    glass.style = NSGlassEffectViewStyleRegular;
+-    glass.cornerRadius = 12;
+-    glass.contentView = content;
+-    _panel.contentView = glass;
+-  } else {
+-    NSVisualEffectView* material =
+-        [[NSVisualEffectView alloc] initWithFrame:bounds];
+-    material.material = NSVisualEffectMaterialMenu;
+-    material.state = NSVisualEffectStateActive;
+-    material.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+-    material.wantsLayer = YES;
+-    material.layer.cornerRadius = 6;
+-    material.layer.cornerCurve = kCACornerCurveContinuous;
+-    material.layer.masksToBounds = YES;
+-    [material addSubview:content];
+-    _panel.contentView = material;
+-  }
+-  NSScrollView* scroll = [[NSScrollView alloc]
+-      initWithFrame:NSMakeRect(pad, pad, width - 2 * pad, height - 2 * pad)];
+-  scroll.drawsBackground = NO;
+-  scroll.hasVerticalScroller = contentHeight > NSHeight(scroll.bounds);
+-  scroll.scrollerStyle = NSScrollerStyleOverlay;
+-  [content addSubview:scroll];
+-  _stack = [[NSStackView alloc]
+-      initWithFrame:NSMakeRect(0, 0, NSWidth(scroll.bounds), contentHeight)];
+-  _stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+-  _stack.spacing = 0;
+-  _stack.alignment = NSLayoutAttributeLeading;
+-  _stack.accessibilityRole = NSAccessibilityMenuRole;
+-  _stack.accessibilityLabel = value.superview.accessibilityLabel;
+-  scroll.documentView = _stack;
+-  for (NSUInteger i = 0; i < choices.count; ++i) {
+-    NSMenuItem* choice = choices[i];
+-    NSButton* button = [NSButton buttonWithTitle:choice.title
+-                                          target:self
+-                                          action:@selector(choose:)];
+-    button.bordered = NO;
+-    button.alignment = NSTextAlignmentLeft;
+-    button.font = font;
+-    button.tag = i;
+-    button.wantsLayer = YES;
+-    button.layer.cornerRadius = 4;
+-    button.title = @"";
+-    for (NSString* text in @[ choice.title, choice == current ? @"✓" : @"" ]) {
+-      NSTextField* label = [NSTextField labelWithString:text];
+-      label.font = font;
+-      label.textColor = NSColor.labelColor;
+-      label.accessibilityElement = NO;
+-      label.translatesAutoresizingMaskIntoConstraints = NO;
+-      [button addSubview:label];
+-      CGFloat left = button.subviews.count == 1 ? textInset - pad : 3;
+-      [label.leadingAnchor constraintEqualToAnchor:button.leadingAnchor
+-                                          constant:left]
+-          .active = YES;
+-      [label.centerYAnchor constraintEqualToAnchor:button.centerYAnchor]
+-          .active = YES;
+-    }
+-    button.accessibilityRole = NSAccessibilityMenuItemRole;
+-    button.accessibilityLabel = choice.title;
+-    button.accessibilityValue = @(choice == current);
+-    [_stack addArrangedSubview:button];
+-    [button.widthAnchor constraintEqualToConstant:NSWidth(scroll.bounds)]
+-        .active = YES;
+-    [button.heightAnchor constraintEqualToConstant:rowHeight].active = YES;
+-    [_buttons addObject:button];
+-  }
+-  [_stack layoutSubtreeIfNeeded];
+-  [self highlight:currentIndex];
+-  [_buttons[currentIndex] scrollRectToVisible:_buttons[currentIndex].bounds];
+-  [parent addChildWindow:_panel ordered:NSWindowAbove];
+-  [_panel orderFront:nil];
+-  NSAccessibilityPostNotification(_stack,
+-                                  NSAccessibilityLayoutChangedNotification);
+-  while (!_finished && parent.visible && NSApp.active) {
+-    NSEvent* event =
+-        [NSApp nextEventMatchingMask:NSEventMaskAny
+-                           untilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]
+-                              inMode:NSEventTrackingRunLoopMode
+-                             dequeue:YES];
+-    if (!event)
+-      continue;
+-    NSPoint cursor = NSEvent.mouseLocation;
+-    BOOL inside = NSPointInRect(cursor, _panel.frame);
+-    if (event.type == NSEventTypeKeyDown) {
+-      switch (event.keyCode) {
+-        case 53:
+-          [self dismiss];
+-          break;  // Escape
+-        case 123:
+-          [self dismiss];
+-          break;  // Left
+-        case 125:
+-          [self highlight:MIN(_highlight + 1, (NSInteger)_buttons.count - 1)];
+-          break;
+-        case 126:
+-          [self highlight:MAX(_highlight - 1, 0)];
+-          break;
+-        case 36:
+-        case 76:
+-        case 49:
+-          if (_highlight >= 0)
+-            [self choose:_buttons[_highlight]];
+-          break;
+-        default:
+-          break;
+-      }
+-      if (_highlight >= 0)
+-        [_buttons[_highlight] scrollRectToVisible:_buttons[_highlight].bounds];
+-      continue;
+-    }
+-    if (event.type == NSEventTypeLeftMouseDown ||
+-        event.type == NSEventTypeRightMouseDown) {
+-      if (!inside) {
+-        [self dismiss];
+-        [NSApp postEvent:event atStart:YES];
+-      }
+-      continue;
+-    }
+-    if (event.type == NSEventTypeMouseMoved ||
+-        event.type == NSEventTypeLeftMouseDragged ||
+-        event.type == NSEventTypeLeftMouseUp) {
+-      NSPoint position =
+-          [_stack convertPoint:[_panel convertPointFromScreen:cursor]
+-                      fromView:nil];
+-      NSInteger index = -1;
+-      if (inside) {
+-        for (NSButton* button in _buttons) {
+-          if (NSPointInRect(position, button.frame)) {
+-            index = button.tag;
+-            break;
+-          }
+-        }
+-      }
+-      [self highlight:index];
+-      if (event.type == NSEventTypeLeftMouseUp && index >= 0)
+-        [self choose:_buttons[index]];
+-      continue;
+-    }
+-    [NSApp sendEvent:event];
+-  }
+-  NSAccessibilityPostNotification(_stack,
+-                                  NSAccessibilityLayoutChangedNotification);
+-  [parent removeChildWindow:_panel];
+-  [_panel orderOut:nil];
+-  return _result;
+-}
+-@end
+-
+ @interface HeliumEllipsisController : NSObject <NSMenuDelegate>
+ - (instancetype)initWithMenu:(AppMenu*)menu model:(AppMenuModel*)model;
+ - (void)trackAt:(NSRect)bounds;
+@@ -502,8 +232,9 @@
+   int _eventFlags;
+   NSMenu* _zoomMenu;
+   NSMenuItem* _currentZoom;
++  HeliumMenuChoiceButton* _zoomRow;
+   NSTextField* _zoomValue;
+-  HeliumInlineZoomPicker* _picker;
++  HeliumMenuChoicePicker* _picker;
+   base::WeakPtr<content::WebContents> _zoomTab;
+ }
+ 
+@@ -529,16 +260,18 @@
+   _eventFlags = ui::EventFlagsFromModifiers(NSApp.currentEvent.modifierFlags);
+ }
+ 
+-- (void)openZoom:(NSButton*)sender {
+-  if (!_owner || _cancelled || !sender.window)
++- (void)openZoom:(id)sender {
++  if (!_owner || _cancelled || !_zoomRow.enabled || !_zoomRow.window ||
++      _picker) {
+     return;
+-  if (_picker)
+-    return;
+-  _picker = [[HeliumInlineZoomPicker alloc] init];
++  }
++  _picker = [[HeliumMenuChoicePicker alloc] init];
++  _zoomRow.choicePickerOpen = YES;
+   NSMenuItem* selected = [_picker trackChoices:_zoomMenu.itemArray
+                                        current:_currentZoom
+                                      fromValue:_zoomValue];
+   _picker = nil;
++  _zoomRow.choicePickerOpen = NO;
+   if (selected)
+     [self selectZoom:selected];
+ }
+@@ -631,8 +364,9 @@
+       }
+     }
+   }
+-  HeliumZoomMenuButton* row =
+-      [[HeliumZoomMenuButton alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
++  HeliumMenuChoiceButton* row =
++      [[HeliumMenuChoiceButton alloc] initWithFrame:NSMakeRect(0, 0, 200, 24)];
++  _zoomRow = row;
+   row.autoresizingMask = NSViewWidthSizable;
+   row.bordered = NO;
+   row.title = @"";
+@@ -673,6 +407,7 @@
+                                     constant:12]
+   ]];
+   item.view = row;
++  item.action = @selector(openZoom:);
+   [menu addItem:item];
+   [self addButtonCommand:IDC_FULLSCREEN
+                    title:_model->browser()->GetWindow()->IsFullscreen()
+@@ -681,6 +416,10 @@
+                       to:menu];
+ }
+ 
++- (void)menu:(NSMenu*)menu willHighlightItem:(NSMenuItem*)item {
++  _zoomRow.menuRowHighlighted = item.view == _zoomRow;
++}
++
+ - (void)menuNeedsUpdate:(NSMenu*)menu {
+   if (!_owner || _cancelled || menu.numberOfItems > 0)
+     return;
+--- a/ui/base/BUILD.gn
++++ b/ui/base/BUILD.gn
+@@ -325,6 +325,8 @@
+       "cocoa/find_pasteboard.h",
+       "cocoa/find_pasteboard.mm",
+       "cocoa/macos27_sdk.h",
++      "cocoa/helium_menu_choice_picker.h",
++      "cocoa/helium_menu_choice_picker.mm",
+       "cocoa/menu_utils.h",
+       "cocoa/menu_utils.mm",
+       "cocoa/nsmenu_additions.h",
+--- /dev/null
++++ b/ui/base/cocoa/helium_menu_choice_picker.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_BASE_COCOA_HELIUM_MENU_CHOICE_PICKER_H_
++#define UI_BASE_COCOA_HELIUM_MENU_CHOICE_PICKER_H_
++
++#import <AppKit/AppKit.h>
++
++#include "base/component_export.h"
++
++// The custom NSMenu row that opens a choice picker. The menu delegate
++// supplies the highlighted item so keyboard and pointer focus look alike.
++COMPONENT_EXPORT(UI_BASE)
++@interface HeliumMenuChoiceButton : NSButton
++@property(nonatomic) BOOL menuRowHighlighted;
++@property(nonatomic) BOOL choicePickerOpen;
++@end
++
++// NSMenu does not track a second standalone popup while the parent menu is
++// tracking. Attach the choices to the existing menu window and return control
++// to its tracking loop after selection or Escape.
++COMPONENT_EXPORT(UI_BASE)
++@interface HeliumMenuChoicePicker : NSObject
++- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
++                    current:(NSMenuItem*)current
++                  fromValue:(NSView*)value;
++- (void)dismiss;
++@end
++
++#endif  // UI_BASE_COCOA_HELIUM_MENU_CHOICE_PICKER_H_
+--- /dev/null
++++ b/ui/base/cocoa/helium_menu_choice_picker.mm
+@@ -0,0 +1,366 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "ui/base/cocoa/helium_menu_choice_picker.h"
++
++#include <algorithm>
++
++#include "base/numerics/safe_conversions.h"
++
++@implementation HeliumMenuChoiceButton {
++  NSTrackingArea* _rowTrackingArea;
++  BOOL _rowHovered;
++}
++
++@synthesize menuRowHighlighted = _menuRowHighlighted;
++@synthesize choicePickerOpen = _choicePickerOpen;
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_rowTrackingArea) {
++    [self removeTrackingArea:_rowTrackingArea];
++  }
++  _rowTrackingArea = [[NSTrackingArea alloc]
++      initWithRect:NSZeroRect
++          options:NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
++                  NSTrackingActiveAlways
++            owner:self
++         userInfo:nil];
++  [self addTrackingArea:_rowTrackingArea];
++}
++
++- (BOOL)showsRowHighlight {
++  return self.enabled && !_choicePickerOpen &&
++         (_rowHovered || _menuRowHighlighted || self.isHighlighted);
++}
++
++- (void)setMenuRowHighlighted:(BOOL)highlighted {
++  _menuRowHighlighted = highlighted;
++  [self updateRowHighlight];
++}
++
++- (void)setChoicePickerOpen:(BOOL)open {
++  _choicePickerOpen = open;
++  [self updateRowHighlight];
++  if (open) {
++    [self displayIfNeeded];
++  }
++}
++
++- (void)updateRowHighlight {
++  const BOOL highlighted = [self showsRowHighlight];
++  NSColor* textColor = highlighted ? NSColor.selectedMenuItemTextColor
++      : self.enabled ? NSColor.labelColor : NSColor.disabledControlTextColor;
++  for (NSView* view in self.subviews) {
++    if ([view isKindOfClass:NSTextField.class]) {
++      ((NSTextField*)view).textColor = textColor;
++    } else if ([view isKindOfClass:NSImageView.class]) {
++      ((NSImageView*)view).contentTintColor = textColor;
++    }
++  }
++  self.needsDisplay = YES;
++}
++
++- (void)mouseEntered:(NSEvent*)event {
++  if (event.trackingArea == _rowTrackingArea) {
++    _rowHovered = YES;
++    [self updateRowHighlight];
++  }
++  [super mouseEntered:event];
++}
++
++- (void)mouseExited:(NSEvent*)event {
++  if (event.trackingArea == _rowTrackingArea) {
++    _rowHovered = NO;
++    [self updateRowHighlight];
++  }
++  [super mouseExited:event];
++}
++
++- (void)highlight:(BOOL)flag {
++  [super highlight:flag];
++  [self updateRowHighlight];
++}
++
++- (void)drawRect:(NSRect)dirtyRect {
++  [super drawRect:dirtyRect];
++  if (![self showsRowHighlight]) {
++    return;
++  }
++  const NSRect highlightBounds = NSInsetRect(self.bounds, 5, 0);
++  [NSColor.selectedContentBackgroundColor setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:highlightBounds xRadius:5 yRadius:5]
++      fill];
++}
++
++- (void)keyDown:(NSEvent*)event {
++  NSString* characters = event.charactersIgnoringModifiers;
++  const unichar key =
++      characters.length == 1 ? [characters characterAtIndex:0] : 0;
++  const NSEventModifierFlags modifiers =
++      NSEventModifierFlagCommand | NSEventModifierFlagControl |
++      NSEventModifierFlagOption | NSEventModifierFlagShift;
++  if (self.enabled && !_choicePickerOpen && !(event.modifierFlags & modifiers) &&
++      (key == ' ' || key == NSRightArrowFunctionKey ||
++       key == NSCarriageReturnCharacter || key == NSEnterCharacter)) {
++    if (!event.isARepeat) {
++      [self sendAction:self.action to:self.target];
++    }
++    return;
++  }
++  [super keyDown:event];
++}
++
++- (NSView*)hitTest:(NSPoint)point {
++  return [super hitTest:point] ? self : nil;
++}
++@end
++
++@implementation HeliumMenuChoicePicker {
++  NSPanel* _panel;
++  NSArray<NSMenuItem*>* _choices;
++  NSMutableArray<NSButton*>* _buttons;
++  NSStackView* _stack;
++  NSInteger _highlight;
++  NSMenuItem* _result;
++  BOOL _finished;
++}
++
++- (void)dismiss {
++  _finished = YES;
++}
++
++- (void)choose:(NSButton*)button {
++  _result = _choices[base::checked_cast<NSUInteger>(button.tag)];
++  [self dismiss];
++}
++
++- (void)highlight:(NSInteger)index {
++  if (_highlight == index)
++    return;
++  if (_highlight >= 0) {
++    NSButton* old = _buttons[base::checked_cast<NSUInteger>(_highlight)];
++    old.layer.backgroundColor = NSColor.clearColor.CGColor;
++    for (NSTextField* label in old.subviews)
++      label.textColor = NSColor.labelColor;
++  }
++  _highlight = index;
++  if (_highlight >= 0) {
++    NSButton* button = _buttons[base::checked_cast<NSUInteger>(_highlight)];
++    [button.effectiveAppearance performAsCurrentDrawingAppearance:^{
++      button.layer.backgroundColor =
++          NSColor.selectedContentBackgroundColor.CGColor;
++    }];
++    for (NSTextField* label in button.subviews)
++      label.textColor = NSColor.selectedMenuItemTextColor;
++  }
++}
++
++- (NSMenuItem*)trackChoices:(NSArray<NSMenuItem*>*)choices
++                    current:(NSMenuItem*)current
++                  fromValue:(NSView*)value {
++  NSWindow* parent = value.window;
++  if (!parent || !choices.count)
++    return nil;
++  _choices = choices;
++  _highlight = -1;
++  _buttons = [[NSMutableArray alloc] init];
++  const CGFloat rowHeight = 24;
++  const CGFloat pad = 5;
++  const CGFloat textInset = 24;
++  NSRect anchor = [parent convertRectToScreen:[value convertRect:value.bounds
++                                                          toView:nil]];
++  NSRect available = NSInsetRect(parent.screen.visibleFrame, 4, 4);
++  CGFloat widest = 0;
++  NSFont* font = [NSFont menuFontOfSize:0];
++  for (NSMenuItem* choice in choices)
++    widest = MAX(
++        widest,
++        [choice.title sizeWithAttributes:@{NSFontAttributeName : font}].width);
++  CGFloat width = ceil(widest) + textInset + 18;
++  CGFloat contentHeight = rowHeight * choices.count;
++  CGFloat height = MIN(contentHeight + 2 * pad, NSHeight(available));
++  NSUInteger currentIndex = [choices indexOfObjectIdenticalTo:current];
++  if (currentIndex == NSNotFound)
++    currentIndex = 0;
++  CGFloat x = std::clamp(NSMinX(anchor) - textInset, NSMinX(available),
++                         NSMaxX(available) - width);
++  CGFloat y = std::clamp(
++      NSMidY(anchor) + pad + (currentIndex + 0.5) * rowHeight - height,
++      NSMinY(available), NSMaxY(available) - height);
++  _panel =
++      [[NSPanel alloc] initWithContentRect:NSMakeRect(x, y, width, height)
++                                 styleMask:NSWindowStyleMaskBorderless |
++                                           NSWindowStyleMaskNonactivatingPanel
++                                   backing:NSBackingStoreBuffered
++                                     defer:NO];
++  _panel.opaque = NO;
++  _panel.backgroundColor = NSColor.clearColor;
++  _panel.hasShadow = YES;
++  _panel.hidesOnDeactivate = NO;
++  _panel.level = parent.level + 1;
++  _panel.appearance = parent.effectiveAppearance;
++  NSRect bounds = NSMakeRect(0, 0, width, height);
++  NSView* content = [[NSView alloc] initWithFrame:bounds];
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* glass = [[NSGlassEffectView alloc] initWithFrame:bounds];
++    glass.style = NSGlassEffectViewStyleRegular;
++    glass.cornerRadius = 12;
++    glass.contentView = content;
++    _panel.contentView = glass;
++  } else {
++    NSVisualEffectView* material =
++        [[NSVisualEffectView alloc] initWithFrame:bounds];
++    material.material = NSVisualEffectMaterialMenu;
++    material.state = NSVisualEffectStateActive;
++    material.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++    material.wantsLayer = YES;
++    material.layer.cornerRadius = 6;
++    material.layer.cornerCurve = kCACornerCurveContinuous;
++    material.layer.masksToBounds = YES;
++    [material addSubview:content];
++    _panel.contentView = material;
++  }
++  NSScrollView* scroll = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(pad, pad, width - 2 * pad, height - 2 * pad)];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = contentHeight > NSHeight(scroll.bounds);
++  scroll.scrollerStyle = NSScrollerStyleOverlay;
++  [content addSubview:scroll];
++  _stack = [[NSStackView alloc]
++      initWithFrame:NSMakeRect(0, 0, NSWidth(scroll.bounds), contentHeight)];
++  _stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++  _stack.spacing = 0;
++  _stack.alignment = NSLayoutAttributeLeading;
++  _stack.accessibilityRole = NSAccessibilityMenuRole;
++  _stack.accessibilityLabel = value.superview.accessibilityLabel;
++  scroll.documentView = _stack;
++  for (NSUInteger i = 0; i < choices.count; ++i) {
++    NSMenuItem* choice = choices[i];
++    NSButton* button = [NSButton buttonWithTitle:choice.title
++                                          target:self
++                                          action:@selector(choose:)];
++    button.bordered = NO;
++    button.alignment = NSTextAlignmentLeft;
++    button.font = font;
++    button.tag = base::checked_cast<NSInteger>(i);
++    button.wantsLayer = YES;
++    button.layer.cornerRadius = 4;
++    button.title = @"";
++    for (NSString* text in @[ choice.title, choice == current ? @"✓" : @"" ]) {
++      NSTextField* label = [NSTextField labelWithString:text];
++      label.font = font;
++      label.textColor = NSColor.labelColor;
++      label.accessibilityElement = NO;
++      label.translatesAutoresizingMaskIntoConstraints = NO;
++      [button addSubview:label];
++      CGFloat left = button.subviews.count == 1 ? textInset - pad : 3;
++      [label.leadingAnchor constraintEqualToAnchor:button.leadingAnchor
++                                          constant:left]
++          .active = YES;
++      [label.centerYAnchor constraintEqualToAnchor:button.centerYAnchor]
++          .active = YES;
++    }
++    button.accessibilityRole = NSAccessibilityMenuItemRole;
++    button.accessibilityLabel = choice.title;
++    button.accessibilityValue = @(choice == current);
++    [_stack addArrangedSubview:button];
++    [button.widthAnchor constraintEqualToConstant:NSWidth(scroll.bounds)]
++        .active = YES;
++    [button.heightAnchor constraintEqualToConstant:rowHeight].active = YES;
++    [_buttons addObject:button];
++  }
++  [_stack layoutSubtreeIfNeeded];
++  [self highlight:base::checked_cast<NSInteger>(currentIndex)];
++  [_buttons[currentIndex] scrollRectToVisible:_buttons[currentIndex].bounds];
++  // Align the laid-out title rather than assuming the stack and scroll view
++  // introduce exactly the same insets as the value field.
++  NSView* selectedTitle = _buttons[currentIndex].subviews.firstObject;
++  NSRect titleOnScreen = [_panel convertRectToScreen:
++      [selectedTitle convertRect:selectedTitle.bounds toView:nil]];
++  [_panel setFrameOrigin:NSMakePoint(
++      std::clamp(x + NSMinX(anchor) - NSMinX(titleOnScreen),
++                 NSMinX(available), NSMaxX(available) - width),
++      std::clamp(y + NSMidY(anchor) - NSMidY(titleOnScreen),
++                 NSMinY(available), NSMaxY(available) - height))];
++
++  [parent addChildWindow:_panel ordered:NSWindowAbove];
++  [_panel orderFront:nil];
++  NSAccessibilityPostNotification(_stack,
++                                  NSAccessibilityLayoutChangedNotification);
++  while (!_finished && parent.visible && NSApp.active) {
++    NSEvent* event =
++        [NSApp nextEventMatchingMask:NSEventMaskAny
++                           untilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]
++                              inMode:NSEventTrackingRunLoopMode
++                             dequeue:YES];
++    if (!event)
++      continue;
++    NSPoint cursor = NSEvent.mouseLocation;
++    BOOL inside = NSPointInRect(cursor, _panel.frame);
++    if (event.type == NSEventTypeKeyDown) {
++      switch (event.keyCode) {
++        case 53:
++          [self dismiss];
++          break;  // Escape
++        case 123:
++          [self dismiss];
++          break;  // Left
++        case 125:
++          [self highlight:MIN(_highlight + 1, (NSInteger)_buttons.count - 1)];
++          break;
++        case 126:
++          [self highlight:MAX(_highlight - 1, 0)];
++          break;
++        case 36:
++        case 76:
++        case 49:
++          if (_highlight >= 0)
++            [self choose:_buttons[base::checked_cast<NSUInteger>(_highlight)]];
++          break;
++        default:
++          break;
++      }
++      if (_highlight >= 0)
++        [_buttons[base::checked_cast<NSUInteger>(_highlight)] scrollRectToVisible:_buttons[base::checked_cast<NSUInteger>(_highlight)].bounds];
++      continue;
++    }
++    if (event.type == NSEventTypeLeftMouseDown ||
++        event.type == NSEventTypeRightMouseDown) {
++      if (!inside) {
++        [self dismiss];
++        [NSApp postEvent:event atStart:YES];
++      }
++      continue;
++    }
++    if (event.type == NSEventTypeMouseMoved ||
++        event.type == NSEventTypeLeftMouseDragged ||
++        event.type == NSEventTypeLeftMouseUp) {
++      NSPoint position =
++          [_stack convertPoint:[_panel convertPointFromScreen:cursor]
++                      fromView:nil];
++      NSInteger index = -1;
++      if (inside) {
++        for (NSButton* button in _buttons) {
++          if (NSPointInRect(position, button.frame)) {
++            index = button.tag;
++            break;
++          }
++        }
++      }
++      [self highlight:index];
++      if (event.type == NSEventTypeLeftMouseUp && index >= 0)
++        [self choose:_buttons[base::checked_cast<NSUInteger>(index)]];
++      continue;
++    }
++    [NSApp sendEvent:event];
++  }
++  NSAccessibilityPostNotification(_stack,
++                                  NSAccessibilityLayoutChangedNotification);
++  [parent removeChildWindow:_panel];
++  [_panel orderOut:nil];
++  return _result;
++}
++@end
++
