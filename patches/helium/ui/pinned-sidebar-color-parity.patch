@@ -1,0 +1,148 @@
+--- a/chrome/browser/ui/views/frame/custom_corners.cc
++++ b/chrome/browser/ui/views/frame/custom_corners.cc
+@@ -6,11 +6,16 @@
+ 
+ #include "base/check_op.h"
+ #include "base/i18n/rtl.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "ui/gfx/scoped_canvas.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#endif
++
+ CustomCorners::CustomCorners(BrowserView& browser_view)
+     : browser_view_(browser_view) {
+   // Browser may not yet have a widget, but we need to track the widget in
+@@ -62,13 +67,22 @@
+             ? ThemedBackground::ThemeChoice::kToolbarTheme
+             : ThemedBackground::ThemeChoice::kFrameTheme);
+   } else {
+-    ui::ColorId color_id = std::get<ui::ColorId>(color_choice.color);
++    SkColor color;
++#if BUILDFLAG(IS_MAC)
++    if (std::holds_alternative<NativeSidebarTheme>(color_choice.color)) {
++      color = helium::NativePinnedSidebarBackgroundColor(browser_view());
++    } else
++#endif
++    {
++      color = GetView().GetColorProvider()->GetColor(
++          std::get<ui::ColorId>(color_choice.color));
++    }
+ 
+     cc::PaintFlags flags;
+     flags.setAntiAlias(anti_alias);
+     flags.setStyle(cc::PaintFlags::kFill_Style);
+     flags.setColor(SkColorSetA(
+-        GetView().GetColorProvider()->GetColor(color_id),
++        color,
+         std::clamp(static_cast<int>(255 * color_choice.opacity), 0, 255)));
+     canvas->DrawPath(path, flags);
+   }
+--- a/chrome/browser/ui/views/frame/custom_corners.h
++++ b/chrome/browser/ui/views/frame/custom_corners.h
+@@ -68,8 +68,13 @@
+   // Designates that the toolbar theme background should be used.
+   using ToolbarTheme = base::StrongAlias<class ToolbarThemeTag, std::monostate>;
+ 
++  // A stable theme color for the mounted macOS sidebar.
++  using NativeSidebarTheme =
++      base::StrongAlias<class NativeSidebarThemeTag, std::monostate>;
++
+   // Specifies which color to be used for the background.
+-  using ColorChoice = std::variant<FrameTheme, ToolbarTheme, ui::ColorId>;
++  using ColorChoice =
++      std::variant<FrameTheme, ToolbarTheme, NativeSidebarTheme, ui::ColorId>;
+ 
+   // Represents a color choice with optional alpha. Special-case logic will be
+   // used to optimize fully opaque and fully transparent surfaces.
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -438,22 +438,21 @@
+   native_glass = style == FloatingStyle::kDetached &&
+                  browser->IsZenModeEnabledForLayout() &&
+                  browser->IsVerticalAddressBarInSidebar();
+-  // In app fullscreen, the native frame can blend with different backdrops
+-  // behind the window. Use the toolbar color as an opaque fill for the
+-  // mounted sidebar so those changes do not recolor the tab surface.
++  // Use the same opaque theme backing in a window and in app fullscreen
++  // so AppKit's backdrop cannot change the mounted sidebar's shade.
+   stable_native_backing = style != FloatingStyle::kDetached &&
+-                          browser->IsFullscreen() &&
+                           browser->IsZenModeSideChromePinnedForLayout() &&
+                           helium::ShouldUseNativeFrameMaterials(browser);
+   if (background) {
+     background->SetPrimaryColor(
+         stable_native_backing
+-            ? CustomCornersBackground::ColorChoice(kColorToolbar)
++            ? CustomCornersBackground::ColorChoice(
++                  CustomCornersBackground::NativeSidebarTheme())
+             : CustomCornersBackground::FrameTheme());
+   }
+ #endif
+-  // Fullscreen entry and exit can leave the floating style and geometry
+-  // unchanged, so set the paint policy before the layout fast path.
++  // Pinning and native material eligibility can change at the same
++  // geometry. Refresh the paint policy before the layout fast path.
+   if (background) {
+     background->SetPaintWithNativeFrameMaterials(floating ||
+                                                  stable_native_backing);
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1219,6 +1219,9 @@
+     "//skia",
+     "//ui/gfx",
+   ]
++  if (is_mac) {
++    deps += [ "//chrome/browser/ui/views/helium:native_frame_materials" ]
++  }
+ }
+ 
+ source_set("custom_floating_corner") {
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -216,6 +216,8 @@
+ bool IsPointerInNativeWindowHoverArea(const BrowserView* view, bool retention);
+ bool IsPointerInNativeRevealRail(const BrowserView* view, bool top,
+                                   int top_offset);
++// Opaque counterpart of the windowed frame material for the pinned sidebar.
++SkColor NativePinnedSidebarBackgroundColor(const BrowserView& browser);
+ // AppKit owns the lifetime of an interactive window resize.
+ bool IsNativeWindowLiveResizing(const BrowserView* view);
+ #endif
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -1136,6 +1136,30 @@
+ 
+ }  // namespace
+ 
++SkColor NativePinnedSidebarBackgroundColor(const BrowserView& browser) {
++  const views::Widget& widget = *browser.GetWidget();
++  const bool is_dark =
++      widget.GetColorMode() == ui::ColorProviderKey::ColorMode::kDark;
++  if (ThemeServiceFactory::GetForProfile(browser.GetProfile())
++          ->UsingDeviceTheme()) {
++    // Solid references from the macOS system sidebar in each appearance.
++    constexpr SkColor kNativeLight = SkColorSetRGB(237, 237, 237);
++    constexpr SkColor kNativeDark = SkColorSetRGB(37, 37, 37);
++    return is_dark ? kNativeDark : kNativeLight;
++  }
++
++  // Reproduce the windowed material's tint over a fixed neutral base.
++  // Reuse the frame's theme tint strength for browser-defined palettes.
++  constexpr SkColor kLightBase = SkColorSetRGB(225, 225, 225);
++  constexpr SkColor kDarkBase = SkColorSetRGB(52, 52, 52);
++  const SkColor theme_color =
++      widget.GetColorProvider()->GetColor(kColorToolbar);
++  return color_utils::AlphaBlend(
++      SkColorSetA(theme_color, SK_AlphaOPAQUE),
++      is_dark ? kDarkBase : kLightBase,
++      static_cast<float>(GetFrameMaterialThemeTintOverlayAlpha(is_dark)));
++}
++
+ NSColor* NativeGlassThemeTintColor(BrowserView* view) {
+   if (!view || ThemeServiceFactory::GetForProfile(view->GetProfile())->UsingDeviceTheme()) {
+     return nil;
