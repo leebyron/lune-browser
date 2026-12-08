@@ -44,16 +44,16 @@ bool ShouldUseNativeFrameMaterials(const BrowserView* browser) {
 }
 struct CustomCornersBackground {
   struct FrameTheme {};
-  using ColorChoice = std::variant<FrameTheme, int>;
+  struct NativeSidebarTheme {};
+  using ColorChoice = std::variant<FrameTheme, int, NativeSidebarTheme>;
   void SetPrimaryColor(ColorChoice color) {
-    uses_toolbar_color = std::holds_alternative<int>(color) &&
-                         std::get<int>(color) == kColorToolbar;
+    uses_sidebar_theme = std::holds_alternative<NativeSidebarTheme>(color);
   }
   void SetPaintWithNativeFrameMaterials(bool paint) {
     paints_with_native = paint;
   }
   bool is_visible() const { return true; }
-  bool uses_toolbar_color = false;
+  bool uses_sidebar_theme = false;
   bool paints_with_native = false;
 };
 struct VerticalTabStripRegionView {
@@ -75,19 +75,19 @@ int main() {
   VerticalTabStripRegionView sidebar;
   unsigned checks = 0;
   unsigned failed = 0;
-  auto case_for = [&](const char* title, Style style, bool toolbar_fill,
+  auto case_for = [&](const char* title, Style style, bool sidebar_fill,
                       bool native_paint) {
     ++checks;
     sidebar.SetFloatingStyleForLayout(style, 0, false);
-    if (sidebar.backing.uses_toolbar_color != toolbar_fill ||
+    if (sidebar.backing.uses_sidebar_theme != sidebar_fill ||
         sidebar.backing.paints_with_native != native_paint) {
       ++failed;
-      std::printf("Failed %s: toolbar=%d native=%d\n", title,
-                  sidebar.backing.uses_toolbar_color,
+      std::printf("Failed %s: sidebar_theme=%d native=%d\n", title,
+                  sidebar.backing.uses_sidebar_theme,
                   sidebar.backing.paints_with_native);
     }
   };
-  case_for("pinned and windowed", Style::kNone, false, false);
+  case_for("pinned and windowed", Style::kNone, true, true);
   sidebar.browser.fullscreen = true;
   case_for("enter fullscreen without changed geometry", Style::kNone, true, true);
   case_for("pinned and expanded on hover", Style::kAttachedLeading, true, true);
@@ -104,8 +104,8 @@ int main() {
   sidebar.browser.materials = true;
   case_for("materials eligible again", Style::kNone, true, true);
   sidebar.browser.fullscreen = false;
-  case_for("exit fullscreen without changed geometry", Style::kNone, false, false);
-  if (!failed) std::printf("PASS: %u fullscreen sidebar backing cases\n", checks);
+  case_for("exit fullscreen without changed geometry", Style::kNone, true, true);
+  if (!failed) std::printf("PASS: %u pinned sidebar parity policy cases\n", checks);
   return failed != 0;
 }
 '''

@@ -63,25 +63,24 @@ reduced-motion handling, and webpage fullscreen continues to hide the sidebar.
 
 [Paired build and native checks](../builds/2026-12-02-native-sidebar-pin-animation.json)
 
-## Pinned sidebar backing in app fullscreen
+## Pinned sidebar backing
 
 [Issue #65](https://github.com/leebyron/lune-browser/issues/65) showed two flat
 grays in the pinned sidebar while the adjacent page pixel stayed white.
-The pinned sidebar previously exposed the browser window's behind-window
-AppKit material. In macOS app fullscreen, it now paints the opaque toolbar
-theme color. Apply the paint policy before returning from an unchanged layout
-so entering or leaving fullscreen can update the backing at the same geometry.
-Windowed mode uses the native frame material, and a detached sidebar uses its
-existing glass surface during pinning and unpinning.
+Using an opaque fill first stabilized app fullscreen, then exposed a difference
+between windowed and fullscreen shades.
 
-The accepted Native Light preview measured white. The Native Dark preview
-measured `#1E1E1E`. Repeated clicks and text selections stayed steady in the
-preview. Both sidebar sides, pinned and hidden toolbar states, and the
-webpage-fullscreen control passed. The intermittent trigger on the work Mac
-remains unverified.
+Paint the same opaque backing for the pinned sidebar in a window and in macOS
+app fullscreen. The Native palette uses `#EDEDED` in Light and `#252525` in
+Dark, based on blank sidebar samples from Finder and Preview on macOS 27.2.1.
+Browser-defined palettes use the native frame's tint strength over a fixed
+neutral base. Resolve the color from the owning browser's appearance at paint
+time. Refresh the paint policy before the unchanged-layout fast path. Detached
+sidebars continue to use adaptive glass, and webpage fullscreen hides the
+sidebar.
 
-Run the focused paint-policy fixture against either prepared architecture with
-`python3 scripts/check-pinned-fullscreen-sidebar-backing.py SOURCE --arch arm64`
-or `--arch x86_64`.
+Run `python3 scripts/check-pinned-fullscreen-sidebar-backing.py SOURCE --arch arm64`
+or `--arch x86_64` for the focused paint-policy fixture.
 
-[Paired build and validation record](../builds/2026-12-07-pinned-fullscreen-sidebar-backing.json)
+[Paired build and native color checks](../builds/2026-12-08-pinned-sidebar-color-parity.json) ·
+[Initial fullscreen investigation](../builds/2026-12-07-pinned-fullscreen-sidebar-backing.json)
