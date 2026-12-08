@@ -23,6 +23,15 @@ no side meets the 75% minimum at the requested size, the preview shrinks at
 the viewport’s aspect ratio. Moving or resizing the browser window triggers
 a fresh placement check.
 AppKit animates the entrance from that anchor when system motion is enabled.
+The preview uses the source browser window’s color scheme from preload through
+expansion. A site that follows the browser’s appearance therefore stays light
+when Lune is set to Light on a dark desktop, and stays dark in the reverse case.
+Click and hover previews attach Chromium’s tab preference helper before
+navigation, so changes to profile settings such as the default font size reach
+the page while the preview is open. The destination’s saved site zoom applies
+independently of the preview’s Page scale. With macOS Reduce Motion enabled,
+the page sees the reduced-motion preference and the native preview opens,
+closes, and expands into a tab without animation.
 The page extends to the native rounded corners. On macOS 14 and later, the
 popover clips a reflection of the live page edge into its arrow, so scrolling
 content and the surrounding page background meet at the same seam.
@@ -110,5 +119,17 @@ With the 32-point keep-open distance, a live pointer test held the preview
 open at exactly 32 points from an edge and dismissed it at 33. Diagonal
 movements past a corner also respected the radial distance.
 
+The [display preference fixture](../../../scripts/fixtures/link-peek-preferences.html)
+can be served over local HTTP to compare the page’s initial and current settings
+in a preview and after expansion. In the arm64 preview build, changing the default
+font from 20 to 26 pixels updated the open preview before expansion. The
+destination retained its saved 120% site zoom and loaded once. With Reduce Motion
+enabled, expansion reported one viewport width. With motion enabled, it reported
+twelve. Increased contrast and forced page colors were both visible to the page
+from its first script through expansion.
+
 The [paired build verification](../builds/2026-12-08-hover-link-peek.json)
 records the macOS input and the checks run for its adoption.
+The [display preference verification](../builds/2026-12-08-link-peek-display-preferences.json)
+records the appearance, live font size, site zoom, contrast, and motion checks
+for the updated macOS input.
