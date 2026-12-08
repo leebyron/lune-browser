@@ -92,6 +92,9 @@ def check_ui(request, path, internal_icons=False, icon_hashes=None):
         'helium.browser.vertical_pinned_tabs_per_row': 4,
         'helium.command_bar.enabled': True,
         'helium.link_peek.enabled': False,
+        'helium.link_peek.hover_enabled': False,
+        'helium.link_peek.popover_size': 50,
+        'helium.link_peek.page_scale': 50,
         'vertical_tabs.expand_on_hover': True,
     }
 
