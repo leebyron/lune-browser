@@ -1,0 +1,43 @@
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.cc
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.cc
+@@ -76,6 +76,21 @@ bool IsPreviewableLink(const GURL& url)
+   return url.SchemeIsHTTPOrHTTPS() && !IsDownloadUrl(url);
+ }
+ 
++std::unique_ptr<content::WebContents> CreatePeekContents(
++    const content::WebContents::CreateParams& params,
++    content::WebContents* source) {
++  auto contents = content::WebContents::Create(params);
++  // The native popover has no Views WebView to supply the browser theme.
++  // Observe the source window before navigation, including during preload.
++  if (source) {
++    if (auto* widget = views::Widget::GetWidgetForNativeWindow(
++            source->GetTopLevelNativeWindow())) {
++      contents->SetColorProviderSource(widget);
++    }
++  }
++  return contents;
++}
++
+ // Only the document request starts during dwell. Hold its response until the
+ // popover has a viewport, so a cancelled hover never runs the page's scripts.
+ struct HoverPreload : public base::SupportsUserData::Data {
+@@ -281,7 +296,7 @@ std::unique_ptr<content::WebContents> He
+     content::WebContents& source, const GURL& url) {
+   content::WebContents::CreateParams params(source.GetBrowserContext());
+   params.initially_hidden = true;
+-  auto contents = content::WebContents::Create(params);
++  auto contents = CreatePeekContents(params, &source);
+   contents->SetUserData(&HoverPreload::kKey, std::make_unique<HoverPreload>());
+   content::NavigationController::LoadURLParams load(url);
+   load.transition_type = ui::PAGE_TRANSITION_LINK;
+@@ -317,7 +332,8 @@ bool HeliumLinkPeekController::Show(
+     std::unique_ptr<content::WebContents> preload) {
+   preview_url_ = url;
+   content::WebContents::CreateParams params(browser_->GetProfile());
+-  preview_contents_ = preload ? std::move(preload) : content::WebContents::Create(params);
++  preview_contents_ = preload ? std::move(preload)
++                              : CreatePeekContents(params, source);
+   preview_blocker_.SetHoverPreview(on_hover);
+   preview_contents_->SetDelegate(&preview_blocker_);
+   // A bare WebContents has no favicon driver, so pages never download icons
