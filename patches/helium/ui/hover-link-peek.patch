@@ -1,0 +1,2635 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -454,6 +454,18 @@
+     <message name="IDS_SETTINGS_LINK_PEEK" desc="Label for the toggle that enables the native link peek preview.">
+       Link peek
+     </message>
++    <message name="IDS_SETTINGS_HOVER_LINK_PEEK" desc="Name of the switch for link previews on hover.">
++      Link Peek on hover
++    </message>
++    <message name="IDS_SETTINGS_HOVER_LINK_PEEK_SIZE" desc="Setting for the size of the Link Peek popover.">
++      Preview size
++    </message>
++    <message name="IDS_SETTINGS_HOVER_LINK_PEEK_SCALE" desc="Setting for how large the page is drawn inside the Link Peek popover.">
++      Page scale
++    </message>
++    <message name="IDS_SETTINGS_HOVER_LINK_PEEK_DESCRIPTION" desc="Description of how to preview a link on hover.">
++      Pause over a link that opens in a new tab, or hold Shift while hovering over a link.
++    </message>
+     <message name="IDS_SETTINGS_LINK_PEEK_DESCRIPTION" desc="Description for the link peek toggle in appearance settings.">
+       Preview Shift+click and force-new-tab links in a floating window instead of opening them right away
+     </message>
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -9,6 +9,10 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/helium/helium_hover_link_peek.h"
++#include "third_party/blink/public/mojom/frame/hovered_link_host.mojom.h"
++#endif
+ #include "build/chromeos_buildflags.h"
+ #include "chrome/browser/accessibility/accessibility_labels_service.h"
+ #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
+@@ -470,6 +474,10 @@ void PopulateChromeFrameBinders(
+   map->Add<blink::mojom::AnchorElementMetricsHost>(
+       &NavigationPredictor::Create);
+ 
++#if BUILDFLAG(IS_MAC)
++  map->Add<blink::mojom::HoveredLinkHost>(&HeliumHoverLinkPeek::Bind);
++#endif
++
+   map->Add<blink::mojom::LCPCriticalPathPredictorHost>(
+       &predictors::LCPCriticalPathPredictorHost::Create);
+ 
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -361,6 +361,12 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumLinkPeekEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumHoverLinkPeekEnabled] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumHoverLinkPeekSize] =
++      settings_api::PrefType::kNumber;
++  (*s_allowlist)[::prefs::kHeliumHoverLinkPeekScale] =
++      settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kShiftRightClickContextMenu] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kShowZoomIndicator] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -132,6 +132,29 @@ export function getHtml(this: SettingsAp
+         label="$i18n{linkPeekEnabled}"
+         sub-label="$i18n{linkPeekEnabledDescription}">
+     </settings-toggle-button>
++    <settings-toggle-button class="hr"
++        pref-key="helium.link_peek.hover_enabled"
++        label="$i18n{hoverLinkPeekEnabled}"
++        sub-label="$i18n{hoverLinkPeekEnabledDescription}">
++    </settings-toggle-button>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        $i18n{hoverLinkPeekSize} · ${this.formatPercentage_(this.hoverSizePref_?.value ?? 50)}
++      </div>
++      <settings-slider id="hoverLinkPeekSize" pref-key="helium.link_peek.popover_size"
++          .ticks="${this.hoverSizeTicks_}" label-aria="$i18n{hoverLinkPeekSize}"
++          label-min="${this.formatPercentage_(20)}" label-max="${this.formatPercentage_(60)}">
++      </settings-slider>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        $i18n{hoverLinkPeekScale} · ${this.formatPercentage_(this.hoverScalePref_?.value ?? 50)}
++      </div>
++      <settings-slider id="hoverLinkPeekScale" pref-key="helium.link_peek.page_scale"
++          .ticks="${this.hoverScaleTicks_}" label-aria="$i18n{hoverLinkPeekScale}"
++          label-min="${this.formatPercentage_(20)}" label-max="${this.formatPercentage_(100)}">
++      </settings-slider>
++    </div>
+ </if>
+     <div id="toolbarRow" class="settings-row">
+       <cr-link-row id="customizeToolbar" label="$i18n{customizeToolbar}"
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -213,6 +213,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   // Native link peek (Settings > Appearance > Link peek), off by default.
+   // With it on, new-tab clicks open a floating preview instead of navigating.
+   registry->RegisterBooleanPref(prefs::kHeliumLinkPeekEnabled, false);
++  registry->RegisterBooleanPref(prefs::kHeliumHoverLinkPeekEnabled, false);
++  registry->RegisterIntegerPref(prefs::kHeliumHoverLinkPeekSize, 50);
++  registry->RegisterIntegerPref(prefs::kHeliumHoverLinkPeekScale, 50);
+ 
+   registry->RegisterIntegerPref(prefs::kHeliumVerticalPinnedTabsPerRow, 4);
+ 
+--- a/chrome/browser/ui/helium/BUILD.gn
++++ b/chrome/browser/ui/helium/BUILD.gn
+@@ -30,6 +30,8 @@ source_set("helium_layout_state_controll
+ 
+ source_set("helium_link_peek") {
+   sources = [
++    "helium_hover_link_peek.h",
++    "helium_hover_link_peek_mac.mm",
+     "helium_link_peek_controller.cc",
+     "helium_link_peek_controller.h",
+     "helium_link_peek_modifiers.h",
+@@ -45,6 +47,8 @@ source_set("helium_link_peek") {
+   ]
+ 
+   deps = [
++    "//base:i18n",
++    "//chrome/app:generated_resources",
+     "//chrome/browser/bookmarks",
+     "//chrome/browser/favicon",
+     "//chrome/browser/history",
+@@ -61,14 +65,24 @@ source_set("helium_link_peek") {
+     "//components/search_engines",
+     "//components/tabs:public",
+     "//components/vector_icons",
++    "//components/viz/common",
+     "//content/public/browser",
++    "//mojo/public/cpp/bindings",
++    "//skia",
++    "//third_party/blink/public/mojom:mojom_platform",
+     "//ui/base",
+     "//ui/color",
++    "//ui/compositor",
+     "//ui/events",
+     "//ui/gfx",
++    "//ui/gfx/animation",
+     "//ui/views",
+     "//ui/views/controls/webview",
+   ]
++  frameworks = [
++    "AppKit.framework",
++    "QuartzCore.framework",
++  ]
+ }
+ 
+ source_set("helium_command_bar") {
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_hover_link_peek.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_HOVER_LINK_PEEK_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_HOVER_LINK_PEEK_H_
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++
++#include "base/memory/weak_ptr.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++class GURL;
++class HeliumLinkPeekController;
++
++namespace blink::mojom {
++class HoveredLinkHost;
++}
++
++namespace content {
++class RenderFrameHost;
++class WebContents;
++}
++
++class HeliumHoverLinkPeek {
++ public:
++  static void Bind(
++      content::RenderFrameHost* frame,
++      mojo::PendingReceiver<blink::mojom::HoveredLinkHost> receiver);
++  static std::unique_ptr<HeliumHoverLinkPeek> Create(
++      base::WeakPtr<HeliumLinkPeekController> controller);
++
++  virtual ~HeliumHoverLinkPeek() = default;
++
++  virtual void UpdateLink(content::RenderFrameHost& frame,
++                          int32_t node_id,
++                          const GURL& url,
++                          bool opens_new_context) = 0;
++  virtual bool Show(content::WebContents& source,
++                    content::WebContents& preview) = 0;
++  virtual void Close() = 0;
++  virtual void SetBackgroundColor(std::optional<SkColor> color) = 0;
++  virtual content::WebContents* GetSource() const = 0;
++};
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_HOVER_LINK_PEEK_H_
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_hover_link_peek_mac.mm
+@@ -0,0 +1,1386 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_hover_link_peek.h"
++
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/apple/scoped_cftyperef.h"
++#include "base/functional/bind.h"
++#include "base/memory/self_deleting.h"
++#include "base/i18n/number_formatting.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/helium/helium_link_peek_controller.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "components/viz/common/surfaces/surface_id.h"
++#include "content/public/browser/document_service.h"
++#include "content/public/browser/native_web_contents_appearance_mac.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/visibility.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "content/public/browser/web_contents.h"
++#include "services/network/public/mojom/web_sandbox_flags.mojom.h"
++#include "skia/ext/skia_utils_mac.h"
++#include "third_party/blink/public/mojom/frame/hovered_link_host.mojom.h"
++#include "third_party/skia/include/utils/mac/SkCGUtils.h"
++#include "ui/base/l10n/l10n_util_mac.h"
++#include "ui/compositor/compositor.h"
++#include "ui/compositor/layer_surface.h"
++#include "ui/views/widget/widget.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/gfx/native_ui_types.h"
++#include "url/gurl.h"
++
++namespace {
++
++enum class PeekCommand { kOpenTab, kOpenSplit, kToggle, kSize, kScale };
++using CommandCallback = base::RepeatingCallback<void(PeekCommand, int)>;
++
++constexpr auto kDwell = base::Seconds(2);
++constexpr auto kShiftDwell = base::Milliseconds(750);
++constexpr auto kPreloadLead = base::Milliseconds(300);
++constexpr auto kRepeatDwell = base::Milliseconds(500);
++constexpr auto kRepeatWindow = base::Seconds(3);
++constexpr auto kPromotionDuration = base::Milliseconds(240);
++constexpr auto kPromotionCopyTimeout = base::Milliseconds(160);
++constexpr auto kHandoffTimeout = base::Seconds(1);
++constexpr auto kNativeCommitDelay = base::Milliseconds(50);
++constexpr NSTimeInterval kExitDuration = 0.11;
++constexpr CGFloat kCursorGap = 16;
++constexpr auto kPollInterval = base::Milliseconds(32);
++constexpr CGFloat kRetentionRadius = 32;
++// Leave room for AppKit's arrow and window margins when selecting an edge.
++constexpr CGFloat kPopoverClearance = 28;
++constexpr CGFloat kMinimumWindowFraction = 0.75;
++
++// Keep the arrow base clear of the glass popover's rounded corners.
++constexpr CGFloat kArrowCornerInset = 34;
++
++struct Placement {
++  NSRectEdge edge = NSMinYEdge;
++  CGFloat scale = 0;
++  NSPoint tip = NSZeroPoint;
++};
++
++CGFloat WindowFraction(NSRect frame, NSRect window) {
++  if (NSIsEmptyRect(frame)) {
++    return 0;
++  }
++  const NSRect inside = NSIntersectionRect(frame, window);
++  return inside.size.width * inside.size.height /
++         (frame.size.width * frame.size.height);
++}
++
++// Slide along the edge while keeping the tip on the cursor's axis. If the
++// parent is partly offscreen, the display's usable bounds take precedence.
++CGFloat CrossOrigin(CGFloat breadth, CGFloat cursor,
++                    CGFloat screen_min, CGFloat screen_max,
++                    CGFloat parent_min, CGFloat parent_max,
++                    bool slide_arrow) {
++  const CGFloat screen_end = std::max(screen_min, screen_max - breadth);
++  const CGFloat centered = std::clamp(cursor - breadth / 2, screen_min, screen_end);
++  if (!slide_arrow) {
++    return centered;
++  }
++  const CGFloat travel = std::max<CGFloat>(0, breadth / 2 - kArrowCornerInset);
++  const CGFloat middle = cursor - breadth / 2;
++  const CGFloat low = std::clamp(middle - travel, screen_min, screen_end);
++  const CGFloat high = std::clamp(middle + travel, screen_min, screen_end);
++  // Both endpoints give maximum overlap when the preview exceeds the parent.
++  const CGFloat end = parent_max - breadth;
++  return std::clamp(std::clamp(centered, std::min(parent_min, end),
++                               std::max(parent_min, end)), low, high);
++}
++
++Placement PlacePreview(NSSize viewport, NSRect screen, NSRect window,
++                       NSPoint cursor, CGFloat target_size, bool slide_arrow) {
++  Placement best;
++  CGFloat best_fraction = 0;
++  CGFloat best_room = 0;
++  for (NSRectEdge edge : {NSMaxXEdge, NSMinXEdge, NSMinYEdge, NSMaxYEdge}) {
++    const bool horizontal = edge == NSMaxXEdge || edge == NSMinXEdge;
++    const bool positive = edge == NSMaxXEdge || edge == NSMaxYEdge;
++    const CGFloat along = horizontal ? cursor.x : cursor.y;
++    const CGFloat across = horizontal ? cursor.y : cursor.x;
++    const CGFloat screen_min = horizontal ? NSMinY(screen) : NSMinX(screen);
++    const CGFloat screen_max = horizontal ? NSMaxY(screen) : NSMaxX(screen);
++    const CGFloat parent_min = horizontal ? NSMinY(window) : NSMinX(window);
++    const CGFloat parent_max = horizontal ? NSMaxY(window) : NSMaxX(window);
++    const CGFloat room = positive
++        ? (horizontal ? NSMaxX(screen) : NSMaxY(screen)) - along
++        : along - (horizontal ? NSMinX(screen) : NSMinY(screen));
++    const CGFloat tip = along + (positive ? kCursorGap : -kCursorGap);
++    CGFloat scale = std::min({target_size,
++        (room - kCursorGap - kPopoverClearance) /
++            (horizontal ? viewport.width : viewport.height),
++        (screen_max - screen_min - kPopoverClearance) /
++            (horizontal ? viewport.height : viewport.width)});
++    if (scale <= 0) {
++      continue;
++    }
++    auto fraction_at = [&](CGFloat size) {
++      const CGFloat width = viewport.width * size + kPopoverClearance;
++      const CGFloat height = viewport.height * size + kPopoverClearance;
++      const CGFloat cross = CrossOrigin(horizontal ? height : width, across,
++          screen_min, screen_max, parent_min, parent_max, slide_arrow);
++      const CGFloat origin = positive ? tip : tip - (horizontal ? width : height);
++      return WindowFraction(NSMakeRect(horizontal ? origin : cross,
++                                       horizontal ? cross : origin, width, height),
++                            window);
++    };
++    CGFloat fraction = fraction_at(scale);
++    // At the requested size, the right side may use the allowed overhang
++    // even when another side would lie entirely within the browser window.
++    if (edge == NSMaxXEdge && scale == target_size &&
++        fraction >= kMinimumWindowFraction) {
++      return {edge, scale, NSMakePoint(tip, across)};
++    }
++    if (fraction < kMinimumWindowFraction) {
++      CGFloat low = 0;
++      while ((scale - low) * std::max(viewport.width, viewport.height) > 0.5) {
++        const CGFloat mid = (low + scale) / 2;
++        if (fraction_at(mid) >= kMinimumWindowFraction) {
++          low = mid;
++        } else {
++          scale = mid;
++        }
++      }
++      scale = low;
++      fraction = fraction_at(scale);
++    }
++    // Otherwise choose the largest fit, using overlap and available room
++    // to distinguish sides that can accommodate the same size.
++    const CGFloat parent_room = positive
++        ? (horizontal ? NSMaxX(window) : NSMaxY(window)) - tip
++        : tip - (horizontal ? NSMinX(window) : NSMinY(window));
++    if (scale > best.scale || (scale == best.scale &&
++        (fraction > best_fraction || (fraction == best_fraction &&
++         best.edge != NSMaxXEdge && parent_room > best_room)))) {
++      best = {edge, scale, horizontal ? NSMakePoint(tip, across)
++                                      : NSMakePoint(across, tip)};
++      best_fraction = fraction;
++      best_room = parent_room;
++    }
++  }
++  return best;
++}
++
++NSRect ScreenBounds(NSView* view) {
++  return [view.window convertRectToScreen:[view convertRect:view.bounds
++                                                    toView:nil]];
++}
++
++bool WithinRetentionRadius(NSPoint point, NSRect bounds) {
++  const CGFloat dx = point.x -
++      std::clamp(point.x, NSMinX(bounds), NSMaxX(bounds));
++  const CGFloat dy = point.y -
++      std::clamp(point.y, NSMinY(bounds), NSMaxY(bounds));
++  return std::hypot(dx, dy) <= kRetentionRadius;
++}
++
++// Keep the renderer surface on screen while the tab attaches it to the
++// browser compositor. The temporary widget receives the same Viz frames.
++struct LiveHandoff {
++  views::Widget widget;
++  std::unique_ptr<ui::LayerSurface> surface;
++};
++
++void AfterNativeCommit(base::OnceClosure task) {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, std::move(task), kNativeCommitDelay);
++}
++
++void WaitForVisibleFrame(content::WebContents& contents,
++                         base::OnceClosure callback) {
++  contents.GetPrimaryMainFrame()->InsertVisualStateCallback(base::BindOnce(
++      [](base::WeakPtr<content::WebContents> contents,
++         base::OnceClosure callback, bool ready) {
++        auto* view = ready && contents ? contents->GetRenderWidgetHostView()
++                                       : nullptr;
++        if (!view) {
++          return;
++        }
++        // Viz may still be waiting to activate the submitted renderer frame.
++        // Check the new surface before waiting for the window to present it.
++        view->CopyFromSurfaceSecure(
++            gfx::Rect(), gfx::Size(1, 1), kHandoffTimeout,
++            base::BindPostTaskToCurrentDefault(base::BindOnce(
++                [](base::WeakPtr<content::WebContents> contents,
++                   base::OnceClosure callback,
++                   const content::CopyFromSurfaceResult& result) {
++                  if (contents && result.has_value()) {
++                    content::RequestWebContentsViewPresentation(
++                        *contents, std::move(callback));
++                  }
++                },
++                contents, std::move(callback))));
++      },
++      contents.GetWeakPtr(), std::move(callback)));
++}
++
++CALayer* AddPromotionCover(NSView* stage,
++                          NSRect bounds,
++                          const SkBitmap* bitmap) {
++  if (!bitmap || bitmap->drawsNothing()) {
++    return nil;
++  }
++  base::apple::ScopedCFTypeRef<CGImageRef> image(SkCreateCGImageRef(*bitmap));
++  if (!image) {
++    return nil;
++  }
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  CALayer* cover = [CALayer layer];
++  cover.frame = NSRectToCGRect(bounds);
++  cover.zPosition = 1;
++  cover.contents = (__bridge id)image.get();
++  cover.contentsGravity = kCAGravityResize;
++  [stage.layer addSublayer:cover];
++  [CATransaction commit];
++  return cover;
++}
++
++// Physical view size and the backing page's layout size are independent.
++NSSize PageViewport(NSSize content, CGFloat scale) {
++  return NSMakeSize(std::round(content.width / scale),
++                    std::round(content.height / scale));
++}
++
++void LayoutPage(NSView* clip,
++                NSView* host,
++                NSView* page,
++                NSRect frame,
++                CGFloat scale) {
++  const NSSize viewport = PageViewport(frame.size, scale);
++  const NSRect logical_bounds =
++      NSMakeRect(0, 0, viewport.width, viewport.height);
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  clip.frame = frame;
++  host.layer.affineTransform = CGAffineTransformIdentity;
++  host.frame = logical_bounds;
++  page.frame = logical_bounds;
++  // Scale only the backing layer. Chromium measures its viewport by
++  // converting the native view's bounds to window coordinates.
++  const CGPoint anchor = host.layer.anchorPoint;
++  host.layer.affineTransform = CGAffineTransformMake(
++      scale, 0, 0, scale, (scale - 1) * viewport.width * anchor.x,
++      (scale - 1) * viewport.height * anchor.y);
++  [CATransaction commit];
++}
++
++}  // namespace
++
++// AppKit exposes the popover window's arrow position independently of its
++// frame on supported systems. Keep the default AppKit placement if absent.
++@protocol HeliumPopoverArrow <NSObject>
++@property(nonatomic) NSPoint anchorPoint;
++@end
++
++namespace {
++bool CanSlidePopoverArrow(NSWindow* window) {
++  return [window respondsToSelector:@selector(anchorPoint)] &&
++         [window respondsToSelector:@selector(setAnchorPoint:)];
++}
++
++void SlidePopoverArrow(NSWindow* window, NSRectEdge edge, NSPoint tip,
++                      NSRect screen, NSRect parent) {
++  if (!CanSlidePopoverArrow(window)) {
++    return;
++  }
++  const bool horizontal = edge == NSMaxXEdge || edge == NSMinXEdge;
++  const NSRect frame = window.frame;
++  NSPoint origin = frame.origin;
++  if (horizontal) {
++    origin.y = std::round(CrossOrigin(NSHeight(frame), tip.y,
++        NSMinY(screen), NSMaxY(screen), NSMinY(parent), NSMaxY(parent), true));
++  } else {
++    origin.x = std::round(CrossOrigin(NSWidth(frame), tip.x,
++        NSMinX(screen), NSMaxX(screen), NSMinX(parent), NSMaxX(parent), true));
++  }
++  id<HeliumPopoverArrow> arrow = (id<HeliumPopoverArrow>)window;
++  if (!NSEqualPoints(frame.origin, origin)) {
++    [window setFrameOrigin:origin];
++  }
++  NSPoint point = arrow.anchorPoint;
++  if (horizontal) {
++    point.y = tip.y - NSMinY(window.frame);
++  } else {
++    point.x = tip.x - NSMinX(window.frame);
++  }
++  if (!NSEqualPoints(arrow.anchorPoint, point)) {
++    arrow.anchorPoint = point;
++  }
++}
++}  // namespace
++
++@interface HeliumHoverPeekInputView : NSView
++@property(nonatomic, weak) NSView* pageHost;
++@property(nonatomic) CGFloat pageScale;
++@property(nonatomic) BOOL menuOpen;
++@property(nonatomic) BOOL hoverEnabled;
++@property(nonatomic) int hoverSize;
++@property(nonatomic) int hoverScale;
++- (instancetype)initWithFrame:(NSRect)frame callback:(CommandCallback)callback;
++@end
++
++@implementation HeliumHoverPeekInputView {
++  CommandCallback _callback;
++  BOOL _pressed;
++}
++
++@synthesize pageHost = _pageHost;
++@synthesize pageScale = _pageScale;
++@synthesize menuOpen = _menuOpen;
++@synthesize hoverEnabled = _hoverEnabled;
++@synthesize hoverSize = _hoverSize;
++@synthesize hoverScale = _hoverScale;
++
++- (instancetype)initWithFrame:(NSRect)frame callback:(CommandCallback)callback {
++  if ((self = [super initWithFrame:frame])) {
++    _callback = std::move(callback);
++  }
++  return self;
++}
++
++- (BOOL)acceptsFirstResponder {
++  return YES;
++}
++
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++
++- (void)resetCursorRects {
++  [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
++}
++
++- (void)mouseDown:(NSEvent*)event {
++  if (event.modifierFlags & NSEventModifierFlagControl) {
++    [self rightMouseDown:event];
++    return;
++  }
++  _pressed = YES;
++}
++
++- (void)mouseUp:(NSEvent*)event {
++  const BOOL pressed = std::exchange(_pressed, NO);
++  if (pressed && NSPointInRect([self convertPoint:event.locationInWindow
++                                         fromView:nil],
++                                self.bounds)) {
++    [self runCommand:PeekCommand::kOpenTab percent:0];
++  }
++}
++
++- (void)otherMouseDown:(NSEvent*)event {
++}
++
++- (void)otherMouseUp:(NSEvent*)event {
++}
++
++- (void)scrollWheel:(NSEvent*)event {
++  NSView* host = self.pageHost;
++  const CGFloat scale = self.pageScale;
++  if (!host || scale <= 0) {
++    return;
++  }
++  const NSPoint visual = [self convertPoint:event.locationInWindow
++                                    fromView:nil];
++  const NSPoint logical = NSMakePoint(visual.x / scale, visual.y / scale);
++  const NSPoint mapped = [host convertPoint:logical toView:nil];
++  NSView* target = [host hitTest:[host.superview convertPoint:mapped fromView:nil]];
++  if (!target || target == host) {
++    return;
++  }
++  if (scale == 1) {
++    [target scrollWheel:event];
++    return;
++  }
++  if (!event.CGEvent) {
++    return;
++  }
++  base::apple::ScopedCFTypeRef<CGEventRef> scroll(
++      CGEventCreateCopy(event.CGEvent));
++  if (!scroll) {
++    return;
++  }
++  // Preserve the wheel deltas, phase, and momentum. A CG-backed NSEvent
++  // has no source window, so Chromium interprets its location in the
++  // receiving view's window. Account for AppKit's screen-axis flip.
++  const CGFloat screen_height = NSScreen.screens.firstObject.frame.size.height;
++  CGEventSetLocation(scroll.get(), CGPointMake(mapped.x, screen_height - mapped.y));
++  [target scrollWheel:[NSEvent eventWithCGEvent:scroll.get()]];
++}
++
++- (void)magnifyWithEvent:(NSEvent*)event {
++}
++
++- (void)smartMagnifyWithEvent:(NSEvent*)event {
++}
++
++- (void)swipeWithEvent:(NSEvent*)event {
++}
++
++- (void)rightMouseDown:(NSEvent*)event {
++  NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
++  menu.autoenablesItems = NO;
++  [self addItem:IDS_CONTENT_CONTEXT_OPENLINKNEWTAB
++       command:PeekCommand::kOpenTab
++        toMenu:menu];
++  [self addItem:IDS_CONTENT_CONTEXT_OPENLINKSPLITVIEW
++       command:PeekCommand::kOpenSplit
++        toMenu:menu];
++  [menu addItem:NSMenuItem.separatorItem];
++  [self addItem:IDS_SETTINGS_HOVER_LINK_PEEK
++       command:PeekCommand::kToggle
++        toMenu:menu].state =
++      self.hoverEnabled ? NSControlStateValueOn : NSControlStateValueOff;
++  [self addPercentageMenu:IDS_SETTINGS_HOVER_LINK_PEEK_SIZE
++                  command:PeekCommand::kSize
++                  current:self.hoverSize
++                  options:{20, 25, 30, 35, 40, 45, 50, 55, 60}
++                   toMenu:menu];
++  [self addPercentageMenu:IDS_SETTINGS_HOVER_LINK_PEEK_SCALE
++                  command:PeekCommand::kScale
++                  current:self.hoverScale
++                  options:{20, 25, 33, 40, 50, 60, 67, 75, 85, 100}
++                   toMenu:menu];
++  HeliumHoverPeekInputView* tracking_view = self;
++  tracking_view.menuOpen = YES;
++  [NSMenu popUpContextMenu:menu withEvent:event forView:tracking_view];
++  tracking_view.menuOpen = NO;
++}
++
++- (NSMenuItem*)addItem:(int)title
++              command:(PeekCommand)command
++               toMenu:(NSMenu*)menu {
++  NSMenuItem* item = [[NSMenuItem alloc]
++      initWithTitle:l10n_util::GetNSStringWithFixup(title)
++             action:@selector(performMenuCommand:)
++      keyEquivalent:@""];
++  item.target = self;
++  item.tag = static_cast<NSInteger>(command);
++  [menu addItem:item];
++  return item;
++}
++
++- (void)addPercentageMenu:(int)title
++                  command:(PeekCommand)command
++                  current:(int)current
++                  options:(std::vector<int>)options
++                   toMenu:(NSMenu*)menu {
++  NSMenuItem* group = [[NSMenuItem alloc]
++      initWithTitle:l10n_util::GetNSStringWithFixup(title)
++             action:nil
++      keyEquivalent:@""];
++  group.submenu = [[NSMenu alloc] initWithTitle:group.title];
++  group.submenu.autoenablesItems = NO;
++
++  auto position = std::ranges::lower_bound(options, current);
++  if (position == options.end() || *position != current) {
++    options.insert(position, current);
++  }
++  for (int percent : options) {
++    NSMenuItem* item = [[NSMenuItem alloc]
++        initWithTitle:base::SysUTF16ToNSString(base::FormatPercent(percent))
++               action:@selector(performMenuCommand:)
++        keyEquivalent:@""];
++    item.target = self;
++    item.tag = static_cast<NSInteger>(command);
++    item.representedObject = @(percent);
++    item.state = percent == current ? NSControlStateValueOn
++                                    : NSControlStateValueOff;
++    [group.submenu addItem:item];
++  }
++  [menu addItem:group];
++}
++
++- (void)performMenuCommand:(NSMenuItem*)item {
++  [self runCommand:static_cast<PeekCommand>(item.tag)
++           percent:[item.representedObject intValue]];
++}
++
++- (void)runCommand:(PeekCommand)command percent:(int)percent {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(_callback, command, percent));
++}
++@end
++
++// Draw a second instance of the same composited page across the body edge.
++// The system popover mask exposes just the portion inside its arrow.
++@interface HeliumHoverPeekEdgeView : NSView
++@end
++
++@implementation HeliumHoverPeekEdgeView
++- (CALayer*)makeBackingLayer {
++  return [CAReplicatorLayer layer];
++}
++@end
++
++@interface HeliumHoverPeekRootView : NSView
++@property(nonatomic, weak) HeliumHoverPeekInputView* inputView;
++@property(nonatomic, weak) NSView* pageContainer;
++@property(nonatomic, weak) NSView* pageHost;
++@property(nonatomic, strong) HeliumHoverPeekEdgeView* edgeView;
++@property(nonatomic) NSPoint screenAnchor;
++@property(nonatomic, weak) NSView* page;
++@property(nonatomic) CGFloat scale;
++@end
++
++@implementation HeliumHoverPeekRootView
++@synthesize inputView = _inputView;
++@synthesize pageContainer = _pageContainer;
++@synthesize pageHost = _pageHost;
++@synthesize edgeView = _edgeView;
++@synthesize screenAnchor = _screenAnchor;
++@synthesize page = _page;
++@synthesize scale = _scale;
++
++- (void)layout {
++  [super layout];
++  const NSRect page = self.safeAreaRect;
++  self.inputView.frame = page;
++  self.edgeView.frame = self.bounds;
++  if (self.scale <= 0 || self.pageContainer.superview != self.edgeView) {
++    return;
++  }
++  LayoutPage(self.pageContainer, self.pageHost, self.page, page, self.scale);
++  if (!self.window || NSIsEmptyRect(page)) {
++    return;
++  }
++  const NSPoint anchor = [self.edgeView convertPoint:
++      [self.window convertPointFromScreen:self.screenAnchor] fromView:nil];
++  const std::array<CGFloat, 4> distances = {
++      anchor.x - NSMinX(page), NSMaxX(page) - anchor.x,
++      anchor.y - NSMinY(page), NSMaxY(page) - anchor.y};
++  const auto edge = std::ranges::min_element(distances) - distances.begin();
++  const bool horizontal = edge < 2;
++  const CGFloat seam = horizontal ? (edge == 0 ? NSMinX(page) : NSMaxX(page))
++                                  : (edge == 2 ? NSMinY(page) : NSMaxY(page));
++  CAReplicatorLayer* layer = (CAReplicatorLayer*)self.edgeView.layer;
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  layer.instanceCount = 2;
++  layer.instanceTransform = CATransform3DMakeAffineTransform(
++      horizontal ? CGAffineTransformMake(-1, 0, 0, 1, 2 * seam, 0)
++                 : CGAffineTransformMake(1, 0, 0, -1, 0, 2 * seam));
++  [CATransaction commit];
++}
++
++- (NSArray*)accessibilityChildren {
++  return self.inputView ? @[ self.inputView ] : @[];
++}
++@end
++
++@interface HeliumHoverPeekTransitionView : NSView
++@end
++
++@implementation HeliumHoverPeekTransitionView
++- (BOOL)acceptsFirstResponder {
++  return YES;
++}
++@end
++
++namespace {
++
++class HoveredLinkService : public content::DocumentService<
++                               blink::mojom::HoveredLinkHost> {
++ public:
++  HoveredLinkService(
++      content::RenderFrameHost& frame,
++      mojo::PendingReceiver<blink::mojom::HoveredLinkHost> pending_receiver,
++      base::SelfDeletingPassKey key)
++      : DocumentService(frame, std::move(pending_receiver), key) {}
++
++  void Update(int32_t node_id,
++              const GURL& url,
++              bool opens_new_context) override {
++    auto& frame = render_frame_host();
++    if (!frame.IsActive() || frame.IsNestedWithinFencedFrame()) {
++      return;
++    }
++    auto* tab = tabs::TabInterface::MaybeGetFromContents(
++        content::WebContents::FromRenderFrameHost(&frame));
++    auto* controller = tab ? HeliumLinkPeekController::From(
++                                 tab->GetBrowserWindowInterface())
++                           : nullptr;
++    if (controller) {
++      const bool allows_popups =
++          !frame.IsSandboxed(network::mojom::WebSandboxFlags::kPopups);
++      controller->UpdateHoveredLink(frame, node_id,
++                                    allows_popups ? url : GURL(),
++                                    opens_new_context);
++    }
++  }
++
++ private:
++  ~HoveredLinkService() override = default;
++};
++
++struct HoverTarget {
++  content::WeakDocumentPtr document;
++  content::WeakDocumentPtr primary_document;
++  int32_t node_id;
++  GURL url;
++  bool opens_new_context;
++
++  content::WebContents* GetVisibleContents() const {
++    const auto* link_frame = document.AsRenderFrameHostIfValid();
++    auto* primary_frame = primary_document.AsRenderFrameHostIfValid();
++    if (!link_frame || !link_frame->IsActive() || !primary_frame ||
++        !primary_frame->IsInPrimaryMainFrame()) {
++      return nullptr;
++    }
++    auto* contents = content::WebContents::FromRenderFrameHost(primary_frame);
++    return contents && contents->GetVisibility() == content::Visibility::VISIBLE
++               ? contents
++               : nullptr;
++  }
++
++  bool Matches(content::RenderFrameHost& frame, int32_t id,
++               const GURL& target_url) const {
++    return document.AsRenderFrameHostIfValid() == &frame && node_id == id &&
++           url == target_url;
++  }
++};
++
++class NativeHoverLinkPeek final : public HeliumHoverLinkPeek,
++                                  public gfx::AnimationDelegate {
++ public:
++  explicit NativeHoverLinkPeek(
++      base::WeakPtr<HeliumLinkPeekController> controller)
++      : controller_(std::move(controller)) {}
++  ~NativeHoverLinkPeek() override { Close(); }
++
++  void UpdateLink(content::RenderFrameHost& frame,
++                  int32_t node_id,
++                  const GURL& url,
++                  bool opens_new_context) override {
++    if (opening_) {
++      return;
++    }
++
++    content::WebContents* contents =
++        content::WebContents::FromRenderFrameHost(&frame);
++    if (!contents) {
++      return;
++    }
++    NSView* source = contents->GetNativeView().GetNativeNSView();
++    if (!source.window || !IsKeyWindow(source.window) ||
++        !NSPointInRect(NSEvent.mouseLocation, ScreenBounds(source))) {
++      return;
++    }
++    over_displayed_link_ = displayed_ && displayed_->Matches(frame, node_id, url);
++    if (!node_id || url.is_empty() || over_displayed_link_) {
++      ClearCandidate();
++      return;
++    }
++    if (candidate_ && candidate_->Matches(frame, node_id, url) &&
++        candidate_->opens_new_context == opens_new_context) {
++      return;
++    }
++    candidate_.emplace(HoverTarget{
++        frame.GetWeakDocumentPtr(),
++        contents->GetPrimaryMainFrame()->GetWeakDocumentPtr(),
++        node_id, url, opens_new_context});
++    dwell_.reset();
++    if (!poll_.IsRunning()) {
++      poll_.Start(FROM_HERE, kPollInterval, this, &NativeHoverLinkPeek::Poll);
++    }
++    Poll();
++  }
++
++  content::WebContents* GetSource() const override {
++    return displayed_ ? displayed_->GetVisibleContents() : nullptr;
++  }
++
++  bool Show(content::WebContents& source,
++            content::WebContents& preview) override {
++    NSView* anchor = source.GetNativeView().GetNativeNSView();
++    NSView* page = preview.GetNativeView().GetNativeNSView();
++    NSWindow* parent = anchor.window;
++    const NSSize viewport = anchor.bounds.size;
++    if (!parent || !parent.screen || !page || viewport.width <= 0 ||
++        viewport.height <= 0) {
++      return false;
++    }
++
++    const NSPoint cursor = NSEvent.mouseLocation;
++    anchor_point_ = [anchor convertPoint:[parent convertPointFromScreen:cursor]
++                                fromView:nil];
++    anchor_ = anchor;
++    parent_ = parent;
++    const NSRect bounds = NSMakeRect(0, 0, viewport.width / 2,
++                                     viewport.height / 2);
++
++    root_ = [[HeliumHoverPeekRootView alloc] initWithFrame:bounds];
++    root_.page = page;
++    root_.edgeView = [[HeliumHoverPeekEdgeView alloc] initWithFrame:bounds];
++    root_.edgeView.wantsLayer = YES;
++    [root_ addSubview:root_.edgeView];
++    page_container_ = [[NSView alloc] initWithFrame:bounds];
++    page_container_.wantsLayer = YES;
++    page_container_.layer.masksToBounds = YES;
++    NSView* page_host = [[NSView alloc] initWithFrame:bounds];
++    page_host.wantsLayer = YES;
++    // The glass belongs to the popover. Web content keeps its own colors.
++    content::SetWebContentsViewVibrancyDisabled(preview.GetNativeView(), true);
++    [page_host addSubview:page];
++    [page_container_ addSubview:page_host];
++    root_.pageContainer = page_container_;
++    root_.pageHost = page_host;
++    [root_.edgeView addSubview:page_container_];
++
++    input_ = [[HeliumHoverPeekInputView alloc]
++        initWithFrame:bounds
++             callback:base::BindRepeating(&NativeHoverLinkPeek::RunCommand,
++                                           weak_factory_.GetWeakPtr())];
++    input_.pageHost = page_host;
++    input_.hoverEnabled = controller_->HoverEnabled();
++    root_.inputView = input_;
++    [root_ addSubview:input_];
++
++    NSViewController* content_controller = [[NSViewController alloc] init];
++    content_controller.view = root_;
++    popover_ = [[NSPopover alloc] init];
++    if (@available(macOS 14.0, *)) {
++      popover_.hasFullSizeContent = YES;
++    }
++    popover_.contentViewController = content_controller;
++    popover_.contentSize = bounds.size;
++    popover_.behavior = NSPopoverBehaviorApplicationDefined;
++    popover_.animates = gfx::Animation::ShouldRenderRichAnimation();
++
++    if (!ApplySizing()) {
++      Close();
++      return false;
++    }
++    [input_.window makeFirstResponder:input_];
++    SetBackgroundColor(preview.GetBackgroundColor());
++    // A preload starts with its WebContents NSView hidden. This popover is
++    // the native host and must reveal that view as well as the renderer.
++    page.hidden = NO;
++    preview.UpdateWebContentsVisibility(content::Visibility::VISIBLE);
++    displayed_ = std::exchange(candidate_, std::nullopt);
++    over_displayed_link_ = true;
++    dwell_.reset();
++    repeat_until_ = {};
++    InstallEventMonitor();
++    return true;
++  }
++
++  void Close() override {
++    if (displayed_) {
++      repeat_until_ = base::TimeTicks::Now() + kRepeatWindow;
++    }
++    weak_factory_.InvalidateWeakPtrs();
++    promotion_.Stop();
++    if (event_monitor_) {
++      [NSEvent removeMonitor:event_monitor_];
++      event_monitor_ = nil;
++    }
++    NSView* page = root_.page;
++    [page removeFromSuperview];
++    if (page) {
++      content::SetWebContentsViewVibrancyDisabled(gfx::NativeView(page), false);
++    }
++    popover_.animates = NO;
++    [popover_ close];
++    popover_ = nil;
++    [popover_cover_ removeFromSuperlayer];
++    popover_cover_ = nil;
++    handoff_.reset();
++    [transition_ close];
++    transition_ = nil;
++    start_cover_ = nil;
++    anchor_ = nil;
++    page_container_ = nil;
++    root_ = nil;
++    input_ = nil;
++    parent_ = nil;
++    opening_ = false;
++    showing_handoff_ = false;
++    over_displayed_link_ = false;
++    pending_source_click_.reset();
++    dismissing_ = false;
++    menu_selection_point_.reset();
++    displayed_.reset();
++    if (!candidate_) {
++      poll_.Stop();
++    }
++  }
++
++  void SetBackgroundColor(std::optional<SkColor> color) override {
++    NSColor* background = color ? skia::SkColorToSRGBNSColor(*color)
++                                : NSColor.windowBackgroundColor;
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    root_.edgeView.layer.backgroundColor = background.CGColor;
++    [CATransaction commit];
++  }
++
++ private:
++  void DismissOnExit() {
++    if (!gfx::Animation::ShouldRenderRichAnimation()) {
++      controller_->Close();
++      return;
++    }
++    dismissing_ = true;
++    NSWindow* window = input_.window;
++    window.ignoresMouseEvents = YES;
++    const auto weak = weak_factory_.GetWeakPtr();
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = kExitDuration;
++      context.timingFunction = [CAMediaTimingFunction
++          functionWithName:kCAMediaTimingFunctionEaseOut];
++      window.animator.alphaValue = 0;
++    } completionHandler:^{
++      if (weak && weak->controller_) {
++        weak->controller_->Close();
++      }
++    }];
++  }
++
++  bool ApplySizing() {
++    NSView* anchor = anchor_;
++    NSWindow* parent = parent_;
++    if (!anchor || !parent.screen) {
++      return false;
++    }
++    const NSPoint cursor = [parent convertPointToScreen:
++                                     [anchor convertPoint:anchor_point_ toView:nil]];
++    NSScreen* screen = parent.screen;
++    for (NSScreen* candidate in NSScreen.screens) {
++      if (NSPointInRect(cursor, candidate.frame)) {
++        screen = candidate;
++        break;
++      }
++    }
++    const NSSize viewport = anchor.bounds.size;
++    if (viewport.width <= 0 || viewport.height <= 0) {
++      return false;
++    }
++    input_.hoverSize = controller_->GetHoverSize();
++    input_.hoverScale = controller_->GetHoverScale();
++    root_.scale = input_.hoverScale / 100.0;
++    input_.pageScale = root_.scale;
++    root_.screenAnchor = cursor;
++    // Reserve two points for AppKit rounding the content and the window frame.
++    // If a system version lays out different chrome, retry with more clearance.
++    bool slide_arrow = true;
++    for (CGFloat inset : {2.0, 4.0, 8.0, 12.0}) {
++      const NSRect parent_bounds = NSInsetRect(parent.frame, inset, inset);
++      Placement placement = PlacePreview(viewport, screen.visibleFrame,
++          parent_bounds, cursor, input_.hoverSize / 100.0, slide_arrow);
++      if (placement.scale <= 0 || !ShowAtPlacement(anchor, viewport, placement)) {
++        return false;
++      }
++      slide_arrow = CanSlidePopoverArrow(input_.window);
++      SlidePopoverArrow(input_.window, placement.edge, placement.tip,
++                        screen.visibleFrame, parent_bounds);
++      if (WindowFraction(input_.window.frame, parent.frame) >= kMinimumWindowFraction) {
++        placement_parent_frame_ = parent.frame;
++        return true;
++      }
++    }
++    return false;
++  }
++
++  bool ShowAtPlacement(NSView* anchor, NSSize viewport, Placement placement) {
++    const NSSize body = NSMakeSize(viewport.width * placement.scale,
++                                   viewport.height * placement.scale);
++
++    if (anchor.isFlipped) {
++      if (placement.edge == NSMinYEdge) {
++        placement.edge = NSMaxYEdge;
++      } else if (placement.edge == NSMaxYEdge) {
++        placement.edge = NSMinYEdge;
++      }
++    }
++    const bool shown = popover_.shown;
++    const NSSize previous_root = root_.bounds.size;
++    const NSSize previous_body = root_.safeAreaRect.size;
++    if (shown) {
++      popover_.animates = NO;
++    }
++    popover_.contentSize =
++        NSMakeSize(body.width + (shown ? previous_root.width - previous_body.width : 0),
++                   body.height + (shown ? previous_root.height - previous_body.height : 0));
++    const NSPoint tip = [anchor convertPoint:[anchor.window convertPointFromScreen:placement.tip]
++                                   fromView:nil];
++    const NSRect anchor_rect = NSMakeRect(tip.x - 0.5, tip.y - 0.5, 1, 1);
++    [popover_ showRelativeToRect:anchor_rect
++                         ofView:anchor
++                  preferredEdge:placement.edge];
++    if (!popover_.shown) {
++      return false;
++    }
++    [root_ layoutSubtreeIfNeeded];
++    // Full-size popover content includes the native arrow margins. Account
++    // for the current margins so the page gets the requested dimensions.
++    const NSSize measured = root_.safeAreaRect.size;
++    if (!NSEqualSizes(measured, body)) {
++      popover_.contentSize =
++          NSMakeSize(root_.bounds.size.width + body.width - measured.width,
++                     root_.bounds.size.height + body.height - measured.height);
++    }
++    [root_ setNeedsLayout:YES];
++    [root_ layoutSubtreeIfNeeded];
++    return true;
++  }
++
++  bool IsKeyWindow(NSWindow* source) const {
++    NSWindow* key = NSApp.keyWindow;
++    return source == key || (source == parent_ && key == input_.window);
++  }
++
++  void ClearCandidate() {
++    candidate_.reset();
++    dwell_.reset();
++    if (!popover_) {
++      poll_.Stop();
++    }
++  }
++
++  void Poll() {
++    if (!controller_) {
++      ClearCandidate();
++      return;
++    }
++    const NSPoint cursor = NSEvent.mouseLocation;
++    if (popover_) {
++      input_.hoverEnabled = controller_->HoverEnabled();
++      if (input_.menuOpen) {
++        ClearCandidate();
++        return;
++      }
++      if ((!opening_ && !popover_.shown) || !GetSource() || !NSApp.active ||
++          !IsKeyWindow(parent_)) {
++        ClearCandidate();
++        controller_->Close();
++        return;
++      }
++      if (opening_) {
++        return;
++      }
++      if (!dismissing_ && !NSEqualRects(placement_parent_frame_, parent_.frame) &&
++          !ApplySizing()) {
++        controller_->Close();
++        return;
++      }
++      if (menu_selection_point_ && !NSEqualPoints(*menu_selection_point_, cursor)) {
++        menu_selection_point_.reset();
++      }
++      if (!dismissing_ && !menu_selection_point_ &&
++          !WithinRetentionRadius(cursor, ScreenBounds(input_))) {
++        DismissOnExit();
++      }
++    }
++    if (!candidate_) {
++      return;
++    }
++
++    content::WebContents* source = candidate_->GetVisibleContents();
++    NSView* source_view =
++        source ? source->GetNativeView().GetNativeNSView() : nil;
++    if (!NSApp.active || !source_view.window ||
++        !controller_->HoverEnabled() ||
++        (controller_->IsShowing() && !popover_) ||
++        !IsKeyWindow(source_view.window) ||
++        !NSPointInRect(cursor, ScreenBounds(source_view)) ||
++        (popover_ && NSPointInRect(cursor, ScreenBounds(input_)))) {
++      ClearCandidate();
++      return;
++    }
++    const NSEventModifierFlags modifiers = NSEvent.modifierFlags;
++    const bool shift_held = modifiers & NSEventModifierFlagShift;
++    if (NSEvent.pressedMouseButtons ||
++        (modifiers & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
++                      NSEventModifierFlagOption)) ||
++        (!candidate_->opens_new_context && !shift_held)) {
++      dwell_.reset();
++      return;
++    }
++    const base::TimeTicks now = base::TimeTicks::Now();
++    if (!dwell_ || dwell_->uses_shift != shift_held) {
++      const auto delay = popover_ || now < repeat_until_
++                             ? kRepeatDwell
++                             : shift_held ? kShiftDwell : kDwell;
++      dwell_ = Dwell{now + delay, shift_held, nullptr};
++      return;
++    }
++    if (now < dwell_->deadline) {
++      if (!dwell_->preload && now >= dwell_->deadline - kPreloadLead) {
++        dwell_->preload = HeliumLinkPeekController::StartHoverPreload(
++            *source, candidate_->url);
++      }
++      return;
++    }
++
++    // A new link can complete its dwell outside the existing popover while
++    // the pointer is still inside that popover's retention radius.
++    const GURL url = candidate_->url;
++    auto preload = std::move(dwell_->preload);
++    if (popover_) {
++      controller_->Close();
++    }
++    if (!controller_->ShowOnHover(source, url, std::move(preload))) {
++      ClearCandidate();
++    }
++  }
++
++  void InstallEventMonitor() {
++    const auto weak = weak_factory_.GetWeakPtr();
++    event_monitor_ = [NSEvent
++        addLocalMonitorForEventsMatchingMask:
++            NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown |
++            NSEventMaskOtherMouseDown | NSEventMaskKeyDown |
++            NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged
++                                 handler:^NSEvent*(NSEvent* event) {
++      if (!weak || !weak->controller_ || weak->input_.menuOpen) {
++        return event;
++      }
++      constexpr unsigned short kEscapeKeyCode = 53;
++      if (event.type == NSEventTypeKeyDown) {
++        weak->ClearCandidate();
++        const bool consume = event.keyCode == kEscapeKeyCode;
++        const bool event_in_preview = event.window == weak->input_.window;
++        weak->controller_->Close();
++        return consume || event_in_preview ? nil : event;
++      }
++      if (event.type == NSEventTypeLeftMouseUp ||
++          event.type == NSEventTypeLeftMouseDragged) {
++        if (!weak->pending_source_click_) {
++          return event;
++        }
++        const NSPoint point = event.locationInWindow;
++        if (event.type == NSEventTypeLeftMouseUp) {
++          const NSPoint down = *std::exchange(weak->pending_source_click_, std::nullopt);
++          if (event.window == weak->parent_ && weak->over_displayed_link_ &&
++              std::hypot(point.x - down.x, point.y - down.y) <= 4) {
++            weak->AnimateOpen();
++          }
++        }
++        return nil;
++      }
++      if (event.window != weak->input_.window) {
++        constexpr NSEventModifierFlags kAlternateClick =
++            NSEventModifierFlagCommand | NSEventModifierFlagControl |
++            NSEventModifierFlagOption;
++        if (!weak->opening_ && !weak->dismissing_ && event.type == NSEventTypeLeftMouseDown &&
++            event.window == weak->parent_ && weak->over_displayed_link_ &&
++            !(event.modifierFlags & kAlternateClick) &&
++            NSPointInRect([event.window convertPointToScreen:event.locationInWindow],
++                          ScreenBounds(weak->anchor_))) {
++          weak->pending_source_click_ = event.locationInWindow;
++          return nil;
++        }
++        weak->ClearCandidate();
++        weak->controller_->Close();
++      }
++      return event;
++    }];
++  }
++
++  void RunCommand(PeekCommand command, int percent) {
++    if (!controller_ || opening_ || dismissing_) {
++      return;
++    }
++    switch (command) {
++      case PeekCommand::kOpenTab:
++        AnimateOpen();
++        return;
++      case PeekCommand::kOpenSplit:
++        ClearCandidate();
++        opening_ = true;
++        controller_->OpenInSplit();
++        return;
++      case PeekCommand::kToggle:
++        menu_selection_point_ = NSEvent.mouseLocation;
++        controller_->SetHoverEnabled(!controller_->HoverEnabled());
++        return;
++      case PeekCommand::kSize:
++        controller_->SetHoverSize(percent);
++        break;
++      case PeekCommand::kScale:
++        controller_->SetHoverScale(percent);
++        break;
++    }
++    menu_selection_point_ = NSEvent.mouseLocation;
++    if (!ApplySizing()) {
++      controller_->Close();
++    }
++  }
++
++  void AnimateOpen() {
++    ClearCandidate();
++    opening_ = true;
++    end_frame_ =
++        gfx::ScreenRectToNSRect(controller_->GetHoverPromotionBounds());
++    if (!parent_ || NSIsEmptyRect(end_frame_) ||
++        !gfx::Animation::ShouldRenderRichAnimation()) {
++      controller_->OpenInNewTab(true);
++      return;
++    }
++
++    start_frame_ = ScreenBounds(page_container_);
++    start_scale_ = root_.scale;
++    auto* preview = controller_->GetHoverPreview();
++    auto* view = preview ? preview->GetRenderWidgetHostView() : nullptr;
++    if (!view || !view->IsSurfaceAvailableForCopy()) {
++      StartPromotion(nullptr);
++      return;
++    }
++    view->CopyFromSurfaceSecure(
++        gfx::Rect(), gfx::Size(), kPromotionCopyTimeout,
++        base::BindPostTaskToCurrentDefault(base::BindOnce(
++            [](base::WeakPtr<NativeHoverLinkPeek> peek,
++               const content::CopyFromSurfaceResult& result) {
++              if (peek) {
++                peek->StartPromotion(result.has_value() ? &result->bitmap
++                                                        : nullptr);
++              }
++            },
++            weak_factory_.GetWeakPtr())));
++  }
++
++  void StartPromotion(const SkBitmap* bitmap) {
++    transition_ = [[NSPanel alloc]
++        initWithContentRect:start_frame_
++                  styleMask:NSWindowStyleMaskBorderless |
++                            NSWindowStyleMaskNonactivatingPanel
++                    backing:NSBackingStoreBuffered
++                      defer:NO];
++    transition_.opaque = NO;
++    transition_.hasShadow = NO;
++    transition_.backgroundColor = NSColor.clearColor;
++    transition_.ignoresMouseEvents = YES;
++    transition_.hidesOnDeactivate = YES;
++    transition_.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
++                                     NSWindowCollectionBehaviorFullScreenAuxiliary;
++    // Order independently of AppKit's popover window so dismissing the
++    // popover cannot temporarily reorder the transition behind the browser.
++    transition_.level = parent_.level + 1;
++
++    NSView* stage = [[HeliumHoverPeekTransitionView alloc]
++        initWithFrame:NSMakeRect(0, 0, start_frame_.size.width,
++                                 start_frame_.size.height)];
++    stage.wantsLayer = YES;
++    transition_.contentView = stage;
++    // AppKit otherwise starts key-view traversal in the reparented page,
++    // focusing its first link and scrolling it to the top before expansion.
++    transition_.autorecalculatesKeyViewLoop = NO;
++    transition_.initialFirstResponder = stage;
++    [transition_ makeFirstResponder:stage];
++
++    // Both native windows leave the same pixels visible while WindowServer
++    // commits the layer tree for the transition window.
++    root_.wantsLayer = YES;
++    popover_cover_ = AddPromotionCover(root_, page_container_.frame, bitmap);
++    // Move the live renderer into the transition window. Changing the
++    // layout bounds lets the page respond while the displayed scale changes.
++    [stage addSubview:page_container_];
++    start_cover_ = AddPromotionCover(stage, stage.bounds, bitmap);
++    [transition_ orderFront:nil];
++    UpdatePromotion(0);
++    if (!start_cover_) {
++      BeginPromotionAnimation();
++      return;
++    }
++    auto ready = base::BindRepeating(&NativeHoverLinkPeek::OnPromotionViewReady,
++                                     weak_factory_.GetWeakPtr());
++    if (auto* preview = controller_->GetHoverPreview()) {
++      WaitForVisibleFrame(
++          *preview, base::BindOnce(&AfterNativeCommit, base::OnceClosure(ready)));
++    }
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, ready, kPromotionCopyTimeout);
++  }
++
++  void OnPromotionViewReady() {
++    if (!start_cover_) {
++      return;
++    }
++    BeginPromotionAnimation();
++  }
++
++  void BeginPromotionAnimation() {
++    popover_.animates = NO;
++    [popover_ close];
++    [popover_cover_ removeFromSuperlayer];
++    popover_cover_ = nil;
++    [start_cover_ removeFromSuperlayer];
++    start_cover_ = nil;
++    promotion_.Start();
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    UpdatePromotion(gfx::Tween::CalculateValue(
++        gfx::Tween::EASE_OUT_2, animation->GetCurrentValue()));
++  }
++
++  void AnimationEnded(const gfx::Animation* animation) override {
++    auto* preview = controller_->GetHoverPreview();
++    auto surface = preview ? content::CreateWebContentsSurface(*preview) : nullptr;
++    if (!surface || !anchor_.window) {
++      controller_->OpenInNewTab(true);
++      return;
++    }
++
++    views::Widget::InitParams params(views::Widget::InitParams::CLIENT_OWNS_WIDGET,
++                                     views::Widget::InitParams::TYPE_POPUP);
++    params.parent = gfx::NativeView(anchor_);
++    params.child = true;
++    params.accept_events = false;
++    params.activatable = views::Widget::InitParams::Activatable::kNo;
++    params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
++    params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++    params.bounds = gfx::ScreenRectFromNSRect(end_frame_);
++    params.name = "Link Peek handoff";
++    handoff_ = std::make_unique<LiveHandoff>();
++    handoff_->surface = std::move(surface);
++    auto& widget = handoff_->widget;
++    widget.Init(std::move(params));
++    widget.SetVisibilityChangedAnimationsEnabled(false);
++    widget.SetCanAppearInExistingFullscreenSpaces(true);
++    widget.GetCompositor()->AddChildFrameSink(
++        handoff_->surface->GetSurfaceId()->frame_sink_id());
++    widget.GetLayer()->Add(handoff_->surface.get());
++    // The independent transition panel is one level above the browser, so
++    // it keeps drawing while this child of the browser is first composited.
++    widget.ShowInactive();
++    auto ready = base::BindRepeating(&NativeHoverLinkPeek::ShowHandoff,
++                                     weak_factory_.GetWeakPtr());
++    widget.GetCompositor()->RequestSuccessfulPresentationTimeForNextFrame(
++        base::BindOnce([](base::OnceClosure ready, const viz::FrameTimingDetails&) {
++          std::move(ready).Run();
++        }, base::BindPostTaskToCurrentDefault(base::OnceClosure(ready))));
++    widget.GetCompositor()->ScheduleDraw();
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, ready, kHandoffTimeout);
++  }
++
++  void ShowHandoff() {
++    if (!handoff_ || handoff_->widget.IsClosed() || showing_handoff_) {
++      return;
++    }
++    showing_handoff_ = true;
++    NSWindow* window = handoff_->widget.GetNativeWindow().GetNativeNSWindow();
++    window.level = transition_.level + 1;
++    [window orderFront:nil];
++    [CATransaction flush];
++    // Reordering and detaching in a single turn can expose the empty page
++    // host for a frame. Both windows display live content during this commit.
++    AfterNativeCommit(base::BindOnce(&NativeHoverLinkPeek::HandOffToTab,
++                                     weak_factory_.GetWeakPtr()));
++  }
++
++  void HandOffToTab() {
++    auto* preview = controller_->GetHoverPreview();
++    if (!preview || !handoff_ || handoff_->widget.IsClosed()) {
++      controller_->OpenInNewTab(true);
++      return;
++    }
++    auto adopted = preview->GetWeakPtr();
++    // OpenInNewTab closes the preview and its transition window. Keep the
++    // live mirror until the tab's own compositor presents the same page.
++    auto dismiss = base::BindRepeating(
++        [](std::unique_ptr<LiveHandoff>& handoff) { handoff.reset(); },
++        base::OwnedRef(std::move(handoff_)));
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, dismiss, kHandoffTimeout);
++    controller_->OpenInNewTab(true);
++    if (adopted) {
++      WaitForVisibleFrame(
++          *adopted, base::BindPostTaskToCurrentDefault(base::OnceClosure(dismiss)));
++    } else {
++      dismiss.Run();
++    }
++  }
++
++  void UpdatePromotion(double progress) {
++    const CGFloat scale = std::lerp(start_scale_, 1.0, progress);
++    const NSSize start_viewport = PageViewport(start_frame_.size, start_scale_);
++    const NSSize viewport = NSMakeSize(
++        std::lerp(start_viewport.width, end_frame_.size.width, progress),
++        std::lerp(start_viewport.height, end_frame_.size.height, progress));
++    const NSRect frame = NSMakeRect(
++        std::lerp(start_frame_.origin.x, end_frame_.origin.x, progress),
++        std::lerp(start_frame_.origin.y, end_frame_.origin.y, progress),
++        viewport.width * scale, viewport.height * scale);
++    [transition_ setFrame:frame display:NO];
++    LayoutPage(page_container_, root_.pageHost, root_.page,
++               NSMakeRect(0, 0, frame.size.width, frame.size.height), scale);
++  }
++
++  const base::WeakPtr<HeliumLinkPeekController> controller_;
++  base::RepeatingTimer poll_;
++  gfx::LinearAnimation promotion_{kPromotionDuration, 60, this};
++  std::optional<HoverTarget> candidate_;
++  std::optional<HoverTarget> displayed_;
++  struct Dwell {
++    base::TimeTicks deadline;
++    bool uses_shift;
++    std::unique_ptr<content::WebContents> preload;
++  };
++  std::optional<Dwell> dwell_;
++  base::TimeTicks repeat_until_;
++  std::optional<NSPoint> menu_selection_point_;
++  bool opening_ = false;
++  bool showing_handoff_ = false;
++  bool over_displayed_link_ = false;
++  bool dismissing_ = false;
++  std::optional<NSPoint> pending_source_click_;
++  NSRect placement_parent_frame_ = NSZeroRect;
++  NSPoint anchor_point_;
++  NSRect start_frame_;
++  NSRect end_frame_;
++  CGFloat start_scale_ = 0;
++
++  NSPopover* __strong popover_;
++  HeliumHoverPeekRootView* __strong root_;
++  NSView* __strong page_container_;
++  HeliumHoverPeekInputView* __strong input_;
++  NSWindow* __weak parent_;
++  NSView* __weak anchor_;
++  NSPanel* __strong transition_;
++  std::unique_ptr<LiveHandoff> handoff_;
++  CALayer* __strong popover_cover_;
++  CALayer* __strong start_cover_;
++  id __strong event_monitor_;
++  base::WeakPtrFactory<NativeHoverLinkPeek> weak_factory_{this};
++};
++
++}  // namespace
++
++// static
++void HeliumHoverLinkPeek::Bind(
++    content::RenderFrameHost* frame,
++    mojo::PendingReceiver<blink::mojom::HoveredLinkHost> receiver) {
++  base::MakeSelfDeleting<HoveredLinkService>(*frame, std::move(receiver));
++}
++
++// static
++std::unique_ptr<HeliumHoverLinkPeek> HeliumHoverLinkPeek::Create(
++    base::WeakPtr<HeliumLinkPeekController> controller) {
++  return std::make_unique<NativeHoverLinkPeek>(std::move(controller));
++}
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.cc
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.cc
+@@ -4,14 +4,17 @@
+ 
+ #include "chrome/browser/ui/helium/helium_link_peek_controller.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/supports_user_data.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/helium/helium_hover_link_peek.h"
+ #include "chrome/browser/ui/helium/helium_link_peek_view.h"
+ #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+@@ -22,11 +25,13 @@
+ #include "components/keyed_service/core/service_access_type.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/web_contents_delegate.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
+ #include "content/public/browser/page_navigator.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+@@ -34,6 +39,7 @@
+ #include "third_party/blink/public/mojom/frame/user_activation_notification_type.mojom.h"
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "ui/base/page_transition_types.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace {
+@@ -66,12 +72,65 @@ bool IsDownloadUrl(const GURL& url) {
+   return false;
+ }
+ 
++bool IsPreviewableLink(const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS() && !IsDownloadUrl(url);
++}
++
++// Only the document request starts during dwell. Hold its response until the
++// popover has a viewport, so a cancelled hover never runs the page's scripts.
++struct HoverPreload : public base::SupportsUserData::Data {
++  static constexpr char kKey = 0;
++  base::OnceClosure resume;
++
++  static HoverPreload* From(content::WebContents& contents) {
++    return static_cast<HoverPreload*>(contents.GetUserData(&kKey));
++  }
++};
++
++class HoverPreloadThrottle final : public content::NavigationThrottle {
++ public:
++  using NavigationThrottle::NavigationThrottle;
++
++  const char* GetNameForLogging() override { return "HoverPreloadThrottle"; }
++  ThrottleCheckResult WillRedirectRequest() override { return AwaitPopover(); }
++  ThrottleCheckResult WillFailRequest() override { return AwaitPopover(); }
++  ThrottleCheckResult WillProcessResponse() override { return AwaitPopover(); }
++
++ private:
++  ThrottleCheckResult AwaitPopover() {
++    auto* preload = HoverPreload::From(*navigation_handle()->GetWebContents());
++    if (!preload) {
++      return PROCEED;
++    }
++    preload->resume = base::BindOnce(&HoverPreloadThrottle::Resume,
++                                     weak_factory_.GetWeakPtr());
++    return DEFER;
++  }
++
++  base::WeakPtrFactory<HoverPreloadThrottle> weak_factory_{this};
++};
++
+ }  // namespace
+ 
+ DEFINE_USER_DATA(HeliumLinkPeekController);
+ 
+ PreviewBlocker::~PreviewBlocker() = default;
+ 
++bool PreviewBlocker::ShouldSuppressDialogs(content::WebContents* source) {
++  return hover_preview_ || WebContentsDelegate::ShouldSuppressDialogs(source);
++}
++
++void PreviewBlocker::CanDownload(
++    const GURL& url,
++    const std::string& request_method,
++    base::OnceCallback<void(bool)> callback) {
++  if (hover_preview_) {
++    std::move(callback).Run(false);
++    return;
++  }
++  WebContentsDelegate::CanDownload(url, request_method, std::move(callback));
++}
++
+ content::WebContents* PreviewBlocker::AddNewContents(
+     content::WebContents* source,
+     std::unique_ptr<content::WebContents> new_contents,
+@@ -102,7 +161,11 @@ HeliumLinkPeekController::HeliumLinkPeek
+       browser_(browser),
+       scoped_unowned_user_data_(browser->GetUnownedUserDataHost(), *this) {}
+ 
+-HeliumLinkPeekController::~HeliumLinkPeekController() = default;
++HeliumLinkPeekController::~HeliumLinkPeekController() {
++  if (showing_hover_) {
++    Close();
++  }
++}
+ 
+ bool HeliumLinkPeekController::MaybePeek(
+     content::WebContents* source,
+@@ -119,11 +182,7 @@ bool HeliumLinkPeekController::MaybePeek
+           prefs::kHeliumLinkPeekEnabled)) {
+     return false;
+   }
+-  if (!params.url.SchemeIsHTTPOrHTTPS() || IsDownloadUrl(params.url)) {
+-    return false;
+-  }
+-  Show(source, params.url, &params);
+-  return true;
++  return IsPreviewableLink(params.url) && Show(source, params.url, &params, false, nullptr);
+ }
+ 
+ bool HeliumLinkPeekController::MaybePeekPopup(content::WebContents* source,
+@@ -138,22 +197,128 @@ bool HeliumLinkPeekController::MaybePeek
+           prefs::kHeliumLinkPeekEnabled)) {
+     return false;
+   }
+-  if (!target_url.SchemeIsHTTPOrHTTPS() || IsDownloadUrl(target_url)) {
++  if (!IsPreviewableLink(target_url)) {
+     return false;
+   }
+   // The renderer's own WebContents is discarded; the preview loads the target
+   // directly so open/split adopt the finished page with no reload.
+-  Show(source, target_url, nullptr);
+-  return true;
++  return Show(source, target_url, nullptr, false, nullptr);
++}
++
++bool HeliumLinkPeekController::HoverEnabled() const {
++  return browser_->GetProfile()->GetPrefs()->GetBoolean(
++      prefs::kHeliumHoverLinkPeekEnabled);
++}
++
++void HeliumLinkPeekController::SetHoverEnabled(bool enabled) {
++  browser_->GetProfile()->GetPrefs()->SetBoolean(
++      prefs::kHeliumHoverLinkPeekEnabled, enabled);
++}
++
++int HeliumLinkPeekController::GetHoverSize() const {
++  return std::clamp(browser_->GetProfile()->GetPrefs()->GetInteger(
++                        prefs::kHeliumHoverLinkPeekSize),
++                    20, 60);
++}
++
++int HeliumLinkPeekController::GetHoverScale() const {
++  return std::clamp(browser_->GetProfile()->GetPrefs()->GetInteger(
++                        prefs::kHeliumHoverLinkPeekScale),
++                    20, 100);
++}
++
++void HeliumLinkPeekController::SetHoverSize(int percent) {
++  browser_->GetProfile()->GetPrefs()->SetInteger(
++      prefs::kHeliumHoverLinkPeekSize, std::clamp(percent, 20, 60));
++}
++
++void HeliumLinkPeekController::SetHoverScale(int percent) {
++  browser_->GetProfile()->GetPrefs()->SetInteger(
++      prefs::kHeliumHoverLinkPeekScale, std::clamp(percent, 20, 100));
++}
++
++gfx::Rect HeliumLinkPeekController::GetHoverPromotionBounds() const {
++  auto* source = hover_ ? hover_->GetSource() : nullptr;
++  if (!source) {
++    return {};
++  }
++  gfx::Rect bounds = source->GetViewBounds();
++  auto* tabs = browser_->GetTabStripModel();
++  const int index = GetSourceTabIndex();
++  if (index == TabStripModel::kNoTab) {
++    return {};
++  }
++  if (const auto split = tabs->GetSplitForTab(index)) {
++    for (auto* tab : tabs->GetSplitData(*split)->ListTabs()) {
++      bounds.Union(tab->GetContents()->GetViewBounds());
++    }
++  }
++  return bounds;
++}
++
++void HeliumLinkPeekController::UpdateHoveredLink(
++    content::RenderFrameHost& frame,
++    int32_t node_id,
++    const GURL& url,
++    bool opens_new_context) {
++  if (!HoverEnabled() || browser_->GetType() !=
++                             BrowserWindowInterface::Type::TYPE_NORMAL) {
++    return;
++  }
++  const bool eligible = IsPreviewableLink(url) && !url.has_username() &&
++                        !url.has_password();
++  if (!hover_ && eligible) {
++    hover_ = HeliumHoverLinkPeek::Create(GetWeakPtr());
++  }
++  if (hover_) {
++    hover_->UpdateLink(frame, node_id, eligible ? url : GURL(),
++                       opens_new_context);
++  }
++}
++
++// static
++std::unique_ptr<content::WebContents> HeliumLinkPeekController::StartHoverPreload(
++    content::WebContents& source, const GURL& url) {
++  content::WebContents::CreateParams params(source.GetBrowserContext());
++  params.initially_hidden = true;
++  auto contents = content::WebContents::Create(params);
++  contents->SetUserData(&HoverPreload::kKey, std::make_unique<HoverPreload>());
++  content::NavigationController::LoadURLParams load(url);
++  load.transition_type = ui::PAGE_TRANSITION_LINK;
++  contents->GetController().LoadURLWithParams(std::move(load));
++  return contents;
++}
++
++// static
++void HeliumLinkPeekController::MaybeAddHoverPreloadThrottle(
++    content::NavigationThrottleRegistry& registry) {
++  auto& handle = registry.GetNavigationHandle();
++  if (handle.IsInPrimaryMainFrame() && HoverPreload::From(*handle.GetWebContents())) {
++    registry.AddThrottle(std::make_unique<HoverPreloadThrottle>(registry));
++  }
+ }
+ 
+-void HeliumLinkPeekController::Show(
++bool HeliumLinkPeekController::ShowOnHover(
++    content::WebContents* source, const GURL& url,
++    std::unique_ptr<content::WebContents> preload) {
++  return !IsShowing() && HoverEnabled() &&
++         Show(source, url, nullptr, true, std::move(preload));
++}
++
++content::WebContents* HeliumLinkPeekController::GetHoverPreview() const {
++  return showing_hover_ ? preview_contents_.get() : nullptr;
++}
++
++bool HeliumLinkPeekController::Show(
+     content::WebContents* source,
+     const GURL& url,
+-    const content::OpenURLParams* open_url_params) {
++    const content::OpenURLParams* open_url_params,
++    bool on_hover,
++    std::unique_ptr<content::WebContents> preload) {
+   preview_url_ = url;
+   content::WebContents::CreateParams params(browser_->GetProfile());
+-  preview_contents_ = content::WebContents::Create(params);
++  preview_contents_ = preload ? std::move(preload) : content::WebContents::Create(params);
++  preview_blocker_.SetHoverPreview(on_hover);
+   preview_contents_->SetDelegate(&preview_blocker_);
+   // A bare WebContents has no favicon driver, so pages never download icons
+   // while previewing (and the adopted tab inherits the gap until a reload).
+@@ -166,38 +331,57 @@ void HeliumLinkPeekController::Show(
+     driver->AddObserver(this);
+   }
+ 
+-  gfx::NativeView parent;
+-  bool has_parent = false;
+-  if (auto* tab_strip = browser_->GetTabStripModel()) {
+-    if (content::WebContents* active = tab_strip->GetActiveWebContents()) {
+-      parent = active->GetNativeView();
++  if (on_hover) {
++    if (!hover_->Show(*source, *preview_contents_)) {
++      StopObservingPreview(preview_contents_.get());
++      preview_contents_.reset();
++      return false;
++    }
++    showing_hover_ = true;
++  } else {
++    gfx::NativeView parent;
++    bool has_parent = false;
++    if (auto* tab_strip = browser_->GetTabStripModel()) {
++      if (content::WebContents* active = tab_strip->GetActiveWebContents()) {
++        parent = active->GetNativeView();
++        has_parent = true;
++      }
++    }
++    if (!has_parent && source) {
++      parent = source->GetNativeView();
+       has_parent = true;
+     }
++    if (!has_parent) {
++      StopObservingPreview(preview_contents_.get());
++      preview_contents_.reset();
++      return false;
++    }
++    view_ = HeliumLinkPeekView::Show(
++        parent, preview_contents_.get(), browser_->GetProfile(),
++        base::BindOnce(&HeliumLinkPeekController::OnWidgetClosed,
++                       weak_factory_.GetWeakPtr()),
++        base::BindRepeating(&HeliumLinkPeekController::OpenInNewTab,
++                            weak_factory_.GetWeakPtr()),
++        base::BindRepeating(&HeliumLinkPeekController::OpenInSplit,
++                            weak_factory_.GetWeakPtr()),
++        base::BindRepeating(&HeliumLinkPeekController::CopyLink,
++                            weak_factory_.GetWeakPtr()));
++    widget_ = view_->GetWidget();
++  }
++  Observe(preview_contents_.get());
++  if (auto* pending = HoverPreload::From(*preview_contents_)) {
++    auto resume = std::move(pending->resume);
++    preview_contents_->RemoveUserData(&HoverPreload::kKey);
++    if (resume) {
++      std::move(resume).Run();
++    }
++    UpdateTitleAndIcon();
++    return true;
+   }
+-  if (!has_parent && source) {
+-    parent = source->GetNativeView();
+-    has_parent = true;
+-  }
+-  if (!has_parent) {
+-    preview_contents_.reset();
+-    return;
+-  }
+-  view_ = HeliumLinkPeekView::Show(
+-      parent, preview_contents_.get(), browser_->GetProfile(),
+-      base::BindOnce(&HeliumLinkPeekController::OnWidgetClosed,
+-                     weak_factory_.GetWeakPtr()),
+-      base::BindRepeating(&HeliumLinkPeekController::OpenInNewTab,
+-                          weak_factory_.GetWeakPtr()),
+-      base::BindRepeating(&HeliumLinkPeekController::OpenInSplit,
+-                          weak_factory_.GetWeakPtr()),
+-      base::BindRepeating(&HeliumLinkPeekController::CopyLink,
+-                          weak_factory_.GetWeakPtr()));
+-  widget_ = view_->GetWidget();
+   // Navigate only after the preview is attached to the bubble's WebView, so
+   // the renderer creates its view at the real popup size and paints the
+   // first frame there. Navigating while detached leaves a blank bubble: the
+   // page commits at 0x0 and only paints once adopted into a tab.
+-  Observe(preview_contents_.get());
+   // Build the preview navigation from the same record a real new tab would
+   // use. The OpenURLParams copy carries the genuine initiator (frame token,
+   // origin, site instance), referrer, renderer-initiated bit and gesture —
+@@ -206,6 +390,10 @@ void HeliumLinkPeekController::Show(
+   std::optional<content::NavigationController::LoadURLParams> load_params;
+   if (open_url_params) {
+     load_params.emplace(*open_url_params);
++  } else if (on_hover) {
++    // A hover supplies neither user activation nor an outgoing click referrer.
++    load_params.emplace(url);
++    load_params->transition_type = ui::PAGE_TRANSITION_LINK;
+   } else {
+     load_params.emplace(url);
+     load_params->transition_type = ui::PAGE_TRANSITION_LINK;
+@@ -222,6 +410,32 @@ void HeliumLinkPeekController::Show(
+   preview_contents_->GetController().LoadURLWithParams(
+       std::move(*load_params));
+   UpdateTitleAndIcon();
++  return true;
++}
++
++int HeliumLinkPeekController::GetSourceTabIndex() const {
++  TabStripModel* tab_strip = browser_->GetTabStripModel();
++  if (!tab_strip) {
++    return TabStripModel::kNoTab;
++  }
++  if (!showing_hover_) {
++    return tab_strip->active_index();
++  }
++  return tab_strip->GetIndexOfWebContents(hover_->GetSource());
++}
++
++void HeliumLinkPeekController::DetachPreview(bool keep_visible) {
++  if (showing_hover_) {
++    // A foreground promotion moves a visible view between compositors. Hiding
++    // it first lets the old compositor discard the frame the new one needs.
++    if (!keep_visible) {
++      preview_contents_->WasHidden();
++    }
++    hover_->Close();
++    showing_hover_ = false;
++  } else {
++    view_->DetachPreview();
++  }
+ }
+ 
+ void HeliumLinkPeekController::OpenInNewTab(bool foreground) {
+@@ -232,13 +446,18 @@ void HeliumLinkPeekController::OpenInNew
+   if (!tab_strip) {
+     return;
+   }
+-  const int index = tab_strip->active_index() + 1;
++  const int source_index = GetSourceTabIndex();
++  if (source_index == TabStripModel::kNoTab) {
++    Close();
++    return;
++  }
++  const int index = source_index + 1;
+   const int add_types =
+       foreground ? AddTabTypes::ADD_ACTIVE : AddTabTypes::ADD_NONE;
+-  auto group = tab_strip->GetTabGroupForTab(tab_strip->active_index());
++  auto group = tab_strip->GetTabGroupForTab(source_index);
++  StopObservingPreview(preview_contents_.get());
++  DetachPreview(/*keep_visible=*/foreground);
+   auto contents = std::move(preview_contents_);
+-  StopObservingPreview(contents.get());
+-  view_->DetachPreview();
+   tab_strip->InsertWebContentsAt(index, std::move(contents), add_types, group);
+   Close();
+ }
+@@ -251,15 +470,19 @@ void HeliumLinkPeekController::OpenInSpl
+   if (!tab_strip) {
+     return;
+   }
+-  const int active_index = tab_strip->active_index();
+-  auto group = tab_strip->GetTabGroupForTab(active_index);
++  const int source_index = GetSourceTabIndex();
++  if (source_index == TabStripModel::kNoTab) {
++    Close();
++    return;
++  }
++  auto group = tab_strip->GetTabGroupForTab(source_index);
++  StopObservingPreview(preview_contents_.get());
++  DetachPreview();
+   auto contents = std::move(preview_contents_);
+-  StopObservingPreview(contents.get());
+-  view_->DetachPreview();
+   const int new_index = tab_strip->InsertWebContentsAt(
+-      active_index + 1, std::move(contents), AddTabTypes::ADD_ACTIVE, group);
++      source_index + 1, std::move(contents), AddTabTypes::ADD_ACTIVE, group);
+   tab_strip->AddToNewSplit(
+-      {active_index, new_index},
++      {source_index, new_index},
+       split_tabs::SplitTabVisualData(split_tabs::SplitTabLayout::kSideBySide),
+       split_tabs::SplitTabCreatedSource::kLinkClick);
+   Close();
+@@ -271,6 +494,11 @@ void HeliumLinkPeekController::CopyLink(
+ }
+ 
+ void HeliumLinkPeekController::Close() {
++  if (showing_hover_) {
++    DetachPreview();
++    OnWidgetClosed();
++    return;
++  }
+   if (!widget_) {
+     return;
+   }
+@@ -350,12 +578,18 @@ void HeliumLinkPeekController::OnFavicon
+   view_->SetIcon(image);
+ }
+ 
++void HeliumLinkPeekController::OnBackgroundColorChanged() {
++  if (showing_hover_ && preview_contents_) {
++    hover_->SetBackgroundColor(preview_contents_->GetBackgroundColor());
++  }
++}
++
+ void HeliumLinkPeekController::DidFinishNavigation(
+     content::NavigationHandle* navigation_handle) {
+   if (navigation_handle && navigation_handle->HasCommitted() &&
+       !navigation_handle->IsErrorPage()) {
+     UpdateTitleAndIcon();
+-    if (navigation_handle->IsInPrimaryMainFrame()) {
++    if (!showing_hover_ && navigation_handle->IsInPrimaryMainFrame()) {
+       // Convey the genuine Shift+click gesture as transient activation.
+       // Browser-side loads filter gestures out of the commit params, so
+       // without this the preview never holds activation and autoplay
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.h
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_LINK_PEEK_CONTROLLER_H_
+ #define CHROME_BROWSER_UI_HELIUM_HELIUM_LINK_PEEK_CONTROLLER_H_
+ 
++#include <cstdint>
+ #include <memory>
+ #include <string>
+ 
+@@ -31,6 +32,7 @@ class FaviconDriver;
+ 
+ namespace gfx {
+ class Image;
++class Rect;
+ }  // namespace gfx
+ 
+ namespace favicon_base {
+@@ -40,6 +42,8 @@ struct FaviconImageResult;
+ class BrowserWindowInterface;
+ 
+ namespace content {
++class NavigationThrottleRegistry;
++class RenderFrameHost;
+ class WebContents;
+ struct OpenURLParams;
+ }  // namespace content
+@@ -48,6 +52,7 @@ namespace views {
+ class Widget;
+ }  // namespace views
+ 
++class HeliumHoverLinkPeek;
+ class HeliumLinkPeekView;
+ 
+ // Blocks popups inside the preview bubble: the bubble is self-contained, and
+@@ -67,6 +72,15 @@ class PreviewBlocker : public content::W
+       const blink::mojom::WindowFeatures& window_features,
+       bool user_gesture,
+       bool* was_blocked) override;
++
++  void SetHoverPreview(bool hover_preview) { hover_preview_ = hover_preview; }
++  bool ShouldSuppressDialogs(content::WebContents* source) override;
++  void CanDownload(const GURL& url,
++                   const std::string& request_method,
++                   base::OnceCallback<void(bool)> callback) override;
++
++ private:
++  bool hover_preview_ = false;
+ };
+ 
+ // Native link peek: intercepting new-tab clicks and window.open() popups shows
+@@ -106,16 +120,36 @@ class HeliumLinkPeekController : public
+                       bool user_gesture,
+                       bool modifier_held);
+ 
++  void UpdateHoveredLink(content::RenderFrameHost& frame,
++                         int32_t node_id,
++                         const GURL& url,
++                         bool opens_new_context);
++  bool HoverEnabled() const;
++  void SetHoverEnabled(bool enabled);
++  int GetHoverSize() const;
++  int GetHoverScale() const;
++  void SetHoverSize(int percent);
++  void SetHoverScale(int percent);
++  gfx::Rect GetHoverPromotionBounds() const;
++  static std::unique_ptr<content::WebContents> StartHoverPreload(
++      content::WebContents& source, const GURL& url);
++  static void MaybeAddHoverPreloadThrottle(
++      content::NavigationThrottleRegistry& registry);
++  bool ShowOnHover(content::WebContents* source, const GURL& url,
++                   std::unique_ptr<content::WebContents> preload);
++  content::WebContents* GetHoverPreview() const;
++
+   void OpenInNewTab(bool foreground);
+   void OpenInSplit();
+   void CopyLink();
+   void Close();
+ 
+-  bool IsShowing() const { return widget_ != nullptr; }
++  bool IsShowing() const { return widget_ || showing_hover_; }
+ 
+   base::WeakPtr<HeliumLinkPeekController> GetWeakPtr();
+ 
+   // content::WebContentsObserver (observes the preview while visible):
++  void OnBackgroundColorChanged() override;
+   void DidFinishNavigation(
+       content::NavigationHandle* navigation_handle) override;
+ 
+@@ -127,9 +161,13 @@ class HeliumLinkPeekController : public
+                         const gfx::Image& image) override;
+ 
+  private:
+-  void Show(content::WebContents* source,
++  bool Show(content::WebContents* source,
+             const GURL& url,
+-            const content::OpenURLParams* open_url_params);
++            const content::OpenURLParams* open_url_params,
++            bool on_hover,
++            std::unique_ptr<content::WebContents> preload);
++  void DetachPreview(bool keep_visible = false);
++  int GetSourceTabIndex() const;
+   void UpdateTitleAndIcon();
+   void OnWidgetClosed();
+   void FetchFavicons();
+@@ -145,6 +183,8 @@ class HeliumLinkPeekController : public
+   // The live preview. Adopted by the tab strip on open, destroyed on close.
+   std::unique_ptr<content::WebContents> preview_contents_;
+   GURL preview_url_;
++  std::unique_ptr<HeliumHoverLinkPeek> hover_;
++  bool showing_hover_ = false;
+   PreviewBlocker preview_blocker_;
+   base::CancelableTaskTracker favicon_tracker_;
+   ui::ScopedUnownedUserData<HeliumLinkPeekController> scoped_unowned_user_data_;
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -661,6 +661,11 @@ void AddAppearanceStrings(content::WebUI
+       {"commandBarEnabledDescription", IDS_SETTINGS_COMMAND_BAR_DESCRIPTION},
+       {"linkPeekEnabled", IDS_SETTINGS_LINK_PEEK},
+       {"linkPeekEnabledDescription", IDS_SETTINGS_LINK_PEEK_DESCRIPTION},
++      {"hoverLinkPeekEnabled", IDS_SETTINGS_HOVER_LINK_PEEK},
++      {"hoverLinkPeekEnabledDescription",
++       IDS_SETTINGS_HOVER_LINK_PEEK_DESCRIPTION},
++      {"hoverLinkPeekSize", IDS_SETTINGS_HOVER_LINK_PEEK_SIZE},
++      {"hoverLinkPeekScale", IDS_SETTINGS_HOVER_LINK_PEEK_SCALE},
+       {"shiftRightClickContextMenu",
+        IDS_SETTINGS_SHIFT_RIGHT_CLICK_CONTEXT_MENU},
+       {"showZoomIndicator", IDS_SETTINGS_SHOW_ZOOM_INDICATOR},
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -590,6 +590,12 @@ inline constexpr char kHeliumCommandBarE
+ // preview instead of navigating immediately. Middle-click keeps its native
+ // background-tab behavior.
+ inline constexpr char kHeliumLinkPeekEnabled[] = "helium.link_peek.enabled";
++inline constexpr char kHeliumHoverLinkPeekEnabled[] =
++    "helium.link_peek.hover_enabled";
++inline constexpr char kHeliumHoverLinkPeekSize[] =
++    "helium.link_peek.popover_size";
++inline constexpr char kHeliumHoverLinkPeekScale[] =
++    "helium.link_peek.page_scale";
+ 
+ // A boolean pref set to true if a Home button to open the Home pages should be
+ // visible on the toolbar.
+--- a/third_party/blink/public/mojom/BUILD.gn
++++ b/third_party/blink/public/mojom/BUILD.gn
+@@ -136,6 +136,7 @@ mojom("mojom_platform") {
+     "filesystem/file_system.mojom",
+     "font_access/font_access.mojom",
+     "forms/form_control_type.mojom",
++    "frame/hovered_link_host.mojom",
+     "frame/policy_container.mojom",
+     "geolocation/geolocation_service.mojom",
+     "hid/hid.mojom",
+--- /dev/null
++++ b/third_party/blink/public/mojom/frame/hovered_link_host.mojom
+@@ -0,0 +1,14 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++module blink.mojom;
++
++import "url/mojom/url.mojom";
++
++// Reports hyperlink hit tests. The browser owns modifier state, dwell timing,
++// preview eligibility, and all decisions to navigate.
++interface HoveredLinkHost {
++  // A node ID is scoped to the sending document. Zero means no link.
++  Update(int32 node_id, url.mojom.Url url, bool opens_new_context);
++};
+--- a/third_party/blink/renderer/core/input/event_handler.cc
++++ b/third_party/blink/renderer/core/input/event_handler.cc
+@@ -36,6 +36,16 @@
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_MAC)
++#include "third_party/blink/public/mojom/frame/hovered_link_host.mojom-blink.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/renderer/core/html/anchor_element_utils.h"
++#include "third_party/blink/renderer/core/html/html_anchor_element.h"
++#include "third_party/blink/renderer/core/html_names.h"
++#include "third_party/blink/renderer/core/page/frame_tree.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
++#include "third_party/blink/renderer/platform/supplementable.h"
++#endif
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
+@@ -144,6 +154,77 @@ using mojom::blink::FormControlType;
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++class HoveredLinkReporter final : public GarbageCollected<HoveredLinkReporter>,
++                                  public Supplement<Document> {
++ public:
++  static constexpr char kSupplementName[] = "HoveredLinkReporter";
++
++  explicit HoveredLinkReporter(Document& document)
++      : Supplement<Document>(document), host_(document.GetExecutionContext()) {}
++
++  static void Report(LocalFrame& frame, const HitTestResult& result) {
++    Document& document = *frame.GetDocument();
++    auto* reporter = Supplement<Document>::From<HoveredLinkReporter>(document);
++    if (!reporter) {
++      reporter = MakeGarbageCollected<HoveredLinkReporter>(document);
++      Supplement<Document>::ProvideTo(document, reporter);
++    }
++    reporter->Update(frame, result);
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(host_);
++    visitor->Trace(link_);
++    Supplement<Document>::Trace(visitor);
++  }
++
++ private:
++  void Update(LocalFrame& frame, const HitTestResult& result) {
++    Element* link = nullptr;
++    KURL url;
++    bool opens_new_context = false;
++    if (!result.GetScrollbar() && result.IsLiveLink() &&
++        !result.URLElement()->FastHasAttribute(html_names::kDownloadAttr)) {
++      link = result.URLElement();
++      url = result.AbsoluteLinkURL();
++      if (auto* anchor = DynamicTo<HTMLAnchorElementBase>(link)) {
++        const AtomicString& target = anchor->GetEffectiveTarget();
++        auto* link_frame = link->GetDocument().GetFrame();
++        const bool opens_named_target_without_opener =
++            !target.empty() && target[0] != '_' &&
++            (anchor->GetLinkRelations() &
++             (kRelationNoOpener | kRelationNoReferrer));
++        opens_new_context =
++            link_frame && !target.empty() &&
++            (EqualIgnoringAsciiCase(target, "_blank") ||
++             opens_named_target_without_opener ||
++             !link_frame->Tree().FindFrameByName(target));
++      }
++    }
++
++    if (host_.is_bound() && link_ == link && url_ == url &&
++        opens_new_context_ == opens_new_context) {
++      return;
++    }
++    if (!host_.is_bound()) {
++      frame.GetBrowserInterfaceBroker().GetInterface(
++          host_.BindNewPipeAndPassReceiver(
++              frame.GetTaskRunner(TaskType::kInternalDefault)));
++    }
++    link_ = link;
++    url_ = url;
++    opens_new_context_ = opens_new_context;
++    host_->Update(link ? link->GetDomNodeId() : 0, url, opens_new_context);
++  }
++
++  HeapMojoRemote<mojom::blink::HoveredLinkHost> host_;
++  WeakMember<Element> link_;
++  KURL url_;
++  bool opens_new_context_ = false;
++};
++#endif
++
+ // Refetch the event target node if it is removed or currently is the shadow
+ // node inside an <input> element.  If a mouse event handler changes the input
+ // element type to one that has a EmbeddedContentView associated, we'd like to
+@@ -1073,6 +1154,11 @@ WebInputEventResult EventHandler::Handle
+   }
+   page->GetChromeClient().MouseDidMoveOverElement(*frame_, location,
+                                                   hovered_node_result);
++#if BUILDFLAG(IS_MAC)
++  if (!event.FromTouch() && !mouse_event_manager_->MousePressed()) {
++    HoveredLinkReporter::Report(*frame_, hovered_node_result);
++  }
++#endif
+ 
+   return result;
+ }
+@@ -1088,6 +1174,11 @@ void EventHandler::HandleMouseLeaveEvent
+   HandleMouseMoveOrLeaveEvent(event, Vector<WebMouseEvent>(),
+                               Vector<WebMouseEvent>());
+   pointer_event_manager_->RemoveLastMousePosition();
++#if BUILDFLAG(IS_MAC)
++  if (frame_->GetDocument()) {
++    HoveredLinkReporter::Report(*frame_, HitTestResult());
++  }
++#endif
+ }
+ 
+ WebInputEventResult EventHandler::HandleMouseMoveOrLeaveEvent(
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -4063,6 +4063,7 @@ source_set("browser") {
+       "//chrome/browser/ui:browser_commands_mac_impl",
+       "//chrome/browser/ui:browser_mac",
+       "//chrome/browser/ui:fullscreen_util_mac",
++      "//chrome/browser/ui/helium:helium_link_peek",
+       "//chrome/browser/ui/cocoa",
+       "//chrome/browser/ui/views:certificate_viewer_mac_views",
+       "//chrome/browser/ui/views/frame:browser_frame_view_factory_mac",
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -8,6 +8,9 @@ import 'chrome://resources/cr_elements/c
+ import '../controls/controlled_radio_button.js';
+ import '/shared/settings/controls/extension_controlled_indicator.js';
+ import '../controls/settings_radio_group.js';
++// <if expr="is_macosx">
++import '../controls/settings_slider.js';
++// </if>
+ import '../controls/settings_toggle_button.js';
+ import '../relaunch_confirmation_dialog.js';
+ import '../settings_page/settings_section.js';
+@@ -21,6 +24,7 @@ import type {BrowserProxy as CustomizeCo
+ import {HelpBubbleMixinLit} from 'chrome://resources/cr_components/help_bubble/help_bubble_mixin_lit.js';
+ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
+ // <if expr="is_macosx">
++import type {SliderTick} from 'chrome://resources/cr_elements/cr_slider/cr_slider.js';
+ import {assert} from 'chrome://resources/js/assert.js';
+ // </if>
+ // <if expr="not is_macosx">
+@@ -144,6 +148,8 @@ export class SettingsAppearancePageEleme
+       toolbarPinnedPref_: {type: Object},
+       toolbarOverlayPref_: {type: Object},
+       toolbarHoverDisabledPref_: {type: Object},
++      hoverSizePref_: {type: Object},
++      hoverScalePref_: {type: Object},
+       // </if>
+       pageVisibility_: {type: Object},
+       defaultZoom_: {type: Number},
+@@ -220,6 +226,24 @@ export class SettingsAppearancePageEleme
+       undefined;
+   protected accessor toolbarHoverDisabledPref_: PrefObject<boolean>|undefined =
+       undefined;
++  protected accessor hoverSizePref_: PrefObject<number>|undefined = undefined;
++  protected accessor hoverScalePref_: PrefObject<number>|undefined = undefined;
++  private readonly percentFormatter_ =
++      new Intl.NumberFormat(undefined, {style: 'percent'});
++  protected readonly hoverSizeTicks_ = this.percentageTicks_(20, 60);
++  protected readonly hoverScaleTicks_ = this.percentageTicks_(20, 100);
++
++  protected formatPercentage_(percent: number): string {
++    return this.percentFormatter_.format(percent / 100);
++  }
++
++  private percentageTicks_(min: number, max: number): SliderTick[] {
++    return Array.from({length: max - min + 1}, (_, index) => {
++      const value = min + index;
++      return {value, label: this.formatPercentage_(value)};
++    });
++  }
++
+   protected readonly pinnedTabsPerRowOptions_: DropdownMenuOptionList = [
+     {value: 0, name: loadTimeData.getString('pinnedTabsPerRowUncapped')},
+     {value: 1, name: '1'},
+@@ -443,6 +467,8 @@ export class SettingsAppearancePageEleme
+       'helium.browser.zen_mode_top_chrome_pinned': 'toolbarPinnedPref_',
+       'helium.browser.top_controls_overlay': 'toolbarOverlayPref_',
+       'helium.browser.top_controls_hover_disabled': 'toolbarHoverDisabledPref_',
++      'helium.link_peek.popover_size': 'hoverSizePref_',
++      'helium.link_peek.page_scale': 'hoverScalePref_',
+       // </if>
+       'autogenerated.theme.policy.color': 'themePolicyColorPref_',
+       'browser.pin_contextual_task_button': 'pinContextualTaskButtonPref_',
+--- a/content/app_shim_remote_cocoa/web_contents_view_cocoa.h
++++ b/content/app_shim_remote_cocoa/web_contents_view_cocoa.h
+@@ -36,6 +36,8 @@ CONTENT_EXPORT
+ 
+ - (void)setMouseDownCanMoveWindow:(BOOL)canMove;
+ 
++- (void)setVibrancyDisabled:(BOOL)disabled;
++
+ // Enable the workaround for https://crbug.com/1148078. This is called by
+ // in-PWA-process instances, to limit the workaround's effect to just PWAs.
+ - (void)enableDroppedScreenShotCopier;
+--- a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
++++ b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
+@@ -121,6 +121,7 @@ gfx::PointF GetSanitizedFlippedPoint(NSP
+   raw_ptr<ui::ViewsHostableView> _viewsHostableView;
+ 
+   BOOL _mouseDownCanMoveWindow;
++  BOOL _vibrancyDisabled;
+ 
+   // Utility to copy screenshots to a usable directory for PWAs. This utility
+   // will maintain a temporary directory for such screenshot files until this
+@@ -205,11 +206,11 @@ gfx::PointF GetSanitizedFlippedPoint(NSP
+ }
+ 
+ - (BOOL)allowsVibrancy {
+-  // Returning YES will allow rendering this view with vibrancy effect if it is
+-  // incorporated into a view hierarchy that uses vibrancy, it will have no
+-  // effect otherwise.
+-  // For details see Apple documentation on NSView and NSVisualEffectView.
+-  return YES;
++  return !_vibrancyDisabled;
++}
++
++- (void)setVibrancyDisabled:(BOOL)disabled {
++  _vibrancyDisabled = disabled;
+ }
+ 
+ // Registers for the view for the appropriate drag types.
+--- a/content/browser/web_contents/web_contents_view_mac.mm
++++ b/content/browser/web_contents/web_contents_view_mac.mm
+@@ -12,8 +12,10 @@
+ #include <string>
+ #include <utility>
+ 
++#import "base/apple/foundation_util.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/functional/bind.h"
+ #import "base/mac/mac_util.h"
+ #import "base/mac/scoped_sending_event.h"
+ #import "base/message_loop/message_pump_apple.h"
+@@ -28,6 +30,7 @@
+ #import "content/app_shim_remote_cocoa/web_contents_view_cocoa.h"
+ #include "content/browser/download/drag_download_file.h"
+ #include "content/browser/download/drag_download_util.h"
++#include "content/browser/renderer_host/browser_compositor_view_mac.h"
+ #include "content/browser/renderer_host/popup_menu_helper_mac.h"
+ #include "content/browser/renderer_host/render_view_host_factory.h"
+ #include "content/browser/renderer_host/render_view_host_impl.h"
+@@ -37,12 +40,15 @@
+ #include "content/common/web_contents_ns_view_bridge.mojom-shared.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/clipboard_types.h"
++#include "content/public/browser/native_web_contents_appearance_mac.h"
+ #include "content/public/browser/web_contents_delegate.h"
+ #include "content/public/browser/web_contents_view_delegate.h"
+ #include "mojo/public/cpp/bindings/pending_associated_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_associated_remote.h"
+ #include "third_party/blink/public/common/tokens/tokens.h"
+ #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
++#include "ui/compositor/compositor.h"
++#include "ui/compositor/layer_surface.h"
+ #include "ui/display/display_util.h"
+ #include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -63,6 +69,54 @@ STATIC_ASSERT_ENUM(NSDragOperationMove,
+ STATIC_ASSERT_ENUM(NSDragOperationEvery, blink::kDragOperationEvery);
+ 
+ namespace content {
++
++void SetWebContentsViewVibrancyDisabled(gfx::NativeView view, bool disabled) {
++  WebContentsViewCocoa* native_view =
++      base::apple::ObjCCast<WebContentsViewCocoa>(view.GetNativeNSView());
++  [native_view setVibrancyDisabled:disabled];
++}
++
++std::unique_ptr<ui::LayerSurface> CreateWebContentsSurface(WebContents& contents) {
++  auto* view = static_cast<RenderWidgetHostViewBase*>(
++      contents.GetRenderWidgetHostView());
++  if (!view || view->IsRenderWidgetHostViewChildFrame()) {
++    return nullptr;
++  }
++  auto* compositor =
++      static_cast<RenderWidgetHostViewMac*>(view)->BrowserCompositor();
++  auto* surface = compositor ? compositor->GetDelegatedFrameHostLayer() : nullptr;
++  if (!surface || !surface->GetSurfaceId()) {
++    return nullptr;
++  }
++  // Native view detachment can temporarily clear the source layer or resize
++  // its bounds. Keep our own embedding of the final-size renderer surface.
++  auto presentation = std::make_unique<ui::LayerSurface>();
++  presentation->SetBounds(gfx::Rect(surface->size()));
++  const auto& id = *surface->GetSurfaceId();
++  if (const auto* fallback = surface->GetOldestAcceptableFallback()) {
++    presentation->SetOldestAcceptableFallback(*fallback);
++  }
++  presentation->SetShowSurface(id, surface->size(),
++                               cc::DeadlinePolicy::UseSpecifiedDeadline(0),
++                               /*stretch_content_to_fill_bounds=*/true);
++  return presentation;
++}
++
++void RequestWebContentsViewPresentation(WebContents& contents,
++                                        base::OnceClosure presented) {
++  auto* view = static_cast<RenderWidgetHostViewBase*>(
++      contents.GetRenderWidgetHostView());
++  auto* compositor = view ? view->GetCompositor() : nullptr;
++  if (compositor) {
++    compositor->RequestSuccessfulPresentationTimeForNextFrame(
++        base::BindOnce([](base::OnceClosure callback,
++                          const viz::FrameTimingDetails&) {
++          std::move(callback).Run();
++        }, std::move(presented)));
++    compositor->ScheduleDraw();
++  }
++}
++
+ namespace {
+ 
+ // This helper's sole task is to write out data for a promised file; the caller
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -714,6 +714,7 @@ source_set("browser_sources") {
+       "native_event_processor_mac.h",
+       "native_event_processor_observer_mac.h",
+       "native_event_processor_observer_mac.mm",
++      "native_web_contents_appearance_mac.h",
+       "remote_cocoa.h",
+     ]
+   }
+--- /dev/null
++++ b/content/public/browser/native_web_contents_appearance_mac.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CONTENT_PUBLIC_BROWSER_NATIVE_WEB_CONTENTS_APPEARANCE_MAC_H_
++#define CONTENT_PUBLIC_BROWSER_NATIVE_WEB_CONTENTS_APPEARANCE_MAC_H_
++
++#include <memory>
++
++#include "base/functional/callback_forward.h"
++#include "content/common/content_export.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace ui {
++class LayerSurface;
++}
++
++namespace content {
++
++class WebContents;
++
++// Set this before attaching the native view to an AppKit hierarchy that uses
++// vibrancy when the rendered page needs to preserve its original colors.
++CONTENT_EXPORT void SetWebContentsViewVibrancyDisabled(gfx::NativeView view,
++                                                       bool disabled);
++
++// Embed the current renderer surface in another compositor on the same
++// display while moving the page between native views. The layer keeps displaying frames from this
++// surface independently of the source view’s visibility and bounds.
++CONTENT_EXPORT std::unique_ptr<ui::LayerSurface> CreateWebContentsSurface(
++    WebContents& contents);
++
++// Run the callback when the native view's compositor next presents a frame.
++// The view must already be attached. An absent compositor drops the callback.
++CONTENT_EXPORT void RequestWebContentsViewPresentation(
++    WebContents& contents,
++    base::OnceClosure presented);
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_NATIVE_WEB_CONTENTS_APPEARANCE_MAC_H_
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -172,6 +172,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/mac/auth_session_request.h"
++#include "chrome/browser/ui/helium/helium_link_peek_controller.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(ENABLE_OFFLINE_PAGES)
+@@ -309,6 +310,9 @@ void CreateAndAddChromeThrottlesForNavig
+     // should be cared by adding an attribute flag to
+     // NavigationThrottleRegistry::AddThrottle().
+     page_load_metrics::MetricsNavigationThrottle::CreateAndAdd(registry);
++#if BUILDFLAG(IS_MAC)
++    HeliumLinkPeekController::MaybeAddHoverPreloadThrottle(registry);
++#endif
+ 
+     // Appends the X-Geo header to the navigation request if needed.
+     if (auto throttle =
