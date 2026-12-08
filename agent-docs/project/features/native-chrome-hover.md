@@ -62,3 +62,26 @@ A second âŒ˜S during the slide reverses the motion. The animation uses Chromiumâ
 reduced-motion handling, and webpage fullscreen continues to hide the sidebar.
 
 [Paired build and native checks](../builds/2026-12-02-native-sidebar-pin-animation.json)
+
+## Pinned sidebar backing in app fullscreen
+
+[Issue #65](https://github.com/leebyron/lune-browser/issues/65) showed two flat
+grays in the pinned sidebar while the adjacent page pixel stayed white.
+The pinned sidebar previously exposed the browser window's behind-window
+AppKit material. In macOS app fullscreen, it now paints the opaque toolbar
+theme color. Apply the paint policy before returning from an unchanged layout
+so entering or leaving fullscreen can update the backing at the same geometry.
+Windowed mode uses the native frame material, and a detached sidebar uses its
+existing glass surface during pinning and unpinning.
+
+The accepted Native Light preview measured white. The Native Dark preview
+measured `#1E1E1E`. Repeated clicks and text selections stayed steady in the
+preview. Both sidebar sides, pinned and hidden toolbar states, and the
+webpage-fullscreen control passed. The intermittent trigger on the work Mac
+remains unverified.
+
+Run the focused paint-policy fixture against either prepared architecture with
+`python3 scripts/check-pinned-fullscreen-sidebar-backing.py SOURCE --arch arm64`
+or `--arch x86_64`.
+
+[Paired build and validation record](../builds/2026-12-07-pinned-fullscreen-sidebar-backing.json)
