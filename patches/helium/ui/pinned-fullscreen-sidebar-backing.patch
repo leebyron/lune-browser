@@ -1,0 +1,79 @@
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -45,6 +45,7 @@
+ #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+ #include "chrome/browser/ui/views/frame/sidebar_footer_view.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/common/root_tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+@@ -427,23 +428,44 @@
+ void VerticalTabStripRegionView::SetFloatingStyleForLayout(FloatingStyle style,
+                                                            int corner_radius,
+                                                            bool below_toolbar) {
++  auto* const background =
++      static_cast<CustomCornersBackground*>(this->background());
++  const bool floating = style != FloatingStyle::kNone;
+   bool native_glass = false;
++  bool stable_native_backing = false;
+ #if BUILDFLAG(IS_MAC)
++  const auto* browser = browser_view();
+   native_glass = style == FloatingStyle::kDetached &&
+-                 browser_view()->IsZenModeEnabledForLayout() &&
+-                 browser_view()->IsVerticalAddressBarInSidebar();
++                 browser->IsZenModeEnabledForLayout() &&
++                 browser->IsVerticalAddressBarInSidebar();
++  // In app fullscreen, the native frame can blend with different backdrops
++  // behind the window. Use the toolbar color as an opaque fill for the
++  // mounted sidebar so those changes do not recolor the tab surface.
++  stable_native_backing = style != FloatingStyle::kDetached &&
++                          browser->IsFullscreen() &&
++                          browser->IsZenModeSideChromePinnedForLayout() &&
++                          helium::ShouldUseNativeFrameMaterials(browser);
++  if (background) {
++    background->SetPrimaryColor(
++        stable_native_backing
++            ? CustomCornersBackground::ColorChoice(kColorToolbar)
++            : CustomCornersBackground::FrameTheme());
++  }
+ #endif
+-  const auto* current_background =
+-      static_cast<CustomCornersBackground*>(background());
++  // Fullscreen entry and exit can leave the floating style and geometry
++  // unchanged, so set the paint policy before the layout fast path.
++  if (background) {
++    background->SetPaintWithNativeFrameMaterials(floating ||
++                                                 stable_native_backing);
++  }
+   if (floating_style_ == style && floating_corner_radius_ == corner_radius &&
+-      floating_below_toolbar_ == below_toolbar && current_background &&
+-      current_background->is_visible() == !native_glass) {
++      floating_below_toolbar_ == below_toolbar && background &&
++      background->is_visible() == !native_glass) {
+     return;
+   }
+   floating_style_ = style;
+   floating_corner_radius_ = corner_radius;
+   floating_below_toolbar_ = below_toolbar;
+-  const bool floating = style != FloatingStyle::kNone;
+   UpdateResizeAreaVisibility();
+   if (style == FloatingStyle::kDetached && !native_glass) {
+     if (!floating_surface_shadow_) {
+@@ -462,8 +484,6 @@
+   SetClipLayerToVisibleBounds(floating);
+   UpdateInteriorMargin();
+ 
+-  auto* const background =
+-      static_cast<CustomCornersBackground*>(this->background());
+   if (!background) {
+     return;
+   }
+@@ -505,7 +525,6 @@
+ 
+   background->SetCorners(corners);
+   background->SetOutline(outline);
+-  background->SetPaintWithNativeFrameMaterials(floating);
+ #if BUILDFLAG(IS_MAC)
+   background->SetVisible(!native_glass);
+ #endif
