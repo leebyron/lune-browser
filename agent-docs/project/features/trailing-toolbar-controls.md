@@ -8,7 +8,21 @@
 - The glass background highlights immediately across a single-button surface. Groups highlight a 30 pt inset circle in the hovered slot. Use the same pointer and receiving-window state to show and clear the trailing icon tint and its hover highlight together. Back and Forward hide their shared separator when an arrow is hovered or has keyboard focus.
 - Browser-owned symbols share an opaque mask and semantic AppKit colors. Header controls use 16 pt medium except Site Information and Reload/Stop at 14 pt. Tab/footer close uses 11 pt medium. AppKit header button tint fades over 100 ms in both directions and reverses from the current color. Pressed and disabled states take precedence. Preserve the Profile identity animation path and handle null icon names from drag placeholders.
 - Customize uses the same symbol mapping. Home leads the trailing group when enabled, an explicitly enabled Extensions button can open its empty menu, and the app menu stays last. Keep the toolbar revealed while the Extensions menu is open. Preserve the New Tab row's slot on layout switches and the native Collapse Tabs button's pointer area. With a right sidebar and Collapse Tabs off, the empty header uses a 10 pt inset and the toolbar drag shield yields to sidebar row controls.
-- Reorder pinned browser actions and pinned extensions within their respective groups. Hold the toolbar visible for the drag and compute the drop from logical slots while icons move. Use the same drop highlight color as the sidebar. Home and the Extensions launcher have fixed positions. The final app menu is outside the drop area.
+- Home and the Extensions launcher have fixed positions. The final app menu is outside the drop area.
+
+## Pinned extension artwork and counts
+
+Tint grayscale extension artwork to the toolbar foreground while retaining the icon’s contrast and transparency. Restore original color across the glass pill on hover and for every extension throughout a toolbar drag. An open extension popup or context menu keeps its own icon in color. Ease into original color over 180 ms and back to the tint over 300 ms, starting from the current blend on reversal. Apply Reduce Motion immediately.
+
+Draw numeric badges, including abbreviated counts, in 11 pt high capsules. Center the visible 8 pt semibold glyphs and size the capsule to fit. Color the capsule with the extension artwork and apply the same toolbar tint and motion, with contrasting text and a clear gap from the glyph artwork.
+
+## Reordering toolbar actions
+
+Reorder pinned browser actions and extensions within their groups. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use the sidebar’s drop highlight color. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Skip the landing motion with Reduce Motion.
+
+Use the [shared Drag haptics preference](sidebar-tab-drag-haptics.md) to tick once when the marker changes slots, including when it returns on exit. Holding the same slot stays silent. Advertise the move operation for floating toolbar reorders and filter the page’s provisional drag response against the source’s allowed operations.
+
+[Paired build and native validation](../builds/2026-12-09-floating-toolbar-actions.json)
 
 ## Address and native menus
 
