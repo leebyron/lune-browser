@@ -1,0 +1,862 @@
+--- a/chrome/browser/ui/extensions/extension_action_view_model.cc
++++ b/chrome/browser/ui/extensions/extension_action_view_model.cc
+@@ -286,13 +286,16 @@
+ ui::ImageModel ExtensionActionViewModel::GetIcon(
+     content::WebContents* web_contents,
+     const gfx::Size& size,
+-                         int artwork_size) {
++    int artwork_size,
++    cc::ColorFilter* artwork_filter,
++    std::optional<SkColor> count_background) {
+   if (!ExtensionIsValid()) {
+     return ui::ImageModel();
+   }
+ 
+-  auto source = GetIconImageSource(web_contents, size);
++  auto source = GetIconImageSource(web_contents, size, count_background);
+   source->set_artwork_size(artwork_size);
++  source->SetArtworkFilter(artwork_filter);
+   return ui::ImageModel::FromImageSkia(gfx::ImageSkia(std::move(source), size));
+ }
+ 
+@@ -810,8 +813,10 @@
+ }
+ 
+ std::unique_ptr<IconWithBadgeImageSource>
+-ExtensionActionViewModel::GetIconImageSource(content::WebContents* web_contents,
+-                                             const gfx::Size& size) {
++ExtensionActionViewModel::GetIconImageSource(
++    content::WebContents* web_contents,
++    const gfx::Size& size,
++    std::optional<SkColor> count_background) {
+   // `web_contents` may be null during tab closure or in tests.  Fall back on a
+   // generic color provider.
+   auto get_color_provider_callback = base::BindRepeating(
+@@ -837,7 +842,7 @@
+         badge_text, extension_action_->GetBadgeTextColor(tab_id),
+         extension_action_->GetBadgeBackgroundColor(tab_id));
+   }
+-  image_source->SetBadge(std::move(badge));
++  image_source->SetBadge(std::move(badge), count_background);
+ 
+   // We only grayscale the icon if it cannot interact with the page and the icon
+   // is disabled.
+--- a/chrome/browser/ui/extensions/extension_action_view_model.h
++++ b/chrome/browser/ui/extensions/extension_action_view_model.h
+@@ -72,9 +72,12 @@
+   std::string GetId() const override;
+   base::CallbackListSubscription RegisterIconUpdateObserver(
+       base::RepeatingClosure observer) override;
+-  ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                         const gfx::Size& size,
+-                         int artwork_size = 0) override;
++  ui::ImageModel GetIcon(
++      content::WebContents* web_contents,
++      const gfx::Size& size,
++      int artwork_size = 0,
++      cc::ColorFilter* artwork_filter = nullptr,
++      std::optional<SkColor> count_background = std::nullopt) override;
+   gfx::Image GetCustomIcon(content::WebContents* web_contents) override;
+   std::u16string GetActionName() const override;
+   std::u16string GetActionTitle(
+@@ -162,7 +165,8 @@
+   // Returns the image source for the icon.
+   std::unique_ptr<IconWithBadgeImageSource> GetIconImageSource(
+       content::WebContents* web_contents,
+-      const gfx::Size& size);
++      const gfx::Size& size,
++      std::optional<SkColor> count_background = std::nullopt);
+ 
+   // The extension ID.
+   extensions::ExtensionId extension_id_;
+--- a/chrome/browser/ui/extensions/icon_with_badge_image_source.cc
++++ b/chrome/browser/ui/extensions/icon_with_badge_image_source.cc
+@@ -6,16 +6,23 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <string_view>
+ #include <utility>
+ 
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#include "cc/paint/color_filter.h"
++#include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "extensions/browser/extension_action.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkFont.h"
++#include "third_party/skia/include/core/SkTextBlob.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/color_analysis.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/font.h"
+@@ -24,9 +31,11 @@
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ #include "ui/gfx/image/image_skia_rep.h"
++#include "ui/gfx/platform_font.h"
+ #include "ui/gfx/render_text.h"
+ #include "ui/gfx/shadow_value.h"
+ #include "ui/gfx/skia_paint_util.h"
++#include "ui/gfx/text_elider.h"
+ 
+ // Typography is not supported in Android yet.
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -37,6 +46,30 @@
+ namespace {
+ 
+ constexpr gfx::Size kDefaultIconAreaSize(28, 28);
++constexpr int kCountBadgeHeight = 11;
++constexpr int kCountBadgeFontSize = 8;
++constexpr int kMaxTextWidth = 23;
++
++bool IsCountBadge(std::string_view text) {
++  if (text.ends_with('+')) {
++    text.remove_suffix(1);
++  }
++  const bool abbreviated =
++      !text.empty() &&
++      std::string_view("kKmMbB").find(text.back()) != std::string_view::npos;
++  if (abbreviated) {
++    text.remove_suffix(1);
++  }
++  if (abbreviated && text.find('.') != std::string_view::npos) {
++    const size_t point = text.find('.');
++    const auto whole = text.substr(0, point);
++    const auto fraction = text.substr(point + 1);
++    return !whole.empty() && !fraction.empty() &&
++           base::ContainsOnlyChars(whole, "0123456789") &&
++           base::ContainsOnlyChars(fraction, "0123456789");
++  }
++  return !text.empty() && base::ContainsOnlyChars(text, "0123456789");
++}
+ 
+ gfx::ImageSkiaRep ScaleImageSkiaRep(const gfx::ImageSkiaRep& rep,
+                                     int target_width_dp,
+@@ -92,8 +125,13 @@
+   icon_ = icon;
+ }
+ 
+-void IconWithBadgeImageSource::SetBadge(std::unique_ptr<Badge> badge) {
++void IconWithBadgeImageSource::SetBadge(
++    std::unique_ptr<Badge> badge,
++    std::optional<SkColor> count_background) {
+   badge_ = std::move(badge);
++  badge_text_.reset();
++  count_text_.reset();
++  count_background_.reset();
+ 
+   if (!badge_ || badge_->text.empty()) {
+     return;
+@@ -121,9 +159,13 @@
+       views::style::CONTEXT_BADGE, views::style::STYLE_SECONDARY);
+ #endif
+ 
+-  std::u16string utf16_text = base::UTF8ToUTF16(badge_->text);
++  if (count_background && IsCountBadge(badge_->text)) {
++    count_background_ = count_background;
++    LayoutCountBadge(base_font);
++    return;
++  }
+ 
+-  constexpr int kMaxTextWidth = 23;
++  std::u16string utf16_text = base::UTF8ToUTF16(badge_->text);
+   const int text_width = std::min(
+       kMaxTextWidth, gfx::Canvas::GetStringWidth(utf16_text, base_font));
+   // Calculate badge size. It is clamped to a min width just because it looks
+@@ -170,6 +212,68 @@
+   badge_text_->SetDisplayRect(badge_rect);
+ }
+ 
++void IconWithBadgeImageSource::LayoutCountBadge(
++    const gfx::FontList& base_font) {
++  const gfx::FontList font_list =
++      base_font.Derive(kCountBadgeFontSize - base_font.GetFontSize(),
++                       gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
++  const std::u16string label =
++      gfx::ElideText(base::UTF8ToUTF16(badge_->text), font_list, kMaxTextWidth,
++                     gfx::ELIDE_TAIL);
++  SkFont font(font_list.GetPrimaryFont().platform_font()->GetNativeSkTypeface(),
++              kCountBadgeFontSize);
++  font.setEdging(SkFont::Edging::kAntiAlias);
++  font.setSubpixel(true);
++  font.setBaselineSnap(false);
++  font.setHinting(SkFontHinting::kNone);
++  const size_t byte_length = label.size() * sizeof(char16_t);
++
++  // Measure the glyph ink with subpixel precision. Skia rounds the returned
++  // ink bounds to the measurement font's pixels.
++  constexpr float kMeasurementScale = 4.0f;
++  const SkFont measurement_font =
++      font.makeWithSize(font.getSize() * kMeasurementScale);
++  SkRect ink;
++  measurement_font.measureText(label.data(), byte_length,
++                               SkTextEncoding::kUTF16, &ink);
++  const int padded_width = gfx::Canvas::GetStringWidth(label, font_list) + 6;
++  const int width =
++      std::max(kCountBadgeHeight, padded_width + padded_width % 2);
++  const gfx::Rect icon_area = GetIconAreaRect();
++  badge_background_rect_ = gfx::Rect(icon_area.right() - width,
++                                     icon_area.bottom() - kCountBadgeHeight,
++                                     width, kCountBadgeHeight);
++  count_text_origin_ =
++      gfx::PointF(badge_background_rect_.x() + width / 2.0f -
++                      ink.centerX() / kMeasurementScale,
++                  badge_background_rect_.y() + kCountBadgeHeight / 2.0f -
++                      ink.centerY() / kMeasurementScale);
++  count_text_ = SkTextBlob::MakeFromText(label.data(), byte_length, font,
++                                         SkTextEncoding::kUTF16);
++}
++
++SkColor IconWithBadgeImageSource::GetCountBadgeColor(
++    const gfx::ImageSkia& artwork) const {
++  const auto& rep = artwork.GetRepresentation(1.0f);
++  const SkBitmap& bitmap = rep.GetBitmap();
++  if (!bitmap.readyToDraw()) {
++    return *count_background_;
++  }
++  // Pick a representative artwork color and apply the same treatment as the
++  // image. The count follows both directions of the toolbar's color fade.
++  const SkColor color = color_utils::CalculateKMeanColorOfBitmap(
++      bitmap, bitmap.height(), {-1, -1, 0}, {-1, -1, 1},
++      /*find_closest=*/true);
++  return artwork_filter_
++             ? artwork_filter_->FilterColor(SkColor4f::FromColor(color))
++                   .toSkColor()
++             : color;
++}
++
++void IconWithBadgeImageSource::SetArtworkFilter(cc::ColorFilter* filter) {
++  artwork_filter_ = sk_ref_sp(filter);
++}
++
+ void IconWithBadgeImageSource::Draw(gfx::Canvas* canvas) {
+   // TODO(crbug.com/40576276): There should be a cleaner delineation
+   // between what is drawn here and what is handled by the button itself.
+@@ -197,25 +301,30 @@
+   const int extent = artwork_size_ > 0 ? artwork_size_ : base_size;
+   const int x_offset = std::floor((size().width() - extent) / 2.0);
+   const int y_offset = std::floor((size().height() - extent) / 2.0);
++  cc::PaintFlags flags;
++  flags.setColorFilter(artwork_filter_);
+   if (extent == base_size) {
+-    canvas->DrawImageInt(skia, x_offset, y_offset);
++    canvas->DrawImageInt(skia, x_offset, y_offset, flags);
+   } else {
+     canvas->DrawImageInt(skia, 0, 0, skia.width(), skia.height(), x_offset,
+-                         y_offset, extent, extent, true);
++                         y_offset, extent, extent, true, flags);
+   }
+ 
+   // Draw a badge on the provided browser action icon's canvas.
+-  PaintBadge(canvas);
++  PaintBadge(canvas, skia);
+ }
+ 
+ // Paints badge with specified parameters to |canvas|.
+-void IconWithBadgeImageSource::PaintBadge(gfx::Canvas* canvas) {
+-  if (!badge_text_) {
++void IconWithBadgeImageSource::PaintBadge(gfx::Canvas* canvas,
++                                          const gfx::ImageSkia& artwork) {
++  if (!badge_text_ && !count_text_) {
+     return;
+   }
+ 
+   SkColor background_color =
+-      GetBadgeBackgroundColor(badge_.get(), get_color_provider_callback_.Run());
++      count_text_ ? GetCountBadgeColor(artwork)
++                  : GetBadgeBackgroundColor(badge_.get(),
++                                            get_color_provider_callback_.Run());
+   cc::PaintFlags rect_flags;
+   rect_flags.setStyle(cc::PaintFlags::kFill_Style);
+   rect_flags.setAntiAlias(true);
+@@ -226,16 +335,23 @@
+   cutout_rect.Inset(-1);
+   cc::PaintFlags cutout_flags = rect_flags;
+   cutout_flags.setBlendMode(SkBlendMode::kClear);
+-  constexpr int kOuterCornerRadius = 3;
+-  const int corner_radius_for_badge_background_rect = kOuterCornerRadius + 1;
+-  canvas->DrawRoundRect(cutout_rect, kOuterCornerRadius, cutout_flags);
++  const float radius = count_text_ ? kCountBadgeHeight / 2.0f : 4.0f;
++  const float cutout_radius = count_text_ ? radius + 1.0f : 3.0f;
++  canvas->DrawRoundRect(gfx::RectF(cutout_rect), cutout_radius, cutout_flags);
+ 
+   // Paint the backdrop.
+-  canvas->DrawRoundRect(badge_background_rect_,
+-                        corner_radius_for_badge_background_rect, rect_flags);
++  canvas->DrawRoundRect(gfx::RectF(badge_background_rect_), radius, rect_flags);
+ 
+   // Paint the text.
+-  badge_text_->Draw(canvas);
++  if (count_text_) {
++    cc::PaintFlags text_flags;
++    text_flags.setAntiAlias(true);
++    text_flags.setColor(color_utils::GetColorWithMaxContrast(background_color));
++    canvas->sk_canvas()->drawTextBlob(count_text_, count_text_origin_.x(),
++                                      count_text_origin_.y(), text_flags);
++  } else {
++    badge_text_->Draw(canvas);
++  }
+ }
+ 
+ void IconWithBadgeImageSource::PaintBlockedActionDecoration(
+--- a/chrome/browser/ui/extensions/icon_with_badge_image_source.h
++++ b/chrome/browser/ui/extensions/icon_with_badge_image_source.h
+@@ -5,15 +5,25 @@
+ #ifndef CHROME_BROWSER_UI_EXTENSIONS_ICON_WITH_BADGE_IMAGE_SOURCE_H_
+ #define CHROME_BROWSER_UI_EXTENSIONS_ICON_WITH_BADGE_IMAGE_SOURCE_H_
+ 
++#include <optional>
+ #include <string>
+ 
+ #include "base/functional/callback.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
++#include "ui/gfx/geometry/point_f.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/image/canvas_image_source.h"
+ #include "ui/gfx/image/image.h"
+ 
++class SkTextBlob;
++
++namespace cc {
++class ColorFilter;
++}
++
+ namespace gfx {
++class FontList;
+ class RenderText;
+ class Size;
+ }  // namespace gfx
+@@ -53,7 +63,9 @@
+   ~IconWithBadgeImageSource() override;
+ 
+   void SetIcon(const gfx::Image& icon);
+-  void SetBadge(std::unique_ptr<Badge> badge);
++  void SetArtworkFilter(cc::ColorFilter* filter);
++  void SetBadge(std::unique_ptr<Badge> badge,
++                std::optional<SkColor> count_background = std::nullopt);
+   void set_artwork_size(int size) { artwork_size_ = size; }
+   void set_grayscale(bool grayscale) { grayscale_ = grayscale; }
+   void set_paint_blocked_actions_decoration(bool should_paint) {
+@@ -68,8 +80,11 @@
+   // gfx::CanvasImageSource:
+   void Draw(gfx::Canvas* canvas) override;
+ 
++  void LayoutCountBadge(const gfx::FontList& base_font);
++  SkColor GetCountBadgeColor(const gfx::ImageSkia& artwork) const;
++
+   // Paints |badge_|, if any, on |canvas|.
+-  void PaintBadge(gfx::Canvas* canvas);
++  void PaintBadge(gfx::Canvas* canvas, const gfx::ImageSkia& artwork);
+ 
+   // Paints a decoration over the base icon to indicate that the action wants to
+   // run.
+@@ -91,9 +106,13 @@
+   // The base icon to draw.
+   gfx::Image icon_;
+   int artwork_size_ = 0;
++  sk_sp<cc::ColorFilter> artwork_filter_;
+ 
+   // An optional badge to draw over the base icon.
+   std::unique_ptr<Badge> badge_;
++  std::optional<SkColor> count_background_;
++  sk_sp<SkTextBlob> count_text_;
++  gfx::PointF count_text_origin_;
+ 
+   // The badge text to draw if a badge exists.
+   std::unique_ptr<gfx::RenderText> badge_text_;
+--- a/chrome/browser/ui/toolbar/test_toolbar_action_view_model.cc
++++ b/chrome/browser/ui/toolbar/test_toolbar_action_view_model.cc
+@@ -31,7 +31,9 @@
+ ui::ImageModel TestToolbarActionViewModel::GetIcon(
+     content::WebContents* web_contents,
+     const gfx::Size& size,
+-                         int artwork_size) {
++    int artwork_size,
++    cc::ColorFilter* artwork_filter,
++    std::optional<SkColor> count_background) {
+   return ui::ImageModel();
+ }
+ 
+--- a/chrome/browser/ui/toolbar/test_toolbar_action_view_model.h
++++ b/chrome/browser/ui/toolbar/test_toolbar_action_view_model.h
+@@ -26,9 +26,12 @@
+   std::string GetId() const override;
+   base::CallbackListSubscription RegisterIconUpdateObserver(
+       base::RepeatingClosure observer) override;
+-  ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                         const gfx::Size& size,
+-                         int artwork_size = 0) override;
++  ui::ImageModel GetIcon(
++      content::WebContents* web_contents,
++      const gfx::Size& size,
++      int artwork_size = 0,
++      cc::ColorFilter* artwork_filter = nullptr,
++      std::optional<SkColor> count_background = std::nullopt) override;
+   std::u16string GetActionName() const override;
+   std::u16string GetActionTitle(
+       content::WebContents* web_contents) const override;
+--- a/chrome/browser/ui/toolbar/toolbar_action_view_model.h
++++ b/chrome/browser/ui/toolbar/toolbar_action_view_model.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_TOOLBAR_TOOLBAR_ACTION_VIEW_MODEL_H_
+ #define CHROME_BROWSER_UI_TOOLBAR_TOOLBAR_ACTION_VIEW_MODEL_H_
+ 
++#include <optional>
+ #include <string>
+ 
+ #include "base/callback_list.h"
+@@ -13,9 +14,14 @@
+ #include "chrome/browser/ui/extensions/extension_popup_types.h"
+ #include "chrome/browser/ui/toolbar/toolbar_action_hover_card_types.h"
+ #include "extensions/browser/permissions/site_permissions_helper.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/gfx/image/image.h"
+ 
++namespace cc {
++class ColorFilter;
++}  // namespace cc
++
+ namespace content {
+ class WebContents;
+ }
+@@ -123,10 +129,15 @@
+   virtual base::CallbackListSubscription RegisterIconUpdateObserver(
+       base::RepeatingClosure observer) = 0;
+ 
+-  // Returns the icon to use for the given |web_contents| and |size|.
+-  virtual ui::ImageModel GetIcon(content::WebContents* web_contents,
+-                                 const gfx::Size& size,
+-                         int artwork_size = 0) = 0;
++  // Returns the icon for the given tab and size. An optional filter applies
++  // to the artwork before badges and other decorations are drawn. The
++  // optional count color enables the toolbar's themed numeric capsules.
++  virtual ui::ImageModel GetIcon(
++      content::WebContents* web_contents,
++      const gfx::Size& size,
++      int artwork_size = 0,
++      cc::ColorFilter* artwork_filter = nullptr,
++      std::optional<SkColor> count_background = std::nullopt) = 0;
+ 
+   // Authored artwork for the active page. An empty image lets the caller
+   // supply its own placeholder while artwork loads or when none is provided.
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -73,8 +73,8 @@
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+-#include "chrome/browser/ui/views/frame/browser_native_widget.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_view.h"
++#include "chrome/browser/ui/views/frame/browser_native_widget.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/caption_button_placeholder_container.h"
+@@ -112,6 +112,7 @@
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.h"
+ #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
+ #include "chrome/browser/ui/views/toolbar/reload_button.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_action_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+@@ -336,7 +337,10 @@
+         BrowserView::HoldChromeRevealForMenu(this, /*reveal_top=*/true);
+   }
+ 
+-  void OnDragDropCompleted() override { drag_reveal_hold_.RunAndReset(); }
++  void OnDragDropCompleted() override {
++    drag_reveal_hold_.RunAndReset();
++    frame_->InvalidateLayout();
++  }
+ 
+  private:
+   void OnViewLayoutInvalidated(views::View* observed_view) override {
+@@ -1042,6 +1046,12 @@
+                            return view == button.get();
+                          })) {
+     _subscriptions.clear();
++    for (const auto& button : _buttons) {
++      if (auto* action = views::AsViewClass<ToolbarActionView>(button.get());
++          action && std::ranges::find(buttons, action) == buttons.end()) {
++        action->SetFloatingPillShowsOriginalColor(false);
++      }
++    }
+     _buttons.clear();
+     __weak HeliumGlassToolbarActions* weakSelf = self;
+     for (auto* view : buttons) {
+@@ -1058,9 +1068,30 @@
+   const NSPoint pointer = NSEvent.mouseLocation;
+   auto* widget =
+       views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(self.controlsWindow));
+-  if (_buttons.empty() || (widget && widget->dragged_view()) ||
+-      !helium::IsNativeToolbarWindowActive(self.window) ||
+-      !WindowReceivesToolbarPointer(window, pointer)) {
++  const bool dragging = widget && widget->dragged_view();
++  const bool receives_pointer =
++      !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window) &&
++      WindowReceivesToolbarPointer(window, pointer);
++  bool pill_hovered = false;
++  if (receives_pointer) {
++    const NSRect bounds = _trackingView.bounds;
++    const NSPoint local =
++        [_trackingView convertPoint:[window convertPointFromScreen:pointer]
++                           fromView:nil];
++    const CGFloat radius = std::min(NSWidth(bounds), NSHeight(bounds)) / 2;
++    pill_hovered =
++        NSPointInRect(local, bounds) &&
++        [[NSBezierPath bezierPathWithRoundedRect:bounds
++                                         xRadius:radius
++                                         yRadius:radius] containsPoint:local];
++  }
++  const bool show_original_color = pill_hovered || dragging;
++  for (const auto& button : _buttons) {
++    if (auto* action = views::AsViewClass<ToolbarActionView>(button.get())) {
++      action->SetFloatingPillShowsOriginalColor(show_original_color);
++    }
++  }
++  if (!receives_pointer || dragging) {
+     [self setHighlightedButton:nullptr];
+     return;
+   }
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
+@@ -49,8 +49,12 @@
+ #include "ui/views/mouse_constants.h"
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "cc/paint/color_filter.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/helium/native_ublock_action_icon.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_foreground_color.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/color_utils.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ class ToolbarActionView::ContextMenuObserver
+@@ -71,6 +75,51 @@
+ 
+ using views::LabelButtonBorder;
+ 
++#if BUILDFLAG(IS_MAC)
++namespace {
++
++constexpr auto kIconColorRevealDuration = base::Milliseconds(180);
++constexpr auto kIconTintDuration = base::Milliseconds(300);
++
++sk_sp<cc::ColorFilter> ToolbarArtworkFilter(SkColor tint, float amount) {
++  // Center the artwork's grayscale range around the visible toolbar tint.
++  // Use the source alpha so fine details and translucent edges survive.
++  const SkColor4f color = SkColor4f::FromColor(tint);
++  const float original = 1.0f - amount;
++  const float red = amount * 0.2126f;
++  const float green = amount * 0.7152f;
++  const float blue = amount * 0.0722f;
++  const auto offset = [amount](float channel) {
++    return amount * (channel - 0.5f);
++  };
++  const float matrix[20] = {
++      original + red,
++      green,
++      blue,
++      0,
++      offset(color.fR),  // Red
++      red,
++      original + green,
++      blue,
++      0,
++      offset(color.fG),  // Green
++      red,
++      green,
++      original + blue,
++      0,
++      offset(color.fB),  // Blue
++      0,
++      0,
++      0,
++      1,
++      0,  // Alpha
++  };
++  return cc::ColorFilter::MakeMatrix(matrix);
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_MAC)
++
+ ////////////////////////////////////////////////////////////////////////////////
+ // ToolbarActionView
+ 
+@@ -105,6 +154,9 @@
+       extensions::ExtensionContextMenuModel::ContextMenuSource::kToolbarAction);
+   set_context_menu_controller(context_menu_controller_.get());
+ 
++#if BUILDFLAG(IS_MAC)
++  icon_tint_animation_.SetTweenType(gfx::Tween::EASE_OUT);
++#endif
+   UpdateState();
+ }
+ 
+@@ -215,6 +267,21 @@
+     return;
+   }
+ 
++  if (!base::FeatureList::IsEnabled(
++          extensions_features::kExtensionsMenuAccessControl)) {
++    SetTooltipText(view_model_->GetTooltip(web_contents));
++  }
++
++  UpdateIcon(web_contents);
++}
++
++void ToolbarActionView::UpdateIcon(content::WebContents* web_contents) {
++  // The container refreshes the image after clearing the drop placeholder.
++  if (helium::HasFloatingToolbarDropPlaceholder(*this) ||
++      !sessions::SessionTabHelper::IdForTab(web_contents).is_valid()) {
++    return;
++  }
++
+   ui::ImageModel icon;
+ #if BUILDFLAG(IS_MAC)
+   icon = helium::GetNativeUBlockActionIcon(
+@@ -227,8 +294,25 @@
+ #endif
+   if (icon.IsEmpty()) {
+ #if BUILDFLAG(IS_MAC)
++    sk_sp<cc::ColorFilter> artwork_filter;
++    std::optional<SkColor> count_background;
++    if (helium::IsFloatingToolbarControl(this)) {
++      if (const auto* colors = GetColorProvider()) {
++        const SkColor foreground =
++            GetToolbarForegroundColor(this, STATE_NORMAL);
++        const SkColor background = colors->GetColor(kColorToolbar);
++        const SkColor tint =
++            color_utils::GetResultingPaintColor(foreground, background);
++        count_background = tint;
++        const float amount = icon_tint_animation_.GetCurrentValue();
++        if (amount > 0) {
++          artwork_filter = ToolbarArtworkFilter(tint, amount);
++        }
++      }
++    }
+     icon = view_model_->GetIcon(web_contents, GetPreferredSize(),
+-                                helium::kNativeToolbarArtworkSize);
++                                helium::kNativeToolbarArtworkSize,
++                                artwork_filter.get(), count_background);
+ #else
+     icon = view_model_->GetIcon(web_contents, GetPreferredSize());
+ #endif
+@@ -239,14 +323,55 @@
+                   ui::GetDefaultDisabledIconFromImageModel(icon));
+   }
+ 
+-  if (!base::FeatureList::IsEnabled(
+-          extensions_features::kExtensionsMenuAccessControl)) {
+-    SetTooltipText(view_model_->GetTooltip(web_contents));
++  SchedulePaint();
++}
++
++#if BUILDFLAG(IS_MAC)
++bool ToolbarActionView::ShouldTintIcon() const {
++  return helium::IsFloatingToolbarControl(this) &&
++         !floating_pill_shows_original_color_ && !popup_open_ &&
++         !context_menu_open_;
++}
++
++void ToolbarActionView::SetFloatingPillShowsOriginalColor(
++    bool show_original_color) {
++  if (floating_pill_shows_original_color_ == show_original_color) {
++    return;
+   }
++  floating_pill_shows_original_color_ = show_original_color;
++  UpdateIconTint();
++}
+ 
+-  SchedulePaint();
++void ToolbarActionView::UpdateIconTint() {
++  const bool should_tint = ShouldTintIcon();
++  const auto duration =
++      should_tint ? kIconTintDuration : kIconColorRevealDuration;
++  icon_tint_animation_.SetSlideDuration(
++      gfx::Animation::ShouldRenderRichAnimation() ? duration
++                                                  : base::TimeDelta());
++  if (should_tint) {
++    icon_tint_animation_.Show();
++  } else {
++    icon_tint_animation_.Hide();
++  }
++}
++
++void ToolbarActionView::OnThemeChanged() {
++  MenuButton::OnThemeChanged();
++  if (helium::IsFloatingToolbarControl(this)) {
++    UpdateIcon(delegate_->GetCurrentWebContents());
++  }
+ }
+ 
++void ToolbarActionView::AnimationProgressed(const gfx::Animation* animation) {
++  if (animation == &icon_tint_animation_) {
++    UpdateIcon(delegate_->GetCurrentWebContents());
++  } else {
++    MenuButton::AnimationProgressed(animation);
++  }
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ gfx::ImageSkia ToolbarActionView::GetIconForTest() {
+   return GetImage(views::Button::STATE_NORMAL);
+ }
+@@ -326,9 +451,17 @@
+   // This cannot happen until there's a focus controller, which lives on the
+   // widget.
+   view_model_->RegisterCommand();
++#if BUILDFLAG(IS_MAC)
++  icon_tint_animation_.Reset(ShouldTintIcon() ? 1.0 : 0.0);
++  UpdateIcon(delegate_->GetCurrentWebContents());
++#endif
+ }
+ 
+ void ToolbarActionView::RemovedFromWidget() {
++#if BUILDFLAG(IS_MAC)
++  floating_pill_shows_original_color_ = false;
++  icon_tint_animation_.Reset();
++#endif
+   // This must happen before the focus controller, which lives on the widget,
+   // becomes unreachable.
+   view_model_->UnregisterCommand();
+@@ -337,10 +470,18 @@
+ }
+ 
+ void ToolbarActionView::OnContextMenuShown() {
++#if BUILDFLAG(IS_MAC)
++  context_menu_open_ = true;
++  UpdateIconTint();
++#endif
+   delegate_->OnContextMenuShown(view_model_->GetId());
+ }
+ 
+ void ToolbarActionView::OnContextMenuClosed() {
++#if BUILDFLAG(IS_MAC)
++  context_menu_open_ = false;
++  UpdateIconTint();
++#endif
+   delegate_->OnContextMenuClosed(view_model_->GetId());
+ }
+ 
+@@ -361,6 +502,10 @@
+ }
+ 
+ void ToolbarActionView::OnPopupShown(bool by_user) {
++#if BUILDFLAG(IS_MAC)
++  popup_open_ = true;
++  UpdateIconTint();
++#endif
+   // If this was through direct user action, we press the menu button.
+   if (by_user) {
+     // GetReferenceButtonForPopup returns either |this| or
+@@ -374,6 +519,10 @@
+ }
+ 
+ void ToolbarActionView::OnPopupClosed() {
++#if BUILDFLAG(IS_MAC)
++  popup_open_ = false;
++  UpdateIconTint();
++#endif
+   pressed_lock_.reset();  // Unpress the menu button if it was pressed.
+ }
+ 
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_action_hover_card_controller.h"
+ #include "extensions/common/extension_id.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -17,6 +18,10 @@
+ #include "ui/views/controls/menu/menu_model_adapter.h"
+ #include "ui/views/drag_controller.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "ui/gfx/animation/slide_animation.h"
++#endif
++
+ class ExtensionContextMenuController;
+ class ToolbarActionViewModel;
+ 
+@@ -97,6 +102,10 @@
+ 
+   void UpdateState();
+ 
++#if BUILDFLAG(IS_MAC)
++  void SetFloatingPillShowsOriginalColor(bool show_original_color);
++#endif
++
+   // views::MenuButton:
+   void OnPaintBackground(gfx::Canvas* canvas) override;
+   gfx::Rect GetAnchorBoundsInScreen() const override;
+@@ -130,6 +139,20 @@
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+ 
++  void UpdateIcon(content::WebContents* web_contents);
++
++#if BUILDFLAG(IS_MAC)
++  void OnThemeChanged() override;
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  bool ShouldTintIcon() const;
++  void UpdateIconTint();
++
++  gfx::SlideAnimation icon_tint_animation_{this};
++  bool floating_pill_shows_original_color_ = false;
++  bool popup_open_ = false;
++  bool context_menu_open_ = false;
++#endif
++
+   void OnContextMenuShown();
+   void OnContextMenuClosed();
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -91,9 +91,13 @@
+                      24);
+ }
+ 
++bool HasFloatingToolbarDropPlaceholder(const views::View& view) {
++  return view.GetProperty(kFloatingToolbarDropPlaceholderKey);
++}
++
+ void SetFloatingToolbarDropPlaceholder(views::View* view, bool shown) {
+   if (!view || (shown && !IsFloatingToolbarControl(view)) ||
+-      view->GetProperty(kFloatingToolbarDropPlaceholderKey) == shown) {
++      HasFloatingToolbarDropPlaceholder(*view) == shown) {
+     return;
+   }
+   view->SetProperty(kFloatingToolbarDropPlaceholderKey, shown);
+@@ -102,7 +106,7 @@
+ 
+ void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+                                          gfx::Canvas& canvas) {
+-  if (!view.GetProperty(kFloatingToolbarDropPlaceholderKey)) {
++  if (!HasFloatingToolbarDropPlaceholder(view)) {
+     return;
+   }
+   gfx::Rect bounds = view.GetLocalBounds();
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -46,6 +46,7 @@
+ bool IsFloatingToolbarControl(const views::View* view);
+ int FloatingToolbarButtonSize();
+ SkColor ChromeDropPlaceholderColor(const views::View& view);
++bool HasFloatingToolbarDropPlaceholder(const views::View& view);
+ void SetFloatingToolbarDropPlaceholder(views::View* view, bool shown);
+ void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+                                          gfx::Canvas& canvas);
