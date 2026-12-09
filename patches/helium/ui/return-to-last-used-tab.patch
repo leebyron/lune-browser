@@ -1,0 +1,152 @@
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -5745,9 +5745,12 @@
+   tabs::TabModel* const tab_to_remove = GetTabModelAtIndex(index);
+   const std::optional<tab_groups::TabGroupId> old_group =
+       tab_to_remove->GetGroup();
+-  std::optional<int> next_selected_index =
+-      DetermineNewSelectedIndex(tab_to_remove);
+   const bool removed_tab_is_split = tab_to_remove->IsSplit();
++  const bool prefer_recently_active =
++      tab_detach_reason == tabs::TabInterface::DetachReason::kDelete &&
++      tab_to_remove == GetActiveTab() && !removed_tab_is_split;
++  std::optional<int> next_selected_index =
++      DetermineNewSelectedIndex(tab_to_remove, prefer_recently_active);
+   if (removed_tab_is_split) {
+     next_selected_index = GetIndexOfTab(
+         GetSplitData(tab_to_remove->GetSplit().value())->ListTabs()[0]);
+@@ -6595,8 +6598,8 @@
+ 
+ std::optional<int> TabStripModel::DetermineNewSelectedIndex(
+     std::variant<tabs::DanglingUntriagedTabInterface,
+-                 tabs::DanglingUntriagedTabCollection> tab_or_collection)
+-    const {
++                 tabs::DanglingUntriagedTabCollection> tab_or_collection,
++    bool prefer_recently_active) const {
+   int start_index;
+   int block_size;
+ 
+@@ -6632,7 +6635,8 @@
+   // is nullopt every tab outside the block is a candidate.
+   auto find_candidate =
+       [this, &block_tabs, start_index, block_size,
+-       &tab_or_collection](std::optional<tab_groups::TabGroupId> focused_group)
++       &tab_or_collection, prefer_recently_active](
++          std::optional<tab_groups::TabGroupId> focused_group)
+       -> std::optional<int> {
+     // Focus mode is the only restriction that applies to a tab which is
+     // otherwise a legitimate selection, so it is kept separate from the
+@@ -6648,10 +6652,38 @@
+ 
+     // Hibernated pins aren't loaded just to take the place of a closed tab.
+     auto is_eligible = [this, &is_valid_for_focus](int index) {
+-      return !IsTabCollapsed(index) && is_valid_for_focus(index) &&
++      return is_valid_for_focus(index) && !IsTabCollapsed(index) &&
+              !helium_pins::WouldShowHibernatedPin(*this, index);
+     };
+ 
++    // Rank tabs by the same WebContents recency used by SelectMRUTab().
++    if (prefer_recently_active) {
++      const bool older_tabs_collapsed =
++          older_tabs_controller_ && older_tabs_controller_->IsEnabled() &&
++          profile_->GetPrefs()->GetBoolean(tabs::kOlderTabsCollapsed);
++      base::TimeTicks most_recent_time;
++      int most_recent_index = kNoTab;
++      for (int index = 0; index < count(); ++index) {
++        if (block_tabs.Contains(gfx::Range(index)) || !is_eligible(index)) {
++          continue;
++        }
++        WebContents* contents = GetWebContentsAt(index);
++        if (older_tabs_collapsed &&
++            tabs::OlderTabsController::IsOlder(contents)) {
++          continue;
++        }
++        const base::TimeTicks last_active_time =
++            contents->GetLastActiveTimeTicks();
++        if (last_active_time > most_recent_time) {
++          most_recent_time = last_active_time;
++          most_recent_index = index;
++        }
++      }
++      if (most_recent_index != kNoTab) {
++        return GetTabIndexAfterClosing(most_recent_index, block_tabs);
++      }
++    }
++
+     // First preference is a tab the block opened.
+     int new_selected_index =
+         GetIndexOfNextWebContentsOpenedBy(block_tabs, is_eligible);
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -1518,11 +1518,11 @@
+   // Takes the `selection` change and decides whether to forget the openers.
+   void OnActiveTabChanged(const TabStripSelectionChange& selection);
+ 
+-  // Determine where to shift selection after a tab or collection is closed.
++  // Determine where to shift selection after a tab or collection is removed.
+   std::optional<int> DetermineNewSelectedIndex(
+       std::variant<tabs::DanglingUntriagedTabInterface,
+-                   tabs::DanglingUntriagedTabCollection> tab_or_collection)
+-      const;
++                   tabs::DanglingUntriagedTabCollection> tab_or_collection,
++      bool prefer_recently_active = false) const;
+ 
+   std::vector<std::pair<tabs::TabInterface*, int>> GetTabsAndIndicesInSplit(
+       split_tabs::SplitTabId split_id);
+--- a/chrome/browser/ui/tabs/tab_strip_model_unittest.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model_unittest.cc
+@@ -557,8 +557,13 @@
+   }
+ 
+   std::unique_ptr<WebContents> CreateWebContents() {
+-    return content::WebContentsTester::CreateTestWebContents(profile(),
+-                                                             nullptr);
++    auto contents =
++        content::WebContentsTester::CreateTestWebContents(profile(), nullptr);
++    // Tests that exercise tab recency supply timestamps explicitly. The
++    // fixture's creation timing should not affect other selection tests.
++    content::WebContentsTester::For(contents.get())->SetLastActiveTimeTicks(
++        base::TimeTicks());
++    return contents;
+   }
+ 
+   std::unique_ptr<WebContents> CreateWebContentsWithSharedRPH(
+@@ -2368,9 +2373,35 @@
+   ASSERT_TRUE(tabstrip()->empty());
+ }
+ 
+-// Tests that selection is shifted to the correct tab when a tab is closed.
+-// If the tab doesn't have an opener or a group, selection shifts to the right.
+-TEST_F(TabStripModelTest, CloseActiveTabShiftsSelectionRight) {
++TEST_F(TabStripModelTest, CloseActiveTabUsesWebContentsRecency) {
++  tabstrip()->AppendWebContents(CreateWebContents(), /*foreground=*/true);
++  for (int i = 0; i < 3; ++i) {
++    tabstrip()->AppendWebContents(CreateWebContents(), /*foreground=*/false);
++  }
++  tabstrip()->ActivateTabAt(1);
++  ASSERT_EQ(1, tabstrip()->active_index());
++
++  const auto set_time = [this](int index, int seconds) {
++    content::WebContentsTester::For(tabstrip()->GetWebContentsAt(index))
++        ->SetLastActiveTimeTicks(base::TimeTicks() + base::Seconds(seconds));
++  };
++  set_time(0, 2);
++  set_time(1, 4);
++  set_time(2, 1);
++  set_time(3, 3);
++
++  // Tab 3 has never been active, but has the newest remaining timestamp.
++  tabstrip()->CloseWebContentsAt(1, TabCloseTypes::CLOSE_NONE);
++  ASSERT_EQ(2, tabstrip()->active_index());
++  tabstrip()->CloseWebContentsAt(2, TabCloseTypes::CLOSE_NONE);
++  EXPECT_EQ(0, tabstrip()->active_index());
++
++  tabstrip()->CloseAllTabs();
++  EXPECT_TRUE(tabstrip()->empty());
++}
++
++// With no recency timestamps or opener, selection falls back to the right.
++TEST_F(TabStripModelTest, CloseActiveTabFallsBackToPosition) {
+   std::unique_ptr<WebContents> opener = CreateWebContents();
+   tabstrip()->AppendWebContents(std::move(opener), true);
+   InsertWebContentses(tabstrip(), CreateWebContents(), CreateWebContents(),
