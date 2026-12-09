@@ -1,0 +1,74 @@
+--- a/ui/views/cocoa/drag_drop_client_mac.mm
++++ b/ui/views/cocoa/drag_drop_client_mac.mm
+@@ -43,6 +43,13 @@
+     return;
+   }
+ 
++  // Floating controls can host the bridge's view in a different window.
++  BridgedContentView* drag_view = bridge_->ns_view();
++  NSWindow* window = drag_view.window;
++  if (!window) {
++    return;
++  }
++
+   exchange_data_ = std::move(data);
+   source_operation_ = operation;
+   is_drag_source_ = true;
+@@ -58,7 +65,6 @@
+ 
+   // Synthesize an event for dragging, since we can't be sure that
+   // [NSApp currentEvent] will return a valid dragging event.
+-  NSWindow* window = bridge_->ns_window();
+   NSEvent* event =
+       [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                          location:window.mouseLocationOutsideOfEventStream
+@@ -95,9 +101,10 @@
+   const CGFloat x = preserve_grab ? offset.x() : image.size.width / 2;
+   const CGFloat y = preserve_grab ? image.size.height - offset.y()
+                                   : image.size.height / 4;
++  const NSPoint grab = [drag_view convertPoint:event.locationInWindow
++                                      fromView:nil];
+   NSRect dragging_frame =
+-      NSMakeRect(event.locationInWindow.x - x, event.locationInWindow.y - y,
+-                 image.size.width, image.size.height);
++      NSMakeRect(grab.x - x, grab.y - y, image.size.width, image.size.height);
+   for (NSUInteger i = 0; i < drag_items.count; ++i) {
+     if (i == 0) {
+       [drag_items[i] setDraggingFrame:dragging_frame contents:image];
+@@ -107,9 +114,9 @@
+   }
+ 
+   NSDraggingSession* session =
+-      [bridge_->ns_view() beginDraggingSessionWithItems:drag_items
+-                                                  event:event
+-                                                 source:bridge_->ns_view()];
++      [drag_view beginDraggingSessionWithItems:drag_items
++                                         event:event
++                                        source:drag_view];
+   if (!session) {
+     // The return value from -beginDraggingSessionWithItems:event:source: is
+     // marked as nonnull, but in the edge case where there already is an ongoing
+@@ -154,7 +161,8 @@
+   std::unique_ptr<ui::OSExchangeData> exchange_data = std::move(exchange_data_);
+ 
+   ui::mojom::DragOperation drag_operation = drop_helper_.OnDrop(
+-      *exchange_data, LocationInView([sender draggingLocation]),
++      *exchange_data,
++      LocationInView(sender.draggingLocation, sender.draggingDestinationWindow),
+       last_operation_);
+   return ui::DragDropTypes::DragOperationToNSDragOperation(
+       static_cast<int>(drag_operation));
+@@ -192,6 +200,13 @@
+   if (remote_cocoa::IsNSToolbarFullScreenWindow(destination_window)) {
+     NSView* overlay_view = [destination_window.contentView hitTest:point];
+     point = [overlay_view convertPoint:point fromView:nil];
++  } else if (destination_window != bridge_->ns_window()) {
++    // Embedded Views controls receive positions from their hosting window.
++    NSView* hosted_view = bridge_->ns_view();
++    if (destination_window && destination_window == hosted_view.window) {
++      const NSPoint local = [hosted_view convertPoint:point fromView:nil];
++      return gfx::Point(local.x, NSHeight(hosted_view.bounds) - local.y);
++    }
+   }
+   return LocationInView(point);
+ }

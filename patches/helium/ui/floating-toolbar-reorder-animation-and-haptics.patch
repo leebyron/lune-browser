@@ -1,0 +1,255 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -681,6 +681,19 @@
+   UpdateContainerVisibility();
+ }
+ 
++void ExtensionsToolbarDesktop::SetFloatingToolbarAnimationMode(bool floating) {
++  auto* layout = GetAnimatingLayoutManager();
++  reset_reorder_animation_.Cancel();
++  if (floating) {
++    floating_reorder_duration_ = layout->animation_duration();
++    // Pinning and visibility changes resize the floating toolbar immediately.
++    layout->SetAnimationDuration(base::TimeDelta());
++  } else if (floating_reorder_duration_) {
++    layout->SetAnimationDuration(*floating_reorder_duration_);
++    floating_reorder_duration_.reset();
++  }
++}
++
+ void ExtensionsToolbarDesktop::ReorderAllChildViews() {
+   // Reorder pinned action views left-to-right.
+   base::span<const ToolbarActionsModel::ActionId> pinned_action_ids =
+@@ -1062,12 +1075,19 @@
+   // icon".
+   before_icon = std::min(before_icon_unclamped, visible_icons);
+ 
+-  if (!drop_info_.get() || drop_info_->index != before_icon) {
++  if (!drop_info_ || drop_info_->index != before_icon) {
++    if (!drop_info_ && floating_reorder_duration_) {
++      reset_reorder_animation_.Cancel();
++      GetAnimatingLayoutManager()->SetAnimationDuration(
++          *floating_reorder_duration_);
++    }
++    auto* action = GetViewForId(data.id());
++    const auto previous_slot = GetIndexOf(action);
+     drop_info_ = std::make_unique<DropInfo>(data.id(), before_icon);
+-    helium::SetFloatingToolbarDropPlaceholder(
+-        GetViewForId(drop_info_->action_id), true);
++    helium::SetFloatingToolbarDropPlaceholder(action, true);
+     SetExtensionIconVisibility(drop_info_->action_id, false);
+     ReorderAllChildViews();
++    MaybePlayReorderHaptic(*browser_->GetProfile(), action, previous_slot);
+   }
+ 
+   return ui::DragDropTypes::DRAG_MOVE;
+@@ -1287,6 +1307,20 @@
+ void ExtensionsToolbarDesktop::DragDropCleanup(
+     const ToolbarActionsModel::ActionId& dragged_extension_id) {
+   ReorderAllChildViews();
++  if (floating_reorder_duration_) {
++    // Let the marker and its neighbors reach their final slots before
++    // switching normal pinning and visibility changes back to immediate layout.
++    reset_reorder_animation_.Reset(base::BindOnce(
++        [](base::WeakPtr<ExtensionsToolbarDesktop> container) {
++          if (container) {
++            container->GetAnimatingLayoutManager()->SetAnimationDuration(
++                base::TimeDelta());
++          }
++        },
++        weak_ptr_factory_.GetWeakPtr()));
++    GetAnimatingLayoutManager()->PostOrQueueAction(
++        reset_reorder_animation_.callback());
++  }
+   auto* action = GetViewForId(dragged_extension_id);
+   if (helium::IsFloatingToolbarDragSource(action)) {
+     return;
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
+@@ -12,10 +12,12 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/cancelable_callback.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/time/time.h"
+ #include "chrome/browser/ui/extensions/extensions_toolbar_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+ #include "chrome/browser/ui/views/extensions/extensions_container_views.h"
+@@ -94,6 +96,8 @@
+   // popped out actions, other buttons).
+   void ReorderAllChildViews();
+ 
++  void SetFloatingToolbarAnimationMode(bool floating);
++
+   // Creates toolbar actions and icons corresponding to the model. This is only
+   // called in the constructor or when the model initializes and should not be
+   // called for subsequent changes to the model.
+@@ -393,6 +397,8 @@
+   // The DropInfo for the current drag-and-drop operation, or a null pointer if
+   // there is none.
+   std::unique_ptr<DropInfo> drop_info_;
++  std::optional<base::TimeDelta> floating_reorder_duration_;
++  base::CancelableOnceClosure reset_reorder_animation_;
+ 
+   // Observes and listens to side panel alignment changes.
+   PrefChangeRegistrar pref_change_registrar_;
+--- a/chrome/browser/ui/views/tabs/dragging/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/dragging/BUILD.gn
+@@ -127,6 +127,7 @@
+     public = [ "tab_drag_haptics_mac.h" ]
+     sources = [ "tab_drag_haptics_mac.mm" ]
+     deps = [
++      "//base",
+       "//chrome/browser/profiles:profile",
+       "//chrome/common",
+       "//components/prefs",
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_haptics_mac.mm
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_haptics_mac.mm
+@@ -6,12 +6,14 @@
+ 
+ #import <AppKit/NSHapticFeedback.h>
+ 
++#include "base/trace_event/trace_event.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/common/sidebar_tab_drag_pref_names.h"
+ #include "components/prefs/pref_service.h"
+ 
+ void PlaySidebarTabDragHaptic(const Profile& profile) {
+   if (profile.GetPrefs()->GetBoolean(prefs::kSidebarTabDragHaptics)) {
++    TRACE_EVENT_INSTANT("input", "DragPositionHaptic");
+     [NSHapticFeedbackManager.defaultPerformer
+         performFeedbackPattern:NSHapticFeedbackPatternGeneric
+                performanceTime:NSHapticFeedbackPerformanceTimeNow];
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -413,6 +413,7 @@
+     deps += [
+       "//chrome/browser/mac:sparkle_headers",
+       "//chrome/browser/ui/helium:helium_command_bar",
++      "//chrome/browser/ui/views/tabs/dragging:haptics_mac",
+     ]
+   }
+   if (is_mac) {
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -354,12 +354,17 @@
+   }
+ 
+   if (!drop_info_ || drop_info_->index != *index) {
+-    drop_info_ = std::make_unique<DropInfo>(*action_id, *index);
+-    if (auto* button = GetPinnedButtonFor(drop_info_->action_id)) {
+-      helium::SetFloatingToolbarDropPlaceholder(button, true);
+-      button->SetIconVisibility(false);
++    auto* button = GetPinnedButtonFor(*action_id);
++    if (!button) {
++      return ui::DragDropTypes::DRAG_NONE;
+     }
++    const auto previous_slot = GetIndexOf(button);
++    drop_info_ = std::make_unique<DropInfo>(*action_id, *index);
++    helium::SetFloatingToolbarDropPlaceholder(button, true);
++    button->SetIconVisibility(false);
+     ReorderViews();
++    MaybePlayReorderHaptic(*browser_view_->browser()->GetProfile(), button,
++                           previous_slot);
+   }
+ 
+   return ui::DragDropTypes::DRAG_MOVE;
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -30,6 +30,10 @@
+ #include "ui/views/layout/animating_layout_manager.h"
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/view_class_properties.h"
++
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_haptics_mac.h"
++#endif
+ #include "ui/views/view_observer.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -294,6 +298,18 @@
+       GetAnimatingLayoutManager()->target_layout_manager());
+ }
+ 
++void ToolbarIconContainerView::MaybePlayReorderHaptic(
++    const Profile& profile,
++    const views::View* action,
++    std::optional<size_t> previous_slot) {
++#if BUILDFLAG(IS_MAC)
++  if (helium::IsFloatingToolbarControl(this) && previous_slot &&
++      GetIndexOf(action) != previous_slot) {
++    PlaySidebarTabDragHaptic(profile);
++  }
++#endif
++}
++
+ void ToolbarIconContainerView::OnBoundsChanged(
+     const gfx::Rect& previous_bounds) {
+   const gfx::Rect bounds = GetLocalBounds();
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_UI_VIEWS_TOOLBAR_TOOLBAR_ICON_CONTAINER_VIEW_H_
+ 
+ #include <list>
++#include <optional>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
+@@ -18,6 +19,8 @@
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
++class Profile;
++
+ // A general view container for any type of toolbar icons.
+ class ToolbarIconContainerView : public views::View,
+                                  public views::ViewObserver,
+@@ -70,6 +73,9 @@
+       views::SizeBound available_width);
+ 
+  protected:
++  void MaybePlayReorderHaptic(const Profile& profile,
++                              const views::View* action,
++                              std::optional<size_t> previous_slot);
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+ 
+  private:
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -3064,9 +3064,8 @@
+                        std::min(state.original_index, children().size()));
+         if (state.original_bounds_animation_mode) {
+           if (auto* animation = animation_for(state.view)) {
+-            if (state.original_animation_duration) {
+-              animation->SetAnimationDuration(
+-                  *state.original_animation_duration);
++            if (state.view == extensions_container_) {
++              extensions_container_->SetFloatingToolbarAnimationMode(false);
+             }
+             animation->SetBoundsAnimationMode(
+                 *state.original_bounds_animation_mode);
+@@ -3103,8 +3102,7 @@
+     if (animation) {
+       state.original_bounds_animation_mode = animation->bounds_animation_mode();
+       if (control == extensions_container_) {
+-        state.original_animation_duration = animation->animation_duration();
+-        animation->SetAnimationDuration(base::TimeDelta());
++        extensions_container_->SetFloatingToolbarAnimationMode(true);
+       }
+     }
+     floating_controls_state_.push_back(state);
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -612,7 +612,6 @@
+     std::optional<gfx::Insets> original_margins;
+     std::optional<views::AnimatingLayoutManager::BoundsAnimationMode>
+         original_bounds_animation_mode;
+-    std::optional<base::TimeDelta> original_animation_duration;
+   };
+   std::vector<TransferredControlState> transferred_controls_state_;
+   std::vector<TransferredControlState> floating_controls_state_;

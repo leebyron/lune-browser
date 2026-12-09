@@ -1,0 +1,164 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -4885,8 +4885,8 @@
+   <message name="IDS_OLDER_TABS_MOVE_GROUPED_DESCRIPTION" desc="Description for opting grouped tabs into Older Tabs cleanup.">Allow moving inactive tabs from tab groups to Older Tabs</message>
+   <message name="IDS_OLDER_TABS_MOVE_GROUPED" desc="Allow inactive grouped tabs to leave their groups and move to Older Tabs.">Move inactive tabs from groups</message>
+   <if expr="is_macosx">
+-    <message name="IDS_SETTINGS_SIDEBAR_TAB_DRAG_HAPTICS" desc="Label for a setting that plays trackpad haptics as dragged tabs move between sidebar drop targets.">
+-      Tab drag haptics
++    <message name="IDS_SETTINGS_SIDEBAR_TAB_DRAG_HAPTICS" desc="Label for a setting that plays trackpad haptics as dragged items move between sidebar or toolbar drop targets.">
++      Drag haptics
+     </message>
+   </if>
+   <message name="IDS_SETTINGS_SHOW_TAB_LOADING_PROGRESS" desc="Label for showing page loading progress along the bottom edge of a tab.">
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -1100,8 +1100,11 @@
+ 
+   const ToolbarActionsModel::ActionId dragged_extension_id =
+       drop_info_->action_id;
++  auto* action = GetViewForId(dragged_extension_id);
++  const auto previous_slot = GetIndexOf(action);
+   drop_info_.reset();
+   DragDropCleanup(dragged_extension_id);
++  MaybePlayReorderHaptic(*browser_->GetProfile(), action, previous_slot);
+ }
+ 
+ views::View::DropCallback ExtensionsToolbarDesktop::GetDropCallback(
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -376,8 +376,12 @@
+   }
+ 
+   const actions::ActionId dragged_action_id = drop_info_->action_id;
++  auto* button = GetPinnedButtonFor(dragged_action_id);
++  const auto previous_slot = GetIndexOf(button);
+   drop_info_.reset();
+   DragDropCleanup(dragged_action_id);
++  MaybePlayReorderHaptic(*browser_view_->browser()->GetProfile(), button,
++                         previous_slot);
+ }
+ 
+ views::View::DropCallback PinnedToolbarActionsContainer::GetDropCallback(
+--- a/components/remote_cocoa/app_shim/bridged_content_view.mm
++++ b/components/remote_cocoa/app_shim/bridged_content_view.mm
+@@ -1921,9 +1921,21 @@
+ 
+ - (NSDragOperation)draggingSession:(NSDraggingSession*)session
+     sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
++  if (auto* client = [self dragDropClient]) {
++    if (auto mask = client->LocalSourceOperationMask()) {
++      return context == NSDraggingContextWithinApplication
++                 ? *mask
++                 : NSDragOperationNone;
++    }
++  }
+   return NSDragOperationEvery;
+ }
+ 
++- (BOOL)ignoreModifierKeysForDraggingSession:(NSDraggingSession*)session {
++  auto* client = [self dragDropClient];
++  return client && client->LocalSourceOperationMask().has_value();
++}
++
+ - (void)draggingSession:(NSDraggingSession*)session
+        willBeginAtPoint:(NSPoint)screenPoint {
+   ui::SetDragSessionInProgress(true);
+--- a/components/remote_cocoa/app_shim/drag_drop_client.h
++++ b/components/remote_cocoa/app_shim/drag_drop_client.h
+@@ -7,6 +7,8 @@
+ 
+ #import <Cocoa/Cocoa.h>
+ 
++#include <optional>
++
+ #include "components/remote_cocoa/app_shim/remote_cocoa_app_shim_export.h"
+ 
+ namespace remote_cocoa {
+@@ -25,6 +27,11 @@
+   // Called when mouse is released during a drag and drop.
+   virtual NSDragOperation Drop(id<NSDraggingInfo> sender) = 0;
+ 
++  // When set, accept only the returned operations within this application.
++  virtual std::optional<NSDragOperation> LocalSourceOperationMask() const {
++    return std::nullopt;
++  }
++
+   // Called with the source drag's pointer position in screen coordinates.
+   virtual void MoveDragImage(NSPoint screen_point) {}
+ 
+--- a/ui/views/cocoa/drag_drop_client_mac.h
++++ b/ui/views/cocoa/drag_drop_client_mac.h
+@@ -60,6 +60,7 @@
+   // remote_cocoa::DragDropClient:
+   NSDragOperation DragUpdate(id<NSDraggingInfo>) override;
+   NSDragOperation Drop(id<NSDraggingInfo> sender) override;
++  std::optional<NSDragOperation> LocalSourceOperationMask() const override;
+   void MoveDragImage(NSPoint screen_point) override;
+   void EndDrag() override;
+   void DragExit() override;
+--- a/ui/views/cocoa/drag_drop_client_mac.mm
++++ b/ui/views/cocoa/drag_drop_client_mac.mm
+@@ -127,6 +127,11 @@
+     }
+   }
+ 
++  if (has_custom_image) {
++    // AppKit can ask the source about supported operations when it starts the
++    // drag. Apply the toolbar's move-only policy before it selects a cursor.
++    move_drag_image_ = std::move(move_drag_image);
++  }
+   NSDraggingSession* session =
+       [drag_view beginDraggingSessionWithItems:drag_items
+                                          event:event
+@@ -136,12 +141,12 @@
+     // marked as nonnull, but in the edge case where there already is an ongoing
+     // dragging session, nil is returned. (The issue with the SDK is filed as
+     // FB24907244.) In that case, bail.
++    EndDrag();
+     return;
+   }
+ 
+   if (has_custom_image) {
+     session.animatesToStartingPositionsOnCancelOrFail = NO;
+-    move_drag_image_ = std::move(move_drag_image);
+     std::move(start_drag_image).Run(image, NSMakePoint(x, y));
+   }
+ 
+@@ -188,6 +193,14 @@
+       static_cast<int>(drag_operation));
+ }
+ 
++std::optional<NSDragOperation> DragDropClientMac::LocalSourceOperationMask()
++    const {
++  if (!move_drag_image_) {
++    return std::nullopt;
++  }
++  return ui::DragDropTypes::DragOperationToNSDragOperation(source_operation_);
++}
++
+ void DragDropClientMac::MoveDragImage(NSPoint screen_point) {
+   if (move_drag_image_) {
+     move_drag_image_.Run(screen_point);
+--- a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
++++ b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
+@@ -394,7 +394,9 @@
+   [self populateDraggingInfo:draggingInfo.get() fromNSDraggingInfo:sender];
+   uint32_t result = 0;
+   _host->DraggingEntered(std::move(draggingInfo), &result);
+-  return result;
++  // The host can report an optimistic operation during the renderer hit test.
++  // Don't show a copy cursor for a source that only allows moving.
++  return result & sender.draggingSourceOperationMask;
+ }
+ 
+ - (void)draggingExited:(id<NSDraggingInfo>)sender {
+@@ -410,7 +412,7 @@
+   [self populateDraggingInfo:draggingInfo.get() fromNSDraggingInfo:sender];
+   uint32_t result = 0;
+   _host->DraggingUpdated(std::move(draggingInfo), &result);
+-  return result;
++  return result & sender.draggingSourceOperationMask;
+ }
+ 
+ - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {

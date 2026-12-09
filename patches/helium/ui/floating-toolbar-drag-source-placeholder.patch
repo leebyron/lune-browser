@@ -1,0 +1,178 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -1160,11 +1160,7 @@
+     return;
+   }
+ 
+-  if (visible) {
+-    extension_view->UpdateState();
+-  } else {
+-    extension_view->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel());
+-  }
++  extension_view->SetIconVisibility(visible);
+ }
+ 
+ void ExtensionsToolbarDesktop::UpdateContainerVisibility() {
+@@ -1290,9 +1286,12 @@
+ 
+ void ExtensionsToolbarDesktop::DragDropCleanup(
+     const ToolbarActionsModel::ActionId& dragged_extension_id) {
+-  helium::SetFloatingToolbarDropPlaceholder(
+-      GetViewForId(dragged_extension_id), false);
+   ReorderAllChildViews();
++  auto* action = GetViewForId(dragged_extension_id);
++  if (helium::IsFloatingToolbarDragSource(action)) {
++    return;
++  }
++  helium::SetFloatingToolbarDropPlaceholder(action, false);
+   GetAnimatingLayoutManager()->PostOrQueueAction(base::BindOnce(
+       &ExtensionsToolbarDesktop::SetExtensionIconVisibility,
+       weak_ptr_factory_.GetWeakPtr(), dragged_extension_id, true));
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -111,6 +111,7 @@
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.h"
+ #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
++#include "chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.h"
+ #include "chrome/browser/ui/views/toolbar/reload_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_action_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+@@ -321,6 +322,17 @@
+                static_cast<int>(prefs->GetBoolean(prefs::kShowForwardButton)));
+ }
+ 
++void SetFloatingToolbarSourcePlaceholder(views::View* source, bool shown) {
++  if (auto* action = views::AsViewClass<ToolbarActionView>(source)) {
++    helium::SetFloatingToolbarDropPlaceholder(action, shown);
++    action->SetIconVisibility(!shown);
++  } else if (auto* button =
++                 views::AsViewClass<PinnedActionToolbarButton>(source)) {
++    helium::SetFloatingToolbarDropPlaceholder(button, shown);
++    button->SetIconVisibility(!shown);
++  }
++}
++
+ class FloatingToolbarWidget : public views::Widget, public views::ViewObserver {
+  public:
+   explicit FloatingToolbarWidget(views::View& frame) : frame_(frame) {}
+@@ -335,9 +347,18 @@
+     // leave the toolbar and come back to a drop target within the same drag.
+     drag_reveal_hold_ =
+         BrowserView::HoldChromeRevealForMenu(this, /*reveal_top=*/true);
++    if (auto* source = views::Button::AsButton(dragged_view())) {
++      SetFloatingToolbarSourcePlaceholder(source, true);
++      drag_placeholder_ = base::ScopedClosureRunner(base::BindOnce(
++          [](base::WeakPtr<views::Button> source) {
++            SetFloatingToolbarSourcePlaceholder(source.get(), false);
++          },
++          source->GetWeakPtr()));
++    }
+   }
+ 
+   void OnDragDropCompleted() override {
++    drag_placeholder_.RunAndReset();
+     drag_reveal_hold_.RunAndReset();
+     frame_->InvalidateLayout();
+   }
+@@ -357,6 +378,7 @@
+   base::ScopedObservation<views::View, views::ViewObserver>
+       contents_observation_{this};
+   base::ScopedClosureRunner drag_reveal_hold_;
++  base::ScopedClosureRunner drag_placeholder_;
+ };
+ 
+ NSAppearance* FloatingChromeAppearance(BrowserView* view) {
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -91,6 +91,11 @@
+                      24);
+ }
+ 
++bool IsFloatingToolbarDragSource(const views::View* view) {
++  return IsFloatingToolbarControl(view) &&
++         view->GetWidget()->dragged_view() == view;
++}
++
+ bool HasFloatingToolbarDropPlaceholder(const views::View& view) {
+   return view.GetProperty(kFloatingToolbarDropPlaceholderKey);
+ }
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -46,6 +46,7 @@
+ bool IsFloatingToolbarControl(const views::View* view);
+ int FloatingToolbarButtonSize();
+ SkColor ChromeDropPlaceholderColor(const views::View& view);
++bool IsFloatingToolbarDragSource(const views::View* view);
+ bool HasFloatingToolbarDropPlaceholder(const views::View& view);
+ void SetFloatingToolbarDropPlaceholder(views::View* view, bool shown);
+ void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -807,7 +807,8 @@
+ void PinnedToolbarActionsContainer::SetActionButtonIconVisibility(
+     actions::ActionId id,
+     bool visible) {
+-  if (auto* button = GetPinnedButtonFor(id)) {
++  if (auto* button = GetPinnedButtonFor(id);
++      button && !(visible && helium::IsFloatingToolbarDragSource(button))) {
+     button->SetIconVisibility(visible);
+   }
+ }
+@@ -840,9 +841,12 @@
+ 
+ void PinnedToolbarActionsContainer::DragDropCleanup(
+     actions::ActionId dragged_action_id) {
+-  helium::SetFloatingToolbarDropPlaceholder(
+-      GetPinnedButtonFor(dragged_action_id), false);
+   ReorderViews();
++  auto* button = GetPinnedButtonFor(dragged_action_id);
++  if (helium::IsFloatingToolbarDragSource(button)) {
++    return;
++  }
++  helium::SetFloatingToolbarDropPlaceholder(button, false);
+   GetAnimatingLayoutManager()->PostOrQueueAction(base::BindOnce(
+       &PinnedToolbarActionsContainer::SetActionButtonIconVisibility,
+       weak_ptr_factory_.GetWeakPtr(), dragged_action_id, true));
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
+@@ -275,6 +275,15 @@
+   UpdateIcon(web_contents);
+ }
+ 
++void ToolbarActionView::SetIconVisibility(bool visible) {
++  if (visible) {
++    UpdateState();
++  } else {
++    SetImageModel(STATE_NORMAL, ui::ImageModel());
++    SetImageModel(STATE_DISABLED, ui::ImageModel());
++  }
++}
++
+ void ToolbarActionView::UpdateIcon(content::WebContents* web_contents) {
+   // The container refreshes the image after clearing the drop placeholder.
+   if (helium::HasFloatingToolbarDropPlaceholder(*this) ||
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.h
+@@ -101,6 +101,7 @@
+   views::BubbleAnchor GetReferenceButtonForPopup();
+ 
+   void UpdateState();
++  void SetIconVisibility(bool visible);
+ 
+ #if BUILDFLAG(IS_MAC)
+   void SetFloatingPillShowsOriginalColor(bool show_original_color);
+--- a/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_action_toolbar_button.cc
+@@ -153,6 +153,11 @@
+ void PinnedActionToolbarButton::SetIconVisibility(bool is_visible) {
+   is_icon_visible_ = is_visible;
+   NotifyViewControllerCallback();
++  if (helium::IsFloatingToolbarControl(this)) {
++    // Update after replacing every image model because native hover can select
++    // an image independent of the Views button state.
++    UpdateImage();
++  }
+ }
+ 
+ void PinnedActionToolbarButton::AddHighlight(bool hold_chrome) {

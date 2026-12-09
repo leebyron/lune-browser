@@ -1,0 +1,411 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -20,6 +20,7 @@
+ #include "base/i18n/rtl.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
+@@ -162,11 +163,14 @@
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_provider_manager.h"
++#include "ui/compositor/compositor.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/events/base_event_utils.h"
+ #include "ui/events/event.h"
+ #include "ui/views/focus/focus_manager.h"
+ #include "ui/events/keycodes/keyboard_code_conversion_mac.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/font_list.h"
+@@ -185,6 +189,7 @@
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/bubble/bubble_frame_view.h"
++#include "ui/views/cocoa/drag_drop_client_mac.h"
+ #include "ui/views/cocoa/native_widget_mac_ns_window_host.h"
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/views/controls/button/button.h"
+@@ -197,6 +202,7 @@
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/controls/separator_painter.h"
+ #include "ui/views/controls/view_image_model.h"
++#include "ui/views/layout/animating_layout_manager.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/flex_layout_view.h"
+ #include "ui/views/layout/layout_manager_base.h"
+@@ -333,21 +339,45 @@
+   }
+ }
+ 
+-class FloatingToolbarWidget : public views::Widget, public views::ViewObserver {
++class FloatingToolbarWidget : public views::Widget,
++                              public views::ViewObserver,
++                              public gfx::AnimationDelegate {
+  public:
+   explicit FloatingToolbarWidget(views::View& frame) : frame_(frame) {}
+ 
++  ~FloatingToolbarWidget() override { [drag_image_window_ orderOut:nil]; }
++
++  static bool IsDraggingOrLanding(const views::Widget* widget) {
++    return widget && widget->GetName() == "Floating browser actions" &&
++           (widget->dragged_view() ||
++            static_cast<const FloatingToolbarWidget*>(widget)
++                ->drag_image_window_);
++  }
++
+   void ObserveContentsLayout() {
+     contents_observation_.Observe(GetContentsView());
+   }
+ 
+  protected:
+   void OnDragDropWillStart() override {
++    drag_image_factory_.InvalidateWeakPtrs();
++    landing_.Reset();
++    FinishDragImage();
++
+     // Acquire the hold before AppKit enters its drag loop. The pointer can
+     // leave the toolbar and come back to a drop target within the same drag.
+     drag_reveal_hold_ =
+         BrowserView::HoldChromeRevealForMenu(this, /*reveal_top=*/true);
+     if (auto* source = views::Button::AsButton(dragged_view())) {
++      drag_source_ = source->GetWeakPtr();
++      if (auto* host = views::NativeWidgetMacNSWindowHost::GetFromNativeWindow(
++              GetNativeWindow())) {
++        host->drag_drop_client()->SetDragImageCallbacks(
++            base::BindOnce(&FloatingToolbarWidget::ShowDragImage,
++                           drag_image_factory_.GetWeakPtr()),
++            base::BindRepeating(&FloatingToolbarWidget::MoveDragImage,
++                                drag_image_factory_.GetWeakPtr()));
++      }
+       SetFloatingToolbarSourcePlaceholder(source, true);
+       drag_placeholder_ = base::ScopedClosureRunner(base::BindOnce(
+           [](base::WeakPtr<views::Button> source) {
+@@ -358,12 +388,152 @@
+   }
+ 
+   void OnDragDropCompleted() override {
++    const auto destination = GetLandingOrigin();
++    if (!destination) {
++      FinishDragImage();
++      return;
++    }
++    landing_start_ = drag_image_window_.frame.origin;
++    if (NSEqualPoints(landing_start_, *destination) ||
++        !gfx::Animation::ShouldRenderRichAnimation()) {
++      AnimationEnded(&landing_);
++      return;
++    }
++    landing_.SetSlideDuration(base::Milliseconds(180));
++    landing_.Show();
++  }
++
++ private:
++  void ShowDragImage(NSImage* image, NSPoint offset) {
++    drag_image_offset_ = offset;
++    drag_image_window_ =
++        [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, image.size.width,
++                                                        image.size.height)
++                                   styleMask:NSWindowStyleMaskBorderless |
++                                             NSWindowStyleMaskNonactivatingPanel
++                                     backing:NSBackingStoreBuffered
++                                       defer:NO];
++    drag_image_window_.opaque = NO;
++    drag_image_window_.backgroundColor = NSColor.clearColor;
++    drag_image_window_.hasShadow = NO;
++    drag_image_window_.ignoresMouseEvents = YES;
++    drag_image_window_.excludedFromWindowsMenu = YES;
++    drag_image_window_.animationBehavior = NSWindowAnimationBehaviorNone;
++    drag_image_window_.level = CGWindowLevelForKey(kCGDraggingWindowLevelKey);
++    drag_image_window_.collectionBehavior =
++        NSWindowCollectionBehaviorMoveToActiveSpace |
++        NSWindowCollectionBehaviorFullScreenAuxiliary |
++        NSWindowCollectionBehaviorTransient;
++    NSImageView* image_view = [[NSImageView alloc]
++        initWithFrame:drag_image_window_.contentView.bounds];
++    image_view.imageScaling = NSImageScaleNone;
++    image_view.image = image;
++    drag_image_window_.contentView = image_view;
++    MoveDragImage(NSEvent.mouseLocation);
++    [drag_image_window_ orderFrontRegardless];
++  }
++
++  void MoveDragImage(NSPoint point) {
++    [drag_image_window_
++        setFrameOrigin:NSMakePoint(point.x - drag_image_offset_.x,
++                                   point.y - drag_image_offset_.y)];
++  }
++
++  ToolbarIconContainerView* GetDragSourceContainer() const {
++    return drag_source_ ? views::AsViewClass<ToolbarIconContainerView>(
++                              drag_source_->parent())
++                        : nullptr;
++  }
++
++  std::optional<NSPoint> GetLandingOrigin() const {
++    if (!drag_image_window_ || !drag_source_ ||
++        drag_source_->GetWidget() != this || !drag_source_->IsDrawn()) {
++      return std::nullopt;
++    }
++    gfx::Rect slot = drag_source_->GetBoundsInScreen();
++    if (auto* container = GetDragSourceContainer()) {
++      const auto layout = container->GetAnimatingLayoutManager()
++                              ->target_layout_manager()
++                              ->GetProposedLayout(container->size());
++      const auto* child = layout.GetLayoutFor(drag_source_.get());
++      if (!child || !child->visible) {
++        return std::nullopt;
++      }
++      slot = container->GetMirroredRect(child->bounds);
++      views::View::ConvertRectToScreen(container, &slot);
++    }
++    const NSSize image_size = drag_image_window_.frame.size;
++    slot.ClampToCenteredSize(gfx::Size(image_size.width, image_size.height));
++    return gfx::ScreenRectToNSRect(slot).origin;
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    if (const auto destination = GetLandingOrigin()) {
++      const double progress = animation->GetCurrentValue();
++      [drag_image_window_
++          setFrameOrigin:NSMakePoint(std::lerp(landing_start_.x, destination->x,
++                                               progress),
++                                     std::lerp(landing_start_.y, destination->y,
++                                               progress))];
++    }
++  }
++
++  void AnimationEnded(const gfx::Animation* animation) override {
++    if (const auto destination = GetLandingOrigin()) {
++      [drag_image_window_ setFrameOrigin:*destination];
++      if (auto* container = GetDragSourceContainer();
++          container && container->GetAnimatingLayoutManager()->is_animating()) {
++        // A quick release can land before the reordered Views reach their
++        // final slots. Keep the landed image in place until the button arrives.
++        auto restore =
++            base::BindRepeating(&FloatingToolbarWidget::RestoreDragSource,
++                                drag_image_factory_.GetWeakPtr());
++        container->GetAnimatingLayoutManager()->PostOrQueueAction(restore);
++        handoff_timeout_.Start(FROM_HERE, base::Milliseconds(250), restore);
++        return;
++      }
++    }
++    RestoreDragSource();
++  }
++
++  void RestoreDragSource() {
++    if (!drag_placeholder_) {
++      return;
++    }
++    const auto destination = GetLandingOrigin();
++    auto* compositor = GetCompositor();
++    if (!compositor || !destination) {
++      FinishDragImage();
++      return;
++    }
++    [drag_image_window_ setFrameOrigin:*destination];
++    // Leave the image in place while Views presents the restored button.
+     drag_placeholder_.RunAndReset();
++    compositor->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
++        [](base::WeakPtr<FloatingToolbarWidget> widget,
++           const viz::FrameTimingDetails&) {
++          if (widget) {
++            widget->FinishDragImage();
++          }
++        },
++        drag_image_factory_.GetWeakPtr()));
++    handoff_timeout_.Start(
++        FROM_HERE, base::Milliseconds(100),
++        base::BindOnce(&FloatingToolbarWidget::FinishDragImage,
++                       drag_image_factory_.GetWeakPtr()));
++  }
++
++  void FinishDragImage() {
++    handoff_timeout_.Stop();
++    drag_placeholder_.RunAndReset();
++    drag_image_window_.alphaValue = 0;
++    [drag_image_window_ orderOut:nil];
++    drag_image_window_ = nil;
++    drag_source_.reset();
+     drag_reveal_hold_.RunAndReset();
+     frame_->InvalidateLayout();
+   }
+ 
+- private:
+   void OnViewLayoutInvalidated(views::View* observed_view) override {
+     // The contents are in a separate widget. Schedule the owning frame's
+     // layout so the glass, address capsule and child window resize together.
+@@ -379,6 +549,13 @@
+       contents_observation_{this};
+   base::ScopedClosureRunner drag_reveal_hold_;
+   base::ScopedClosureRunner drag_placeholder_;
++  base::WeakPtr<views::Button> drag_source_;
++  NSPanel* __strong drag_image_window_ = nil;
++  NSPoint drag_image_offset_ = NSZeroPoint;
++  NSPoint landing_start_ = NSZeroPoint;
++  gfx::SlideAnimation landing_{this};
++  base::OneShotTimer handoff_timeout_;
++  base::WeakPtrFactory<FloatingToolbarWidget> drag_image_factory_{this};
+ };
+ 
+ NSAppearance* FloatingChromeAppearance(BrowserView* view) {
+@@ -1090,7 +1267,7 @@
+   const NSPoint pointer = NSEvent.mouseLocation;
+   auto* widget =
+       views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(self.controlsWindow));
+-  const bool dragging = widget && widget->dragged_view();
++  const bool dragging = FloatingToolbarWidget::IsDraggingOrLanding(widget);
+   const bool receives_pointer =
+       !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window) &&
+       WindowReceivesToolbarPointer(window, pointer);
+@@ -6248,7 +6425,8 @@
+   if (optional_width < 0) {
+     navigation_width = 0;
+   }
+-  const bool dragging_action = floating_toolbar_widget_->dragged_view() != nullptr;
++  const bool dragging_action = FloatingToolbarWidget::IsDraggingOrLanding(
++      floating_toolbar_widget_.get());
+   if (!dragging_action) {
+     // Without an ellipsis, only spend the inter-pill gap when an action fits.
+     toolbar_layout->SetWidthBudget(
+--- a/components/remote_cocoa/app_shim/bridged_content_view.mm
++++ b/components/remote_cocoa/app_shim/bridged_content_view.mm
+@@ -1930,11 +1930,19 @@
+ }
+ 
+ - (void)draggingSession:(NSDraggingSession*)session
++           movedToPoint:(NSPoint)screenPoint {
++  if (auto* client = [self dragDropClient]) {
++    client->MoveDragImage(screenPoint);
++  }
++}
++
++- (void)draggingSession:(NSDraggingSession*)session
+            endedAtPoint:(NSPoint)screenPoint
+               operation:(NSDragOperation)operation {
+   ui::SetDragSessionInProgress(false);
+   remote_cocoa::DragDropClient* client = [self dragDropClient];
+   if (client) {
++    client->MoveDragImage(screenPoint);
+     client->EndDrag();
+   }
+ }
+--- a/components/remote_cocoa/app_shim/drag_drop_client.h
++++ b/components/remote_cocoa/app_shim/drag_drop_client.h
+@@ -25,6 +25,9 @@
+   // Called when mouse is released during a drag and drop.
+   virtual NSDragOperation Drop(id<NSDraggingInfo> sender) = 0;
+ 
++  // Called with the source drag's pointer position in screen coordinates.
++  virtual void MoveDragImage(NSPoint screen_point) {}
++
+   // Called when the drag and drop session has ended.
+   virtual void EndDrag() = 0;
+ 
+--- a/ui/views/cocoa/drag_drop_client_mac.h
++++ b/ui/views/cocoa/drag_drop_client_mac.h
+@@ -50,11 +50,17 @@
+                         int operation,
+                         ui::mojom::DragEventSource source);
+ 
++  // Lets the caller draw and land the image for the next source drag while
++  // AppKit continues to route drag and drop events.
++  void SetDragImageCallbacks(base::OnceCallback<void(NSImage*, NSPoint)> start,
++                             base::RepeatingCallback<void(NSPoint)> move);
++
+   DropHelper* drop_helper() { return &drop_helper_; }
+ 
+   // remote_cocoa::DragDropClient:
+   NSDragOperation DragUpdate(id<NSDraggingInfo>) override;
+   NSDragOperation Drop(id<NSDraggingInfo> sender) override;
++  void MoveDragImage(NSPoint screen_point) override;
+   void EndDrag() override;
+   void DragExit() override;
+ 
+@@ -79,6 +85,9 @@
+   raw_ptr<remote_cocoa::NativeWidgetNSWindowBridge, DanglingUntriaged>
+       bridge_;  // Weak. Owns |this|.
+ 
++  base::OnceCallback<void(NSImage*, NSPoint)> start_drag_image_;
++  base::RepeatingCallback<void(NSPoint)> move_drag_image_;
++
+   // The closure for the drag and drop's run loop.
+   base::OnceClosure quit_closure_;
+ 
+--- a/ui/views/cocoa/drag_drop_client_mac.mm
++++ b/ui/views/cocoa/drag_drop_client_mac.mm
+@@ -18,6 +18,8 @@
+ #include "ui/views/drag_utils.h"
+ #include "ui/views/widget/native_widget_mac.h"
+ 
++#include <utility>
++
+ namespace views {
+ 
+ DragDropClientMac::DragDropClientMac(
+@@ -29,10 +31,20 @@
+ 
+ DragDropClientMac::~DragDropClientMac() = default;
+ 
++void DragDropClientMac::SetDragImageCallbacks(
++    base::OnceCallback<void(NSImage*, NSPoint)> start,
++    base::RepeatingCallback<void(NSPoint)> move) {
++  start_drag_image_ = std::move(start);
++  move_drag_image_ = std::move(move);
++}
++
+ void DragDropClientMac::StartDragAndDrop(
+     std::unique_ptr<ui::OSExchangeData> data,
+     int operation,
+     ui::mojom::DragEventSource source) {
++  auto start_drag_image = std::move(start_drag_image_);
++  auto move_drag_image = std::move(move_drag_image_);
++
+   // A window move loop already owns the held mouse button; starting a dragging
+   // session here would interfere with it.
+   if (remote_cocoa::CocoaWindowMoveLoop::IsActive()) {
+@@ -105,8 +117,10 @@
+                                       fromView:nil];
+   NSRect dragging_frame =
+       NSMakeRect(grab.x - x, grab.y - y, image.size.width, image.size.height);
++  const bool has_custom_image =
++      start_drag_image && !NSEqualSizes(image.size, NSZeroSize);
+   for (NSUInteger i = 0; i < drag_items.count; ++i) {
+-    if (i == 0) {
++    if (i == 0 && !has_custom_image) {
+       [drag_items[i] setDraggingFrame:dragging_frame contents:image];
+     } else {
+       [drag_items[i] setDraggingFrame:NSMakeRect(0, 0, 1, 1) contents:nil];
+@@ -125,6 +139,12 @@
+     return;
+   }
+ 
++  if (has_custom_image) {
++    session.animatesToStartingPositionsOnCancelOrFail = NO;
++    move_drag_image_ = std::move(move_drag_image);
++    std::move(start_drag_image).Run(image, NSMakePoint(x, y));
++  }
++
+   // Since Drag and drop is asynchronous on the Mac, spin a nested run loop for
+   // consistency with other platforms.
+   base::RunLoop run_loop(base::RunLoop::Type::kNestableTasksAllowed);
+@@ -168,7 +188,14 @@
+       static_cast<int>(drag_operation));
+ }
+ 
++void DragDropClientMac::MoveDragImage(NSPoint screen_point) {
++  if (move_drag_image_) {
++    move_drag_image_.Run(screen_point);
++  }
++}
++
+ void DragDropClientMac::EndDrag() {
++  move_drag_image_.Reset();
+   exchange_data_.reset();
+   is_drag_source_ = false;
+ 
