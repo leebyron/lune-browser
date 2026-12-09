@@ -1,141 +1,261 @@
 --- a/chrome/browser/mac/sparkle_glue.mm
 +++ b/chrome/browser/mac/sparkle_glue.mm
-@@ -56,8 +56,8 @@
-   SEQUENCE_CHECKER(sequence_checker_);
+@@ -60,22 +60,6 @@
+   return nullptr;
  }
  
--// Callback for restart
--@property (nonatomic, copy) void (^invocationBlock)(void);
-+// An explicit relaunch may arrive while the shared updater is checking.
-+@property(nonatomic) BOOL relaunchRequested;
- 
- // URL of the Sparkle appcast.xml file
- @property(nonatomic, strong) NSString* currentlyDownloadedVersion;
-@@ -74,7 +74,6 @@
-   base::WeakPtr<Profile> profile_;
- }
- 
--@synthesize invocationBlock = invocationBlock_;
- @synthesize currentlyDownloadedVersion = currentlyDownloadedVersion_;
- 
- - (BOOL)hasProfile {
-@@ -106,9 +105,6 @@
- - (void)dealloc {
-   profile_.reset();
- 
--  if (self.invocationBlock != nil) {
--    self.invocationBlock = nil;
+-// Adds "Update Helium" to the app menu while an update waits for approval.
+-class UpdateApprovalError : public GlobalError {
+- public:
+-  Severity GetSeverity() override { return SEVERITY_LOW; }
+-  bool HasMenuItem() override { return true; }
+-  int MenuItemCommandID() override { return IDC_HELIUM_APPROVE_UPDATE; }
+-  std::u16string MenuItemLabel() override {
+-    return l10n_util::GetStringUTF16(IDS_HELIUM_APPROVE_UPDATE_MENU_ITEM);
 -  }
+-  void ExecuteMenuItem(BrowserWindowInterface* browser) override;
+-  bool HasBubbleView() override { return false; }
+-  bool HasShownBubbleView() override { return false; }
+-  void ShowBubbleView(BrowserWindowInterface* browser) override {}
+-  GlobalErrorBubbleViewBase* GetBubbleView() override { return nullptr; }
+-};
+-
+ // Owns the SPUUpdater and keeps the latest status for new About pages.
+ class SparkleUpdater {
+  public:
+@@ -101,13 +85,9 @@
+                  int progress = 0,
+                  const std::u16string& message = {});
+   void ReportError(NSError* error);
+-  void SetPendingUpdate(SUAppcastItem* item, void (^install_handler)(void));
+-
+-  // Sparkle couldn't install an update silently, so the user installs it from
+-  // the app menu. macOS asks for an administrator password if needed.
+-  void AwaitApproval(NSString* version, void (^reply)(SPUUserUpdateChoice));
+-  void ApproveUpdate();
+-  void CancelApproval();
++  void SetPendingUpdate(SUAppcastItem* item);
++  void ClearPendingUpdate();
++  void DidFinishUpdateCycle();
+ 
+   std::optional<std::string> pending_version() const {
+     if (!pending_version_) {
+@@ -127,8 +107,6 @@
+   bool InstallPendingUpdate();
+ 
+  private:
+-  void SetApprovalErrorShown(bool shown);
+-
+   SPUUpdater* __strong updater_;
+   HeliumSparkleDelegate* __strong delegate_;
+   HeliumSparkleUserDriver* __strong user_driver_;
+@@ -142,16 +120,9 @@
+ 
+   NSString* __strong pending_version_;
+   NSString* __strong pending_notes_url_;
+-  void (^install_handler_)(void);
+-
+-  UpdateApprovalError approval_error_;
+-  void (^approval_reply_)(SPUUserUpdateChoice);
++  bool relaunch_requested_ = false;
+ };
+ 
+-void UpdateApprovalError::ExecuteMenuItem(BrowserWindowInterface* browser) {
+-  SparkleUpdater::Get().ApproveUpdate();
+-}
+-
+ class VersionUpdaterSparkle : public VersionUpdater {
+  public:
+   VersionUpdaterSparkle() = default;
+@@ -227,19 +198,22 @@
+   }
  }
  
- // Received reply from server with a list of updates.
-@@ -124,22 +120,36 @@
- }
- 
+-// Install right away, but hold the relaunch until the user restarts.
++// Sparkle keeps the staged item available for a later check and relaunch.
  - (BOOL)updater:(SPUUpdater*)updater
--    shouldPostponeRelaunchForUpdate:(SUAppcastItem*)item
--                 untilInvokingBlock:(void (^)(void))installHandler {
--  currentlyDownloadedVersion_ = item.versionString;
-+    willInstallUpdateOnQuit:(SUAppcastItem*)item
-+    immediateInstallationBlock:(void (^)(void))installHandler {
-+  self.currentlyDownloadedVersion = item.versionString;
-   self.currentlyDownloadedReleaseNotesURL = item.releaseNotesURL.absoluteString;
--  self.invocationBlock = installHandler;
-   [self updateStatus:VersionUpdater::NEARLY_UPDATED error_string:nil];
-   UpdateReadyCallbacks().Notify();
--  return YES;
-+  return NO;
-+}
-+
-+- (void)updater:(SPUUpdater*)updater willExtractUpdate:(SUAppcastItem*)item {
-+  // Starting the replacement installer retires the previously staged item.
-+  if (self.currentlyDownloadedVersion) {
-+    self.currentlyDownloadedVersion = nil;
-+    self.currentlyDownloadedReleaseNotesURL = nil;
-+    UpdateReadyCallbacks().Notify();
-+  }
- }
- 
--// There is a downloaded and unarchived version, waiting for application quit.
--- (BOOL)updater:(SPUUpdater *)updater
--          willInstallUpdateOnQuit:(SUAppcastItem *)item
--          immediateInstallationBlock:(void (^)(void))immediateInstallHandler {
+        willInstallUpdateOnQuit:(SUAppcastItem*)item
+     immediateInstallationBlock:(void (^)(void))immediateInstallHandler {
 -  immediateInstallHandler();
 -  return YES;
++  SparkleUpdater::Get().SetPendingUpdate(item);
++  return NO;
+ }
+ 
+-- (BOOL)updater:(SPUUpdater*)updater
+-    shouldPostponeRelaunchForUpdate:(SUAppcastItem*)item
+-                 untilInvokingBlock:(void (^)(void))installHandler {
+-  SparkleUpdater::Get().SetPendingUpdate(item, installHandler);
+-  return YES;
++- (void)updater:(SPUUpdater*)updater willExtractUpdate:(SUAppcastItem*)item {
++  SparkleUpdater::Get().ClearPendingUpdate();
++}
++
 +- (void)updater:(SPUUpdater*)updater
 +    didFinishUpdateCycleForUpdateCheck:(SPUUpdateCheck)check
 +                                 error:(NSError*)error {
-+  if (self.currentlyDownloadedVersion) {
-+    [self updateStatus:VersionUpdater::NEARLY_UPDATED error_string:nil];
-+    if (self.relaunchRequested) {
-+      self.relaunchRequested = NO;
-+      [updater checkForUpdates];
-+    }
-+  } else {
-+    self.relaunchRequested = NO;
-+  }
++  SparkleUpdater::Get().DidFinishUpdateCycle();
  }
  
- - (BOOL)shouldAccessUpdateService {
-@@ -233,6 +243,17 @@
-   return self;
+ @end
+@@ -269,13 +243,9 @@
+ - (void)showUpdateFoundWithAppcastItem:(SUAppcastItem*)item
+                                  state:(SPUUserUpdateState*)state
+                                  reply:(void (^)(SPUUserUpdateChoice))reply {
+-  // Already approved; the relaunch is still held until the user restarts.
+-  if (state.stage == SPUUserUpdateStageInstalling) {
+-    reply(SPUUserUpdateChoiceInstall);
+-    return;
+-  }
+-
+-  SparkleUpdater::Get().AwaitApproval(item.displayVersionString, reply);
++  reply(state.stage == SPUUserUpdateStageInstalling && state.userInitiated
++            ? SPUUserUpdateChoiceInstall
++            : SPUUserUpdateChoiceDismiss);
  }
  
-+- (void)showUpdateFoundWithAppcastItem:(SUAppcastItem*)item
-+                                 state:(SPUUserUpdateState*)state
-+                                 reply:(void (^)(SPUUserUpdateChoice))reply {
-+  // Only an explicit relaunch uses a user-initiated cycle.
-+  if (state.stage == SPUUserUpdateStageInstalling && state.userInitiated) {
-+    reply(SPUUserUpdateChoiceInstall);
+ - (void)showUpdateReleaseNotesWithDownloadData:(SPUDownloadData*)downloadData {
+@@ -338,7 +308,6 @@
+ }
+ 
+ - (void)dismissUpdateInstallation {
+-  SparkleUpdater::Get().CancelApproval();
+ }
+ 
+ @end
+@@ -348,10 +317,6 @@
+ void SparkleUpdater::Start() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   if (updater_) {
+-    // Profiles loaded later need the approval item too.
+-    if (approval_reply_) {
+-      SetApprovalErrorShown(true);
+-    }
+     return;
+   }
+ 
+@@ -382,7 +347,7 @@
+   }
+ 
+   // Don't interrupt a pending update or a running session.
+-  if (install_handler_ || updater_.sessionInProgress ||
++  if (updater_.sessionInProgress ||
+       !updater_.canCheckForUpdates) {
+     status_callbacks_.Notify(status_, progress_, message_);
+     return;
+@@ -402,7 +367,7 @@
+                                const std::u16string& message) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   // A downloaded update wins until relaunch.
+-  if (install_handler_ && status != VersionUpdater::NEARLY_UPDATED) {
++  if (pending_version_ && status != VersionUpdater::NEARLY_UPDATED) {
+     return;
+   }
+ 
+@@ -417,86 +382,47 @@
+   LOG(ERROR) << "Browser update failed: "
+              << base::SysNSStringToUTF8(error.localizedDescription);
+   // The session is over, so a held relaunch can't install anymore.
+-  pending_version_ = nil;
+-  pending_notes_url_ = nil;
+-  install_handler_ = nil;
+   SetStatus(VersionUpdater::FAILED, 0,
+             base::SysNSStringToUTF16(error.localizedDescription));
+ }
+ 
+-void SparkleUpdater::SetPendingUpdate(SUAppcastItem* item,
+-                                      void (^install_handler)(void)) {
++void SparkleUpdater::SetPendingUpdate(SUAppcastItem* item) {
+   pending_version_ = item.versionString;
+   pending_notes_url_ = [item.releaseNotesURL.absoluteString copy];
+-  install_handler_ = install_handler;
+   SetStatus(VersionUpdater::NEARLY_UPDATED);
+   UpdateReadyCallbacks().Notify();
+ }
+ 
+-void SparkleUpdater::AwaitApproval(NSString* version,
+-                                   void (^reply)(SPUUserUpdateChoice)) {
+-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  approval_reply_ = reply;
+-  SetApprovalErrorShown(true);
+-  SetStatus(VersionUpdater::FAILED, 0,
+-            l10n_util::GetStringFUTF16(IDS_HELIUM_APPROVE_UPDATE_STATUS,
+-                                       base::SysNSStringToUTF16(version)));
+-}
+-
+-void SparkleUpdater::ApproveUpdate() {
+-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  if (!approval_reply_) {
+-    return;
++void SparkleUpdater::ClearPendingUpdate() {
++  if (pending_version_) {
++    pending_version_ = nil;
++    pending_notes_url_ = nil;
++    UpdateReadyCallbacks().Notify();
+   }
+-
+-  auto reply = approval_reply_;
+-  approval_reply_ = nil;
+-  SetApprovalErrorShown(false);
+-  SetStatus(VersionUpdater::UPDATING);
+-  reply(SPUUserUpdateChoiceInstall);
+-}
+-
+-void SparkleUpdater::CancelApproval() {
+-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  approval_reply_ = nil;
+-  SetApprovalErrorShown(false);
+ }
+ 
+-void SparkleUpdater::SetApprovalErrorShown(bool shown) {
+-  ProfileManager* profile_manager = g_browser_process->profile_manager();
+-  if (!profile_manager) {
+-    return;
+-  }
+-
+-  for (Profile* profile : profile_manager->GetLoadedProfiles()) {
+-    GlobalErrorService* service =
+-        GlobalErrorServiceFactory::GetForProfile(profile);
+-    if (!service) {
+-      continue;
+-    }
+-
+-    const bool added =
+-        std::ranges::contains(service->errors(), &approval_error_);
+-    if (shown && !added) {
+-      service->AddUnownedGlobalError(&approval_error_);
+-    } else if (!shown && added) {
+-      service->RemoveUnownedGlobalError(&approval_error_);
++void SparkleUpdater::DidFinishUpdateCycle() {
++  if (pending_version_) {
++    SetStatus(VersionUpdater::NEARLY_UPDATED);
++    if (relaunch_requested_) {
++      relaunch_requested_ = false;
++      [updater_ checkForUpdates];
+     }
 +  } else {
-+    reply(SPUUserUpdateChoiceDismiss);
-+  }
-+}
-+
- - (void)showDownloadDidReceiveExpectedContentLength:(uint64_t)expectedContentLength {
-   downloaded_length_ = 0;
-   content_length_ = expectedContentLength;
-@@ -320,12 +341,9 @@
-   promote_callback_ = promote_callback;
- 
-   if (observer && [observer shouldAccessUpdateService]) {
--    if (observer.invocationBlock || observer.currentlyDownloadedVersion) {
--      // When updater already has update, don't interrupt it by new check,
--      // instead suggest user to "Relaunch" browser.
--      UpdateStatus(NEARLY_UPDATED, 0, nil);
--    } else if (updater.canCheckForUpdates) {
--      [observer updateStatus:CHECKING error_string:nil];
-+    if (updater.canCheckForUpdates && !updater.sessionInProgress) {
-+      [observer updateStatus:observer.currentlyDownloadedVersion ? NEARLY_UPDATED : CHECKING
-+                error_string:nil];
-       [updater checkForUpdatesInBackground];
-     } else {
-       // Sparkle already owns a check or download. Reuse it, including progress
-@@ -385,11 +403,13 @@
- void RelaunchBrowserUsingSparkle() {
-   SparkleObserver* observer = VersionUpdaterSparkle::sparkle_observer_;
- 
--  // Tell Sparkle to restart if possible.
--  if (observer && observer.invocationBlock) {
--    VersionUpdaterSparkle::sparkle_observer_ = nullptr;
--    UpdateReadyCallbacks().Notify();
--    observer.invocationBlock();
-+  if (observer.currentlyDownloadedVersion) {
-+    SPUUpdater* updater = VersionUpdaterSparkle::sparkle_updater_;
-+    if (updater.sessionInProgress) {
-+      observer.relaunchRequested = YES;
-+    } else {
-+      [updater checkForUpdates];
-+    }
++    relaunch_requested_ = false;
    }
  }
  
-@@ -459,7 +479,7 @@
+ bool SparkleUpdater::InstallPendingUpdate() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  if (!install_handler_) {
++  if (!pending_version_) {
      return false;
    }
- 
--  return observer.invocationBlock;
-+  return observer.currentlyDownloadedVersion != nil;
+-
+-  auto handler = install_handler_;
+-  install_handler_ = nil;
+-  pending_version_ = nil;
+-  pending_notes_url_ = nil;
+-  UpdateReadyCallbacks().Notify();
+-  handler();
++  if (updater_.sessionInProgress) {
++    relaunch_requested_ = true;
++  } else {
++    [updater_ checkForUpdates];
++  }
+   return true;
  }
  
- void SwitchUnderlyingUpdaterProfile(Profile* profile) {

@@ -1,6 +1,6 @@
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -19744,6 +19744,9 @@
+@@ -19757,6 +19757,9 @@
      <message name="IDS_TAB_GROUP_MENU_MOVE_WINDOW" desc="Move this group into a new window.">Move Group to New Window</message>
      <message name="IDS_TAB_GROUP_MENU_FOCUS" desc="Focus the browser on this group.">Focus on Group</message>
      <message name="IDS_TAB_GROUP_MENU_UNFOCUS" desc="Exit group focus mode.">Unfocus Group</message>
@@ -12,49 +12,99 @@
      <!-- TODO(crbug.com/573643364): Make these translatable when finalized. -->
 --- a/chrome/browser/mac/sparkle_glue.h
 +++ b/chrome/browser/mac/sparkle_glue.h
-@@ -91,6 +91,9 @@
- // (with NEARLY_UPDATED status).
- std::optional<std::string> CurrentlyDownloadedVersion();
+@@ -17,6 +17,8 @@
+ // only run while a profile allows updates.
+ void StartSparkleUpdater();
  
-+// Release notes supplied by the downloaded update, if available.
++std::optional<std::string> CurrentlyDownloadedVersion();
 +std::optional<std::string> CurrentlyDownloadedReleaseNotesURL();
-+
- // Check if current application has an update which is ready to be installed.
  bool ApplicationIsNearlyUpdated();
- 
+ base::CallbackListSubscription RegisterUpdateReadyChanged(
+     base::RepeatingClosure callback);
 --- a/chrome/browser/mac/sparkle_glue.mm
 +++ b/chrome/browser/mac/sparkle_glue.mm
-@@ -60,6 +60,7 @@
+@@ -100,7 +100,7 @@
+                  int progress = 0,
+                  const std::u16string& message = {});
+   void ReportError(NSError* error);
+-  void SetPendingUpdate(NSString* version, void (^install_handler)(void));
++  void SetPendingUpdate(SUAppcastItem* item, void (^install_handler)(void));
  
- // URL of the Sparkle appcast.xml file
- @property(nonatomic, strong) NSString* currentlyDownloadedVersion;
-+@property(nonatomic, copy) NSString* currentlyDownloadedReleaseNotesURL;
+   // Sparkle couldn't install an update silently, so the user installs it from
+   // the app menu. macOS asks for an administrator password if needed.
+@@ -116,6 +116,13 @@
+     return base::SysNSStringToUTF8(pending_version_);
+   }
  
- // Reopening About during a check/download must show its current state.
- @property(nonatomic) VersionUpdater::Status lastStatus;
-@@ -125,6 +126,7 @@
++  std::optional<std::string> release_notes_url() const {
++    if (!pending_notes_url_) {
++      return std::nullopt;
++    }
++    return base::SysNSStringToUTF8(pending_notes_url_);
++  }
++
+   bool InstallPendingUpdate();
+ 
+  private:
+@@ -133,6 +140,7 @@
+       status_callbacks_;
+ 
+   NSString* __strong pending_version_;
++  NSString* __strong pending_notes_url_;
+   void (^install_handler_)(void);
+ 
+   UpdateApprovalError approval_error_;
+@@ -229,7 +237,7 @@
+ - (BOOL)updater:(SPUUpdater*)updater
      shouldPostponeRelaunchForUpdate:(SUAppcastItem*)item
                   untilInvokingBlock:(void (^)(void))installHandler {
-   currentlyDownloadedVersion_ = item.versionString;
-+  self.currentlyDownloadedReleaseNotesURL = item.releaseNotesURL.absoluteString;
-   self.invocationBlock = installHandler;
-   [self updateStatus:VersionUpdater::NEARLY_UPDATED error_string:nil];
-   UpdateReadyCallbacks().Notify();
-@@ -435,6 +437,14 @@
-   return base::SysNSStringToUTF8(observer.currentlyDownloadedVersion);
+-  SparkleUpdater::Get().SetPendingUpdate(item.versionString, installHandler);
++  SparkleUpdater::Get().SetPendingUpdate(item, installHandler);
+   return YES;
  }
  
+@@ -409,14 +417,16 @@
+              << base::SysNSStringToUTF8(error.localizedDescription);
+   // The session is over, so a held relaunch can't install anymore.
+   pending_version_ = nil;
++  pending_notes_url_ = nil;
+   install_handler_ = nil;
+   SetStatus(VersionUpdater::FAILED, 0,
+             base::SysNSStringToUTF16(error.localizedDescription));
+ }
+ 
+-void SparkleUpdater::SetPendingUpdate(NSString* version,
++void SparkleUpdater::SetPendingUpdate(SUAppcastItem* item,
+                                       void (^install_handler)(void)) {
+-  pending_version_ = version;
++  pending_version_ = item.versionString;
++  pending_notes_url_ = [item.releaseNotesURL.absoluteString copy];
+   install_handler_ = install_handler;
+   SetStatus(VersionUpdater::NEARLY_UPDATED);
+   UpdateReadyCallbacks().Notify();
+@@ -483,6 +493,7 @@
+   auto handler = install_handler_;
+   install_handler_ = nil;
+   pending_version_ = nil;
++  pending_notes_url_ = nil;
+   UpdateReadyCallbacks().Notify();
+   handler();
+   return true;
+@@ -497,6 +508,14 @@
+ 
+ namespace helium {
+ 
++std::optional<std::string> CurrentlyDownloadedVersion() {
++  return GetSparklePendingUpdateVersion();
++}
++
 +std::optional<std::string> CurrentlyDownloadedReleaseNotesURL() {
-+  SparkleObserver* observer = VersionUpdaterSparkle::sparkle_observer_;
-+  if (!observer || !observer.currentlyDownloadedReleaseNotesURL) {
-+    return std::nullopt;
-+  }
-+  return base::SysNSStringToUTF8(observer.currentlyDownloadedReleaseNotesURL);
++  return SparkleUpdater::Get().release_notes_url();
 +}
 +
  bool ApplicationIsNearlyUpdated() {
-   SparkleObserver* observer = VersionUpdaterSparkle::sparkle_observer_;
-   if (!observer) {
+   return GetSparklePendingUpdateVersion().has_value();
+ }
 --- a/chrome/browser/ui/views/frame/sidebar_footer_view.cc
 +++ b/chrome/browser/ui/views/frame/sidebar_footer_view.cc
 @@ -18,6 +18,8 @@

@@ -1,6 +1,6 @@
 --- a/chrome/app/settings_strings.grdp
 +++ b/chrome/app/settings_strings.grdp
-@@ -4809,4 +4809,20 @@
+@@ -4827,4 +4827,20 @@
    <message name="IDS_SETTINGS_HELIUM_SERVICES_COMPONENT_UPDATES_DESCRIPTION" desc="Description of automatic Helium component updates.">
      Lune will automatically check for component updates and install them. We recommend keeping this setting enabled.
    </message>
@@ -44,8 +44,8 @@
    (*s_allowlist)[::prefs::kTabSearchPinnedToTabstrip] =
 --- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
 +++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
-@@ -50,4 +50,27 @@
-       label="$i18n{allowSplitViewDragAndDrop}">
+@@ -56,4 +56,27 @@
+       sub-label="$i18n{keepPinsDescription}">
    </settings-toggle-button>
  
 +  <div class="cr-row hr">
@@ -179,7 +179,7 @@
            contextual_tasks::ContextualTasksPanelController::From(
 --- a/chrome/browser/ui/browser_tabrestore.cc
 +++ b/chrome/browser/ui/browser_tabrestore.cc
-@@ -22,6 +22,7 @@
+@@ -23,6 +23,7 @@
  #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_activation_tracker.h"
  #include "chrome/browser/ui/tab_ui_helper.h"
  #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
@@ -187,7 +187,7 @@
  #include "chrome/browser/ui/tabs/public/tab_features.h"
  #include "chrome/browser/ui/tabs/tab_enums.h"
  #include "chrome/browser/ui/tabs/tab_group_model.h"
-@@ -88,6 +89,11 @@
+@@ -105,6 +106,11 @@
    apps::SetAppIdForWebContents(browser->GetProfile(), web_contents.get(),
                                 extension_app_id);
  
@@ -1183,15 +1183,15 @@
  #include "chrome/browser/ui/tabs/split_tab_metrics.h"
  #include "chrome/browser/ui/tabs/tab_change_type.h"
  #include "chrome/browser/ui/tabs/tab_close_types_data.h"
-@@ -229,6 +230,7 @@
+@@ -225,6 +226,7 @@
+     case TabStripModel::CommandTogglePinned:
      case TabStripModel::CommandToggleGrouped:
      case TabStripModel::CommandToggleSiteMuted:
-     case TabStripModel::CommandToggleTabMuted:
 +    case TabStripModel::CommandKeepTab:
      case TabStripModel::CommandSendTabToSelf:
      case TabStripModel::CommandAddToReadLater:
      case TabStripModel::CommandAddToNewGroup:
-@@ -443,9 +445,11 @@
+@@ -445,9 +447,11 @@
      group_model_ = group_model_factory->Create();
    }
    scrubbing_metrics_.Init();
@@ -1203,7 +1203,7 @@
    for (auto& observer : observers_) {
      observer.ModelDestroyed(TabStripModelObserver::ModelPasskey(), this);
    }
-@@ -3007,6 +3011,8 @@
+@@ -3009,6 +3013,8 @@
    }
  
    switch (command_id) {
@@ -1212,7 +1212,7 @@
      case CommandNewTabToRight:
      case CommandCloseTab:
        return true;
-@@ -3213,6 +3219,10 @@
+@@ -3217,6 +3223,10 @@
      MaybeActivateBrowserWindow(delegate());
    }
    switch (command_id) {
@@ -1247,7 +1247,7 @@
    bool closing_all() const { return closing_all_; }
  
    // Basic API /////////////////////////////////////////////////////////////////
-@@ -1587,6 +1595,7 @@
+@@ -1589,6 +1597,7 @@
  
    // True if all tabs are currently being closed via CloseAllTabs.
    bool closing_all_ = false;
@@ -1475,7 +1475,7 @@
    registry->RegisterBooleanPref(prefs::kEverythingMenuPinnedToTabstrip, true);
 --- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
-@@ -4,11 +4,37 @@
+@@ -4,13 +4,39 @@
  
  #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
  
@@ -1484,6 +1484,8 @@
 +#include <set>
  #include <vector>
  
+ #include "base/check_op.h"
+ #include "base/functional/callback.h"
  #include "chrome/browser/ui/animation/browser_animation_controller.h"
  #include "chrome/browser/ui/animation/browser_animation_types.h"
 +#include "base/i18n/case_conversion.h"
@@ -1513,7 +1515,7 @@
  #include "chrome/browser/ui/layout_constants.h"
  #include "chrome/browser/ui/tabs/tab_style.h"
  #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
-@@ -41,6 +67,7 @@
+@@ -43,6 +69,7 @@
  #include "ui/views/view_targeter.h"
  #include "ui/views/view_targeter_delegate.h"
  #include "ui/views/view_utils.h"
@@ -1521,7 +1523,7 @@
  
  namespace {
  
-@@ -84,6 +111,113 @@
+@@ -86,6 +113,113 @@
    ReleaseViewLayer(view);
  }
  
@@ -1635,7 +1637,7 @@
  // The following are percentages used to determine the amount that dragged
  // tabs must be peeking into/out of a tab group view in order for the handling
  // drag container to change.
-@@ -195,6 +329,27 @@
+@@ -197,6 +331,27 @@
      auto* state_controller =
          collection_node_->GetController()->GetStateController();
      CHECK(state_controller);
@@ -1663,7 +1665,7 @@
      collapsed_state_changed_subscription_ =
          state_controller->RegisterOnCollapseChanged(base::BindRepeating(
              &UnpinnedTabContainerView::OnCollapseStateChanged,
-@@ -417,15 +572,227 @@
+@@ -436,15 +591,227 @@
        ->GetUnconstrainedPreferredWidth();
  }
  
@@ -1891,7 +1893,7 @@
    InvalidateLayout();
  }
  
-@@ -523,6 +890,27 @@
+@@ -542,6 +909,27 @@
  
  DraggedTabsContainer& UnpinnedTabContainerView::GetTabDragTarget(
      const gfx::Point& point_in_screen) {
@@ -1930,8 +1932,8 @@
 +#include <vector>
  
  #include "base/callback_list.h"
- #include "base/memory/raw_ptr.h"
-@@ -23,6 +25,10 @@
+ #include "base/functional/callback_forward.h"
+@@ -24,6 +26,10 @@
  class BrowserAnimationController;
  class TabCollectionNode;
  class TabGroupView;
@@ -1942,7 +1944,7 @@
  
  // The view class that represents the unpinned tab region for the
  // tab strip. It hosts all the unpinned tabs and serves as the drag target
-@@ -68,6 +74,14 @@
+@@ -69,6 +75,14 @@
          const views::View* child) const;
    };
  
@@ -1957,7 +1959,7 @@
    // TabCollectionAnimatingLayoutManager::Delegate:
    bool IsDragging() const override;
    bool IsViewDragging(const views::View& child_view) const override;
-@@ -103,12 +117,17 @@
+@@ -112,12 +126,17 @@
    const TabCollectionNode* GetCollectionNodeFromView(
        const views::View& view) const override;
  
@@ -1975,7 +1977,7 @@
    void ResetCollectionNode();
    void OnCollapseStateChanged(tabs::VerticalTabStripCollapseState state);
  
-@@ -119,6 +138,13 @@
+@@ -128,6 +147,13 @@
    void UpdateFocusTransitionFade(const BrowserAnimationController& controller);
    void ReleaseFocusTransitionFade();
  
@@ -2141,7 +2143,7 @@
  #include "chrome/browser/ui/tabs/split_tab_util.h"
  #include "chrome/browser/ui/tabs/tab_enums.h"
  #include "chrome/browser/ui/tabs/tab_group_model.h"
-@@ -2192,6 +2193,17 @@
+@@ -2211,6 +2212,17 @@
      return;
    }
  
@@ -2161,7 +2163,7 @@
    if (current_drag_target_) {
 --- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
 +++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
-@@ -596,8 +596,7 @@
+@@ -600,8 +600,7 @@
        {"homeButtonDisabled", IDS_SETTINGS_HOME_BUTTON_DISABLED},
        {"themes", IDS_SETTINGS_THEMES},
        {"pinnedTabsPerRow", IDS_SETTINGS_PINNED_TABS_PER_ROW},
@@ -2171,7 +2173,7 @@
        {"customizeToolbar", IDS_SETTINGS_CUSTOMIZE_TOOLBAR},
        {"chromeColors", IDS_SETTINGS_CHROME_COLORS},
        {"colorSchemeMode", IDS_SETTINGS_COLOR_SCHEME_MODE},
-@@ -661,6 +660,21 @@
+@@ -666,6 +665,21 @@
        {"showTabGroupsInBookmarksBar",
         IDS_SETTINGS_SHOW_TAB_GROUPS_IN_BOOKMARKS_BAR},
        {"autoPinNewTabGroups", IDS_SETTINGS_AUTO_PIN_NEW_TAB_GROUPS_HELIUM},

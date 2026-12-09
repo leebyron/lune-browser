@@ -1,0 +1,912 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -366,10 +366,10 @@
+       Cycle through tabs in most recently used order with Ctrl+Tab
+     </message>
+     <message name="IDS_SETTINGS_KEEP_PINS" desc="Label for the toggle which makes all windows and sessions keep the same pinned tabs.">
+-      Keep pinned tabs across windows and sessions
++      Keep pinned tabs and groups across windows and sessions
+     </message>
+     <message name="IDS_SETTINGS_KEEP_PINS_DESCRIPTION" desc="Description for the toggle which makes all windows and sessions keep the same pinned tabs.">
+-      Pinned tabs show up in every window and stay pinned when closed. When disabled, each window keeps its own pinned tabs.
++      Pinned tabs and pinned groups appear in every normal window of this profile. Closing the last tab in a pinned group removes the group from every window.
+     </message>
+     <if expr="is_macosx">
+       <message name="IDS_SETTINGS_CYCLE_TABS_IN_MRU_ORDER_WITH_BRACKETS" desc="Label for the toggle that uses most recently used order for the Command-Shift-bracket tab switching shortcuts.">
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -447,6 +447,7 @@
+       "helium_pins_drag_tracker.h",
+       "helium_pins_list.h",
+       "helium_pins_service.h",
++      "shared_pinned_groups.h",
+       "helium_pins_tab_controller.h",
+       "helium_pins_util.h",
+       "horizontal_tab_strip_metrics.h",
+@@ -524,6 +525,7 @@
+       "helium_pins_drag_tracker.cc",
+       "helium_pins_list.cc",
+       "helium_pins_service.cc",
++      "shared_pinned_groups.cc",
+       "helium_pins_tab_controller.cc",
+       "helium_pins_util.cc",
+       "horizontal_tab_strip_metrics.cc",
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -188,7 +188,7 @@
+ HeliumPinsService::HeliumPinsService(Profile* profile,
+                                      PrefService* prefs,
+                                      history::HistoryService* history)
+-    : profile_(profile), prefs_(prefs), history_(history) {
++    : profile_(profile), prefs_(prefs), history_(history), groups_(prefs) {
+   if (prefs_ && ArePersistentPinsEnabled(profile_)) {
+     pins_ = PinList::FromPref(prefs_->GetList(prefs::kPinnedTabs));
+     unclaimed_migrated_pins_ = pins_.migrated_ids();
+@@ -251,6 +251,24 @@
+   }
+ }
+ 
++void HeliumPinsService::OnBrowserClosed(BrowserWindowInterface* browser) {
++  groups_.ForgetWindow(browser);
++}
++
++void HeliumPinsService::OnTabGroupChanged(const TabGroupChange& change) {
++  BrowserWindowInterface* browser = change.model->delegate()->GetBrowserWindowInterface();
++  if (!applying_changes_ && IsSyncedBrowser(browser) &&
++      !change.model->closing_all() && !browser_shutdown::HasShutdownStarted()) {
++    ScheduleReconcile(browser);
++  }
++}
++
++void HeliumPinsService::SetGroupMemberUrl(const std::string& member,
++                                         const GURL& url) {
++  groups_.SetMemberUrl(member, url.spec());
++  ScheduleReconcileOthers(nullptr);
++}
++
+ void HeliumPinsService::OnBrowserCreated(BrowserWindowInterface* browser) {
+   if (!IsSyncedBrowser(browser)) {
+     return;
+@@ -284,6 +302,10 @@
+     return;
+   }
+ 
++  if (change.type() != TabStripModelChange::kSelectionOnly) {
++    ScheduleReconcile(browser);
++  }
++
+   switch (change.type()) {
+     case TabStripModelChange::kInserted: {
+       // Pins can arrive from session restore, other windows or extensions.
+@@ -303,6 +325,12 @@
+         const bool is_dragged_out =
+             removed.remove_reason ==
+             TabRemovedReason::kInsertedIntoOtherTabStrip;
++        if (!is_dragged_out && !browser->IsDeleteScheduled()) {
++          auto member = removal.group_members.find(handle);
++          if (member != removal.group_members.end() && groups_.RemoveMember(member->second)) {
++            ScheduleReconcileOthers(browser);
++          }
++        }
+         if (is_dragged_out) {
+           dragged_out.push_back(handle);
+         }
+@@ -387,8 +415,11 @@
+ 
+   // Closed tabs lose their controller before OnTabStripModelChanged() is
+   // called, so their pins are noted here.
+-  pending_removal_->removes_pin |=
+-      !HeliumPinsTabController::From(tab)->pin_id().empty();
++  auto* controller = HeliumPinsTabController::From(tab);
++  pending_removal_->removes_pin |= !controller->pin_id().empty();
++  if (!controller->group_member_id().empty()) {
++    pending_removal_->group_members.emplace(tab->GetHandle(), controller->group_member_id());
++  }
+ }
+ 
+ void HeliumPinsService::OnTabPinnedStateChanged(tabs::TabInterface* tab,
+@@ -433,6 +464,7 @@
+   }
+ 
+   // Splits dragged between windows are handled once the drag is done.
++  ScheduleReconcile(browser);
+   switch (change.type) {
+     case SplitTabChange::Type::kAdded:
+       if (change.GetAddedChange()->reason() ==
+@@ -478,6 +510,9 @@
+     browsers->ForEach([this](BrowserWindowInterface* browser) {
+       if (IsSyncedBrowser(browser)) {
+         AdoptPins(browser);
++        if (browser->GetTabStripModel()->SupportsTabGroups() && !profile_->IsOffTheRecord()) {
++          groups_.Capture(browser, true);
++        }
+       }
+       return true;
+     });
+@@ -491,6 +526,7 @@
+     return;
+   }
+ 
++  groups_.Disable();
+   pins_ = PinList();
+   SavePins();
+ }
+@@ -1036,6 +1072,13 @@
+ 
+   ReconcileSplits(browser);
+ 
++  if (model->SupportsTabGroups() && !profile_->IsOffTheRecord()) {
++    if (groups_.Capture(browser)) {
++      ScheduleReconcileOthers(browser);
++    }
++    groups_.Apply(browser);
++  }
++
+   if (pins_changed) {
+     SavePins();
+     ScheduleReconcileOthers(browser);
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_TABS_HELIUM_PINS_SERVICE_H_
+ #define CHROME_BROWSER_UI_TABS_HELIUM_PINS_SERVICE_H_
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+ #include "chrome/browser/ui/tabs/helium_pins_drag_tracker.h"
+ #include "chrome/browser/ui/tabs/helium_pins_list.h"
++#include "chrome/browser/ui/tabs/shared_pinned_groups.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/prefs/pref_change_registrar.h"
+@@ -65,10 +67,13 @@
+   void Shutdown() override;
+ 
+   // Replaces the URL of the pin id in the pin list and in all its tabs.
++  void SetGroupMemberUrl(const std::string& member, const GURL& url);
+   void SetPinnedUrl(const std::string& id, const GURL& url);
+ 
+  private:
+   // BrowserCollectionObserver:
++  void OnBrowserClosed(BrowserWindowInterface* browser) override;
++  void OnTabGroupChanged(const TabGroupChange& change) override;
+   void OnBrowserCreated(BrowserWindowInterface* browser) override;
+ 
+   // TabStripModelObserver:
+@@ -176,6 +181,7 @@
+   const raw_ptr<Profile> profile_;
+   const raw_ptr<PrefService> prefs_;
+   const raw_ptr<history::HistoryService> history_;
++  SharedPinnedGroups groups_;
+ 
+   PinList pins_;
+ 
+@@ -195,6 +201,7 @@
+ 
+     // Whether a pin is among the removed tabs.
+     bool removes_pin = false;
++    std::map<tabs::TabHandle, std::string> group_members;
+   };
+   std::optional<PendingRemoval> pending_removal_;
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
+@@ -31,6 +31,9 @@
+ namespace {
+ 
+ // Session extra data keys.
++constexpr char kSharedGroupKey[] = "lune.shared_group";
++constexpr char kGroupMemberKey[] = "lune.group_member";
++constexpr char kGroupUrlKey[] = "lune.group_url";
+ constexpr char kPinIdKey[] = "helium.pinned_tab_id";
+ constexpr char kPinnedUrlKey[] = "helium.pinned_tab_url";
+ constexpr char kReturnKey[] = "helium.pinned_tab_return";
+@@ -75,6 +78,9 @@
+   content::WebContents* const contents = tab.GetContents();
+   if (const RestoredPinState* state =
+           RestoredPinState::FromWebContents(contents)) {
++    shared_group_id_ = FindValue(state->extra_data(), kSharedGroupKey);
++    group_member_id_ = FindValue(state->extra_data(), kGroupMemberKey);
++    group_member_url_ = GURL(FindValue(state->extra_data(), kGroupUrlKey));
+     pin_id_ = FindValue(state->extra_data(), kPinIdKey);
+     pinned_url_ = GURL(FindValue(state->extra_data(), kPinnedUrlKey));
+     return_on_activation_ =
+@@ -103,7 +109,8 @@
+ void HeliumPinsTabController::StashRestoredState(
+     content::WebContents* contents,
+     const std::map<std::string, std::string>& extra_data) {
+-  if (!FindValue(extra_data, kPinIdKey).empty()) {
++  if (!FindValue(extra_data, kPinIdKey).empty() ||
++      !FindValue(extra_data, kSharedGroupKey).empty()) {
+     RestoredPinState::CreateForWebContents(contents, extra_data);
+   }
+ }
+@@ -113,7 +120,7 @@
+     content::WebContents* contents) {
+   HeliumPinsTabController* const controller =
+       From(tabs::TabInterface::MaybeGetFromContents(contents));
+-  if (!controller || !controller->IsLinkedPin()) {
++  if (!controller || (!controller->IsLinkedPin() && controller->shared_group_id().empty())) {
+     return {};
+   }
+ 
+@@ -124,6 +131,19 @@
+   return !pin_id_.empty() && tab_->IsPinned();
+ }
+ 
++void HeliumPinsTabController::SetGroupMember(const std::string& group,
++                                            const std::string& member,
++                                            const GURL& url) {
++  if (shared_group_id_ == group && group_member_id_ == member &&
++      group_member_url_ == url) {
++    return;
++  }
++  shared_group_id_ = group;
++  group_member_id_ = member;
++  group_member_url_ = url;
++  PersistSessionData();
++}
++
+ void HeliumPinsTabController::SetPin(const std::string& id, const GURL& url) {
+   pin_id_ = id;
+   pinned_url_ = url;
+@@ -237,6 +257,9 @@
+ std::map<std::string, std::string> HeliumPinsTabController::GetExtraData()
+     const {
+   return {
++      {kSharedGroupKey, shared_group_id_},
++      {kGroupMemberKey, group_member_id_},
++      {kGroupUrlKey, group_member_url_.is_valid() ? group_member_url_.spec() : ""},
+       {kPinIdKey, pin_id_},
+       {kPinnedUrlKey, pinned_url_.is_valid() ? pinned_url_.spec() : ""},
+       {kReturnKey, base::ToString(return_on_activation_)},
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.h
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.h
+@@ -54,6 +54,12 @@
+   // Returns whether the tab is pinned and in the profile's pin list.
+   bool IsLinkedPin() const;
+ 
++  const std::string& shared_group_id() const { return shared_group_id_; }
++  const std::string& group_member_id() const { return group_member_id_; }
++  const GURL& group_member_url() const { return group_member_url_; }
++  void SetGroupMember(const std::string& group, const std::string& member,
++                      const GURL& url);
++
+   const std::string& pin_id() const { return pin_id_; }
+   const GURL& pinned_url() const { return pinned_url_; }
+ 
+@@ -96,6 +102,9 @@
+ 
+   const raw_ref<tabs::TabInterface> tab_;
+ 
++  std::string shared_group_id_;
++  std::string group_member_id_;
++  GURL group_member_url_;
+   std::string pin_id_;
+   GURL pinned_url_;
+   bool return_on_activation_ = false;
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -432,7 +432,19 @@
+   return true;
+ }
+ 
++bool IsSharedGroupMember(tabs::TabInterface* tab) {
++  auto* c = HeliumPinsTabController::From(tab);
++  auto* browser = tab ? tab->GetBrowserWindowInterface() : nullptr;
++  return c && !c->shared_group_id().empty() && HasPersistentPins(browser) &&
++         !browser->GetProfile()->IsOffTheRecord() && tab->GetGroup() &&
++         browser->GetTabStripModel()->IsTabGroupPinned(*tab->GetGroup());
++}
++
+ bool CanReturnToPinnedUrl(tabs::TabInterface* tab) {
++  if (IsSharedGroupMember(tab)) {
++    const auto& url = HeliumPinsTabController::From(tab)->group_member_url();
++    return url.is_valid() && GetPinnableUrl(tab->GetContents()) != url;
++  }
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   if (!controller || !controller->pinned_url().is_valid() ||
+       GetPinnableUrl(tab->GetContents()) == controller->pinned_url()) {
+@@ -445,6 +457,12 @@
+ }
+ 
+ void ReturnToPinnedUrl(tabs::TabInterface* tab) {
++  if (IsSharedGroupMember(tab) && CanReturnToPinnedUrl(tab)) {
++    tab->GetContents()->GetController().LoadURL(
++        HeliumPinsTabController::From(tab)->group_member_url(),
++        content::Referrer(), ui::PAGE_TRANSITION_AUTO_BOOKMARK, std::string());
++    return;
++  }
+   if (!CanReturnToPinnedUrl(tab)) {
+     return;
+   }
+@@ -459,6 +477,10 @@
+ }
+ 
+ bool CanUseCurrentUrlAsPinnedUrl(tabs::TabInterface* tab) {
++  if (IsSharedGroupMember(tab)) {
++    const GURL url = GetPinnableUrl(tab->GetContents());
++    return url.is_valid() && url != HeliumPinsTabController::From(tab)->group_member_url();
++  }
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   if (!controller) {
+     return false;
+@@ -476,6 +498,14 @@
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   const GURL url = GetPinnableUrl(tab->GetContents());
+ 
++  if (IsSharedGroupMember(tab)) {
++    if (auto* service = PinnedTabServiceFactory::GetForProfile(
++            tab->GetBrowserWindowInterface()->GetProfile())) {
++      service->SetGroupMemberUrl(HeliumPinsTabController::From(tab)->group_member_id(), url);
++    }
++    return;
++  }
++
+   // The tab is at its new pinned URL, so there's nothing to return to.
+   controller->SetReturnOnActivation(false);
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -90,6 +90,7 @@
+ 
+ // Returns whether the persistent pin tab can be navigated back to its pinned
+ // URL, and does so.
++bool IsSharedGroupMember(tabs::TabInterface* tab);
+ bool CanReturnToPinnedUrl(tabs::TabInterface* tab);
+ void ReturnToPinnedUrl(tabs::TabInterface* tab);
+ 
+--- a/chrome/browser/ui/tabs/pinned_tab_codec.cc
++++ b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+@@ -87,6 +87,7 @@
+     user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterListPref(prefs::kPinnedTabs);
+   registry->RegisterBooleanPref(prefs::kHeliumPersistentPins, false);
++  registry->RegisterListPref(prefs::kLuneSharedPinnedGroups);
+ }
+ 
+ // static
+--- /dev/null
++++ b/chrome/browser/ui/tabs/shared_pinned_groups.cc
+@@ -0,0 +1,439 @@
++// Copyright 2026 The Lune Authors
++// Use of this source code is governed by a BSD-style license.
++
++#include "chrome/browser/ui/tabs/shared_pinned_groups.h"
++
++#include <algorithm>
++#include <iterator>
++#include <map>
++#include <optional>
++#include <set>
++#include <utility>
++
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/browser_tabrestore.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/helium_pins_list.h"
++#include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/sessions/core/session_id.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "components/tabs/public/tab_group.h"
++#include "components/tabs/public/tab_interface.h"
++
++namespace helium_pins {
++namespace {
++
++using GroupId = tab_groups::TabGroupId;
++using Tab = tabs::TabInterface;
++using Controller = HeliumPinsTabController;
++
++const std::string& Id(const base::Value& item) {
++  return *item.GetDict().FindString("id");
++}
++
++const base::Value* Find(const base::ListValue& items, const std::string& id) {
++  const auto it = std::ranges::find(items, id, Id);
++  return it == items.end() ? nullptr : &*it;
++}
++
++std::vector<std::string> Order(const base::ListValue& items) {
++  std::vector<std::string> result;
++  for (const auto& item : items) {
++    result.push_back(Id(item));
++  }
++  return result;
++}
++
++// Merge edits against what this window had seen. In particular a window which
++// hasn't received a newly added member must not remove it on its next edit.
++void MergeList(const base::ListValue& before,
++               const base::ListValue& after,
++               base::ListValue& shared,
++               bool groups) {
++  shared.EraseIf([&](const auto& item) {
++    return Find(before, Id(item)) && !Find(after, Id(item));
++  });
++  for (const auto& item : after) {
++    const auto* old = Find(before, Id(item));
++    if (old && item == *old) {
++      continue;
++    }
++    auto dest = std::ranges::find(shared, Id(item), Id);
++    if (dest == shared.end()) {
++      if (!old) {
++        shared.Append(item.Clone());
++      }
++      continue;
++    }
++    if (old && groups) {
++      for (const char* field : {"title", "color"}) {
++        const auto* value = item.GetDict().Find(field);
++        if (*value != *old->GetDict().Find(field)) {
++          dest->GetDict().Set(field, value->Clone());
++        }
++      }
++      MergeList(*old->GetDict().FindList("members"),
++                *item.GetDict().FindList("members"),
++                *dest->GetDict().FindList("members"), false);
++    } else if (old) {
++      *dest = item.Clone();
++    }
++  }
++  if (Order(before) != Order(after)) {
++    // Reorder the entries known to this window in their current slots. Other
++    // windows may have inserted additional groups or members meanwhile.
++    base::ListValue ordered;
++    for (const auto& item : after) {
++      if (const auto* dest = Find(shared, Id(item))) {
++        ordered.Append(dest->Clone());
++      }
++    }
++    auto src = ordered.begin();
++    for (auto& dest : shared) {
++      if (Find(after, Id(dest))) {
++        dest = std::move(*src++);
++      }
++    }
++  }
++}
++
++bool IsValidGroup(const base::Value& value) {
++  const auto* dict = value.GetIfDict();
++  if (!dict || !dict->FindString("id") || dict->FindString("id")->empty() ||
++      !dict->FindString("title") || !dict->FindList("members")) {
++    return false;
++  }
++  const int color = dict->FindInt("color").value_or(-1);
++  return color >= 0 &&
++         color < static_cast<int>(tab_groups::TabGroupColorId::kNumEntries);
++}
++
++std::optional<GroupId> FindLocal(const std::map<GroupId, std::string>& links,
++                                 const std::string& id) {
++  for (const auto& [group, shared] : links) {
++    if (shared == id) {
++      return group;
++    }
++  }
++  return std::nullopt;
++}
++
++void ApplyMembers(BrowserWindowInterface* browser,
++                  GroupId group,
++                  const PinList& members,
++                  const std::map<std::string, Tab*>& present) {
++  auto* model = browser->GetTabStripModel();
++  auto* tab_group = model->group_model()->GetTabGroup(group);
++  // Detach only splits whose membership changed. Resizing an existing split or
++  // moving it within a group must retain its local selection and live pages.
++  for (const Pin& pin : members) {
++    Tab* tab = present.at(pin.id);
++    if (auto split = tab->GetSplit()) {
++      const auto actual = model->GetSplitData(*split)->ListTabs();
++      const auto* first = Controller::From(actual.front());
++      const auto* second = Controller::From(actual.back());
++      const auto anchor = std::ranges::find(members, pin.split, &Pin::id);
++      if (actual.size() != 2 || !first || !second || anchor == members.end() ||
++          first->group_member_id() != pin.split ||
++          std::next(anchor) == members.end() ||
++          std::next(anchor)->split != pin.split ||
++          second->group_member_id() != std::next(anchor)->id) {
++        model->RemoveSplit(*split);
++      }
++    }
++  }
++  for (size_t i = 0; i < members.size(); ++i) {
++    const Pin& pin = members[i];
++    Tab* tab = present.at(pin.id);
++    const int target = static_cast<int>(tab_group->ListTabs().start() + i);
++    if (model->GetIndexOfTab(tab) != target) {
++      if (auto split = tab->GetSplit()) {
++        if (model->GetSplitData(*split)->ListTabs().front() == tab) {
++          model->MoveSplitTo(*split, target, false, group);
++        }
++      } else {
++        model->MoveWebContentsAt(model->GetIndexOfTab(tab), target, false,
++                                 group);
++      }
++    }
++    if (i > 0 && !pin.split.empty() && members[i - 1].id == pin.split &&
++        members[i - 1].split == pin.split) {
++      Tab* first = present.at(pin.split);
++      if (!tab->GetSplit() && !first->GetSplit()) {
++        model->RestoreSplit(
++            split_tabs::SplitTabId::GenerateNew(),
++            {model->GetIndexOfTab(first), model->GetIndexOfTab(tab)},
++            pin.split_visual_data);
++      } else if (auto split = tab->GetSplit();
++                 split && first->GetSplit() == split) {
++        auto* visual = model->GetSplitData(*split)->visual_data();
++        if (visual->split_layout() != pin.split_visual_data.split_layout()) {
++          model->UpdateSplitLayout(*split,
++                                   pin.split_visual_data.split_layout());
++        }
++        if (visual->split_ratio() != pin.split_visual_data.split_ratio()) {
++          model->UpdateSplitRatio(*split, pin.split_visual_data.split_ratio());
++        }
++      }
++    }
++  }
++}
++}  // namespace
++
++SharedPinnedGroups::SharedPinnedGroups(PrefService* prefs) : prefs_(prefs) {
++  if (!prefs_) {
++    return;
++  }
++  std::set<std::string> ids;
++  for (const auto& value : prefs_->GetList(prefs::kLuneSharedPinnedGroups)) {
++    if (!IsValidGroup(value) || !ids.insert(Id(value)).second) {
++      continue;
++    }
++    PinList members = PinList::FromPref(*value.GetDict().FindList("members"));
++    if (members.size()) {
++      auto normalized = value.GetDict().Clone();
++      normalized.Set("members", members.ToPref());
++      groups_.Append(std::move(normalized));
++    }
++  }
++}
++
++SharedPinnedGroups::~SharedPinnedGroups() = default;
++
++void SharedPinnedGroups::ForgetWindow(BrowserWindowInterface* browser) {
++  windows_.erase(browser->GetSessionID().id());
++}
++
++void SharedPinnedGroups::Save() {
++  if (prefs_) {
++    prefs_->SetList(prefs::kLuneSharedPinnedGroups, groups_.Clone());
++  }
++}
++
++void SharedPinnedGroups::Disable() {
++  windows_.clear();
++  groups_.clear();
++  Save();
++}
++
++base::ListValue SharedPinnedGroups::ReadWindow(BrowserWindowInterface* browser,
++                                               WindowState& state,
++                                               bool assign_ids) {
++  base::ListValue list;
++  auto* model = browser->GetTabStripModel();
++  for (int i = model->IndexOfFirstNonPinnedTab(); i < model->count();) {
++    auto* tab = model->GetTabAtIndex(i);
++    auto group = tab->GetGroup();
++    if (!group || !model->IsTabGroupPinned(*group)) {
++      ++i;
++      continue;
++    }
++    auto* local = model->group_model()->GetTabGroup(*group);
++    const auto range = local->ListTabs();
++    std::string& id = state.links[*group];
++    if (id.empty()) {
++      for (size_t j = range.start(); j < range.end(); ++j) {
++        auto* c = Controller::From(model->GetTabAtIndex(j));
++        if (c && !c->shared_group_id().empty()) {
++          id = c->shared_group_id();
++          break;
++        }
++      }
++    }
++    if (id.empty() && assign_ids) {
++      id = CreatePinId();
++    }
++    PinList members;
++    std::map<split_tabs::SplitTabId, std::string> splits;
++    for (size_t j = range.start(); !id.empty() && j < range.end(); ++j) {
++      auto* member = model->GetTabAtIndex(j);
++      auto* c = Controller::From(member);
++      if (!c) {
++        continue;
++      }
++      if (assign_ids &&
++          (c->shared_group_id() != id || c->group_member_id().empty())) {
++        const GURL url = c->group_member_url().is_valid()
++                             ? c->group_member_url()
++                             : GetPinnableUrl(member->GetContents());
++        if (url.is_valid()) {
++          c->SetGroupMember(id,
++                            c->group_member_id().empty() ? CreatePinId()
++                                                         : c->group_member_id(),
++                            url);
++        }
++      }
++      if (c->shared_group_id() != id || !c->group_member_url().is_valid()) {
++        continue;
++      }
++      Pin pin{c->group_member_id(), c->group_member_url()};
++      if (auto split = member->GetSplit()) {
++        pin.split = splits.try_emplace(*split, pin.id).first->second;
++        pin.split_visual_data = *model->GetSplitData(*split)->visual_data();
++      }
++      members.insert(members.end(), std::move(pin));
++    }
++    if (members.size()) {
++      base::DictValue entry;
++      entry.Set("id", id);
++      entry.Set("title", base::UTF16ToUTF8(local->visual_data()->title()));
++      entry.Set("color", static_cast<int>(local->visual_data()->color()));
++      entry.Set("members", members.ToPref());
++      list.Append(std::move(entry));
++    }
++    i = static_cast<int>(range.end());
++  }
++  return list;
++}
++
++bool SharedPinnedGroups::Capture(BrowserWindowInterface* browser, bool adopt) {
++  WindowState& state = windows_[browser->GetSessionID().id()];
++  // A restored window can contain copies of groups removed while it was
++  // closed. Only newly pinned local groups may create a new shared record.
++  const auto restored = ReadWindow(browser, state, false);
++  auto local = ReadWindow(browser, state, true);
++  if (!adopt) {
++    local.EraseIf([&](const auto& item) {
++      return Find(restored, Id(item)) && !Find(groups_, Id(item)) &&
++             !Find(state.seen, Id(item));
++    });
++  }
++  if (local == state.seen) {
++    return false;
++  }
++  auto before = groups_.Clone();
++  MergeList(state.seen, local, groups_, true);
++  state.seen = std::move(local);
++  if (before == groups_) {
++    return false;
++  }
++  Save();
++  return true;
++}
++
++bool SharedPinnedGroups::RemoveMember(const std::string& member) {
++  for (auto& group : groups_) {
++    auto& members = *group.GetDict().FindList("members");
++    if (members.EraseIf([&](const auto& item) { return Id(item) == member; })) {
++      groups_.EraseIf([](const auto& value) {
++        return value.GetDict().FindList("members")->empty();
++      });
++      Save();
++      return true;
++    }
++  }
++  return false;
++}
++
++void SharedPinnedGroups::SetMemberUrl(const std::string& member,
++                                      const std::string& url) {
++  for (auto& group : groups_) {
++    auto& members = *group.GetDict().FindList("members");
++    auto it = std::ranges::find(members, member, Id);
++    if (it != members.end()) {
++      it->GetDict().Set("url", url);
++      Save();
++      return;
++    }
++  }
++}
++
++void SharedPinnedGroups::Apply(BrowserWindowInterface* browser) {
++  auto* model = browser->GetTabStripModel();
++  WindowState& state = windows_[browser->GetSessionID().id()];
++  std::map<std::string, Tab*> present;
++  std::vector<tabs::TabHandle> removed;
++  std::set<std::string> shared_members;
++  for (const auto& group : groups_) {
++    for (const auto& member : *group.GetDict().FindList("members")) {
++      shared_members.insert(Id(member));
++    }
++  }
++  for (auto* tab : *model) {
++    auto* c = Controller::From(tab);
++    if (!c || c->shared_group_id().empty()) {
++      continue;
++    }
++    if (!tab->GetGroup() || !model->IsTabGroupPinned(*tab->GetGroup())) {
++      c->SetGroupMember({}, {}, {});
++    } else if (!shared_members.contains(c->group_member_id())) {
++      removed.push_back(tab->GetHandle());
++    } else if (!present.emplace(c->group_member_id(), tab).second) {
++      removed.push_back(tab->GetHandle());
++    }
++  }
++  int group_start = model->IndexOfFirstNonPinnedTab();
++  for (const auto& value : groups_) {
++    const auto& entry = value.GetDict();
++    const PinList members = PinList::FromPref(*entry.FindList("members"));
++    std::vector<int> join;
++    auto local = FindLocal(state.links, Id(value));
++    if (local && !model->group_model()->ContainsTabGroup(*local)) {
++      state.links.erase(*local);
++      local.reset();
++    }
++    for (const Pin& pin : members) {
++      auto [it, inserted] = present.try_emplace(pin.id, nullptr);
++      if (inserted) {
++        auto* contents =
++            chrome::AddDeferredTab(browser, pin.url, {}, model->count(), false);
++        it->second = Tab::GetFromContents(contents);
++      }
++      Tab* tab = it->second;
++      Controller::From(tab)->SetGroupMember(Id(value), pin.id, pin.url);
++      if (!local || tab->GetGroup() != local) {
++        join.push_back(model->GetIndexOfTab(tab));
++      }
++    }
++    std::ranges::sort(join);
++    if (!local) {
++      if (join.empty()) {
++        continue;
++      }
++      local = model->AddToNewGroup(join);
++      state.links[*local] = Id(value);
++    } else if (!join.empty()) {
++      model->AddToExistingGroup(join, *local, true);
++    }
++    model->SetTabGroupPinned(*local, true);
++    auto* group = model->group_model()->GetTabGroup(*local);
++    const auto& visuals = *group->visual_data();
++    const auto title = base::UTF8ToUTF16(*entry.FindString("title"));
++    auto color =
++        static_cast<tab_groups::TabGroupColorId>(*entry.FindInt("color"));
++    if (visuals.title() != title || visuals.color() != color) {
++      model->ChangeTabGroupVisuals(*local,
++                                   {title, color, visuals.is_collapsed()});
++    }
++    if (static_cast<int>(group->ListTabs().start()) != group_start) {
++      model->MoveGroupTo(*local, group_start);
++    }
++    ApplyMembers(browser, *local, members, present);
++    group_start += members.size();
++  }
++  // A tab can be transferred between shared groups in a single model edit.
++  // Only close it if it still represents a removed member after reconciliation.
++  for (auto handle : removed) {
++    auto* tab = handle.Get();
++    if (!tab || tab->GetBrowserWindowInterface() != browser) {
++      continue;
++    }
++    auto* c = Controller::From(tab);
++    if (c && present.contains(c->group_member_id()) &&
++        present.at(c->group_member_id()) == tab) {
++      continue;
++    }
++    model->CloseWebContentsAt(model->GetIndexOfTab(tab), 0);
++  }
++  state.seen = ReadWindow(browser, state, false);
++  std::erase_if(state.links, [&](const auto& item) {
++    return !model->group_model()->ContainsTabGroup(item.first) ||
++           !model->IsTabGroupPinned(item.first);
++  });
++}
++}  // namespace helium_pins
+--- /dev/null
++++ b/chrome/browser/ui/tabs/shared_pinned_groups.h
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Lune Authors
++// Use of this source code is governed by a BSD-style license.
++
++#ifndef CHROME_BROWSER_UI_TABS_SHARED_PINNED_GROUPS_H_
++#define CHROME_BROWSER_UI_TABS_SHARED_PINNED_GROUPS_H_
++
++#include <map>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/values.h"
++#include "components/tab_groups/tab_group_id.h"
++
++class BrowserWindowInterface;
++class PrefService;
++
++namespace helium_pins {
++
++// Shares the structure of Lune's pinned groups across normal profile windows.
++// Each window retains its local group id, live pages, selection and collapse.
++class SharedPinnedGroups {
++ public:
++  explicit SharedPinnedGroups(PrefService* prefs);
++  ~SharedPinnedGroups();
++
++  void ForgetWindow(BrowserWindowInterface* browser);
++  void Disable();
++  bool Capture(BrowserWindowInterface* browser, bool adopt = false);
++  bool RemoveMember(const std::string& member);
++  void Apply(BrowserWindowInterface* browser);
++  void SetMemberUrl(const std::string& member, const std::string& url);
++
++ private:
++  struct WindowState {
++    std::map<tab_groups::TabGroupId, std::string> links;
++    base::ListValue seen;
++  };
++
++  base::ListValue ReadWindow(BrowserWindowInterface* browser,
++                             WindowState& state,
++                             bool assign_ids);
++  void Save();
++
++  raw_ptr<PrefService> prefs_;
++  base::ListValue groups_;
++  std::map<int, WindowState> windows_;
++};
++
++}  // namespace helium_pins
++
++#endif  // CHROME_BROWSER_UI_TABS_SHARED_PINNED_GROUPS_H_
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -575,7 +575,8 @@
+ 
+   // Pinned URL actions for a single persistent pin. A pin in the active split
+   // is selected together with its partner.
+-  if (helium_pins::IsPersistentPin(context_tab_ptr) &&
++  if ((helium_pins::IsPersistentPin(context_tab_ptr) ||
++       helium_pins::IsSharedGroupMember(context_tab_ptr)) &&
+       std::ranges::all_of(tabs, [context_tab_ptr](tabs::TabHandle handle) {
+         tabs::TabInterface* tab = handle.Get();
+         return tab && (tab == context_tab_ptr ||
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -920,6 +920,7 @@
+ 
+ // A boolean pref set to true if all windows share their pinned tabs, which are
+ // hibernated instead of closed. When false, each window has its own.
++inline constexpr char kLuneSharedPinnedGroups[] = "lune.tabs.shared_pinned_groups";
+ inline constexpr char kHeliumPersistentPins[] =
+     "helium.browser.persistent_pins";
+ #endif  // !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -684,12 +684,12 @@
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreatePinnedStateCommand(session_id, true));
+ 
+-    // Tab extra data is otherwise lost when commands are rebuilt.
+-    for (const auto& [key, value] :
+-         helium_pins::HeliumPinsTabController::GetSessionExtraData(tab)) {
+-      command_storage_manager()->AppendRebuildCommand(
+-          sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+-    }
++  }
++  // Rebuild the identities of both individual pins and pinned-group members.
++  for (const auto& [key, value] :
++       helium_pins::HeliumPinsTabController::GetSessionExtraData(tab)) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+   }
+ 
+   // Record the association between the sessionStorage namespace and the tab.

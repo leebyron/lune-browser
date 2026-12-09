@@ -57,7 +57,7 @@
            ReturnToRegular(data, now);
 --- a/chrome/browser/ui/tabs/tab_strip_model.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_model.cc
-@@ -1278,6 +1278,45 @@
+@@ -1280,6 +1280,45 @@
                        into_group);
  }
  
@@ -103,7 +103,7 @@
  void TabStripModel::MoveGroupTo(const tab_groups::TabGroupId& group,
                                  int to_index) {
    ReentrancyCheck reentrancy_check(&reentrancy_guard_);
-@@ -1962,7 +2001,7 @@
+@@ -1964,7 +2003,7 @@
  
        if (!(add_types & ADD_PINNED) &&
            UsesVerticalTabStrip(delegate())) {
@@ -112,7 +112,7 @@
          prepended_new_tab = true;
        } else if (count() >= 1 && new_tab_next_to_active) {
          if (group_model_ && opener_group && !(add_types & ADD_ACTIVE)) {
-@@ -2367,6 +2406,14 @@
+@@ -2369,6 +2408,14 @@
  
    for (const auto& [immutable_group_id, immutable_group_indices] :
         indices_per_tab_group) {
@@ -127,7 +127,7 @@
      auto group_indices = immutable_group_indices;
      const TabGroup* group = group_model_->GetTabGroup(immutable_group_id);
      CHECK(group);
-@@ -2709,8 +2756,12 @@
+@@ -2711,8 +2758,12 @@
  void TabStripModel::ChangeTabGroupVisuals(
      const tab_groups::TabGroupId& group_id,
      tab_groups::TabGroupVisualData visual_data,
@@ -230,7 +230,7 @@
  
 --- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
-@@ -499,6 +499,19 @@
+@@ -500,6 +500,19 @@
      return nullptr;
    }
    gfx::Rect tab_strip_draggable_bounds = GetTabStripDraggableBounds();
@@ -428,9 +428,9 @@
  #include "chrome/browser/ui/views/tabs/common/tab_view.h"
 +#include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
  #include "chrome/browser/ui/views/tabs/dragging/drag_session_data.h"
+ #include "chrome/browser/ui/views/tabs/dragging/helium_pins_drag_util.h"
  #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
- #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
-@@ -350,9 +351,21 @@
+@@ -351,9 +352,21 @@
    }
  }
  
@@ -451,9 +451,9 @@
 +    }
 +  }
  
-   const TabDragData* source_drag_data =
-       drag_session_data.source_view_drag_data();
-@@ -373,7 +386,10 @@
+   // Tabs are pinned as they enter the pinned tabs, and unpinned as they leave
+   // them.
+@@ -384,7 +397,10 @@
      int source_tab_index =
          tab_strip_model_->GetIndexOfWebContents(source_contents);
      auto group_indexes = group.ListTabs();
@@ -465,7 +465,7 @@
        target_index = group_indexes.start();
      } else if (source_tab_index > static_cast<int>(group_indexes.end())) {
        target_index = group_indexes.end();
-@@ -450,6 +466,16 @@
+@@ -461,6 +477,16 @@
    return !drag_controller_->GetSessionData().dragging_groups.empty();
  }
  
@@ -482,7 +482,7 @@
  std::optional<tab_groups::TabGroupId> TabDragHandler::GetDraggingGroupHeaderId()
      const {
    return drag_controller_ ? drag_controller_->GetSessionData().group_header_id()
-@@ -774,9 +800,22 @@
+@@ -785,9 +811,22 @@
    drag_controller_.reset();
  }
  
@@ -506,7 +506,7 @@
        drag_data.group_header_drag_data_.has_value()) {
      tab_groups::TabGroupId group_id = drag_data.group_header_drag_data_->group;
      const TabGroup* group =
-@@ -807,6 +846,7 @@
+@@ -818,6 +857,7 @@
      auto* tab_strip_view = views::AsViewClass<TabStripView>(
          tab_strip_region_view_->GetTabStripView());
      CHECK(tab_strip_view);
@@ -514,7 +514,7 @@
      for (views::ScrollView* scroll_view :
           {tab_strip_view->pinned_tabs_scroll_view(),
            tab_strip_view->unpinned_tabs_scroll_view()}) {
-@@ -850,12 +890,19 @@
+@@ -861,12 +901,19 @@
  }
  
  void TabDragHandler::DraggedTabsDetached() {
@@ -534,7 +534,7 @@
    expand_on_hover_lock_.reset();
    scroll_synchronizers_.clear();
  
-@@ -979,19 +1026,45 @@
+@@ -990,19 +1037,45 @@
  
  bool TabDragHandler::HandleDraggedTabsIntoPosition(
      const TabCollectionNode& container_node,
@@ -582,7 +582,7 @@
      target_index = GetInsertionIndexForNode(*target, *tab_strip_model_);
    }
  
-@@ -1030,7 +1103,7 @@
+@@ -1041,7 +1114,7 @@
    CHECK(!selected_indices.empty());
    if (are_dragged_tabs_in_target_group &&
        *selected_indices.begin() == static_cast<size_t>(adjusted_target_index)) {
@@ -842,7 +842,7 @@
  }
 --- a/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
-@@ -700,14 +700,20 @@
+@@ -721,14 +721,20 @@
      std::unique_ptr<views::View> container) {
    CHECK(orientation_ == TabStripOrientation::kVertical);
    CHECK(!new_tab_button_container_);
@@ -865,10 +865,10 @@
    return RemoveChildViewT(container);
  }
  
-@@ -777,6 +783,13 @@
- 
- void TabStripView::RemoveScrollViewContents(views::View* view) {
+@@ -809,6 +815,13 @@
    if (views::IsViewClass<UnpinnedTabContainerView>(view)) {
+     CHECK_EQ(view, unpinned_tabs_container_view_);
+     unpinned_leading_edge_paint_scheduled_subscription_ = {};
 +    // Collection nodes are reset before the region removes its New Tab
 +    // placeholder. Keep that separately owned UI alive through teardown.
 +    if (new_tab_button_container_ &&
@@ -881,7 +881,7 @@
      return;
 --- a/chrome/browser/ui/views/tabs/common/tab_strip_view_layout.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_strip_view_layout.cc
-@@ -244,15 +244,7 @@
+@@ -254,15 +254,7 @@
      return layouts;
    }
  
@@ -897,7 +897,7 @@
    int y = 0;
  
    // Determine container preferred heights.
-@@ -264,29 +256,14 @@
+@@ -274,29 +266,14 @@
    const int unpinned_preferred_height =
        unpinned_tabs_scroll_view->GetPreferredSize(size_bounds).height();
  
@@ -933,7 +933,7 @@
    // Place the pinned container.
    int pinned_container_height = pinned_preferred_height;
    if (size_bounds.height().is_bounded()) {
-@@ -314,16 +291,6 @@
+@@ -324,16 +301,6 @@
      y += pinned_gap;
    }
  
@@ -950,7 +950,7 @@
    // Place the unpinned container using the entire available width, we do not
    // inset the x value by `region_horizontal_padding` here because, when the tab
    // strip is collapsed, tab groups need to draw the group colored line in this
-@@ -331,14 +298,9 @@
+@@ -341,14 +308,9 @@
    gfx::Rect unpinned_container_bounds(0, y, size_bounds.width().value(),
                                        unpinned_preferred_height);
    if (size_bounds.height().is_bounded()) {
@@ -970,9 +970,9 @@
                                       unpinned_tabs_scroll_view->GetVisible(),
 --- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
-@@ -10,56 +10,55 @@
- #include <vector>
- 
+@@ -12,56 +12,55 @@
+ #include "base/check_op.h"
+ #include "base/functional/callback.h"
  #include "base/auto_reset.h"
 -#include "chrome/browser/ui/animation/browser_animation_controller.h"
 -#include "chrome/browser/ui/animation/browser_animation_types.h"
@@ -1048,7 +1048,7 @@
  #include "ui/views/controls/scroll_view.h"
  #include "ui/views/layout/layout_types.h"
  #include "ui/views/layout/normalized_geometry.h"
-@@ -326,6 +325,14 @@
+@@ -328,6 +327,14 @@
      auto* state_controller =
          collection_node_->GetController()->GetStateController();
      CHECK(state_controller);
@@ -1063,9 +1063,9 @@
      older_header_ = AddChildView(std::make_unique<OlderTabsHeaderButton>(
          base::BindRepeating(&UnpinnedTabContainerView::ToggleOlderTabs,
                              base::Unretained(this)),
-@@ -364,6 +371,77 @@
- 
- UnpinnedTabContainerView::~UnpinnedTabContainerView() = default;
+@@ -383,6 +390,77 @@
+   }
+ }
  
 +views::View* UnpinnedTabContainerView::SetNewTabButtonContainer(
 +    std::unique_ptr<views::View> view) {
@@ -1141,7 +1141,7 @@
  int UnpinnedTabContainerView::LayoutManager::GetUnconstrainedPreferredWidth()
      const {
    return 0;
-@@ -457,6 +535,25 @@
+@@ -476,6 +554,25 @@
      return std::nullopt;
    }
    const bool is_horizontal = orientation_ == TabStripOrientation::kHorizontal;
@@ -1167,7 +1167,7 @@
  
    for (auto& child_node : collection_node_->children()) {
      auto* view = child_node->view();
-@@ -910,6 +1007,12 @@
+@@ -929,6 +1026,12 @@
  
  DraggedTabsContainer& UnpinnedTabContainerView::GetTabDragTarget(
      const gfx::Point& point_in_screen) {
@@ -1180,7 +1180,7 @@
    if (has_older_tabs_ && older_header_) {
      const auto local =
          views::View::ConvertPointFromScreen(this, point_in_screen);
-@@ -951,7 +1054,16 @@
+@@ -970,7 +1073,16 @@
        continue;
      }
      auto* group_view = views::AsViewClass<TabGroupView>(layout.child_view);
@@ -1200,7 +1200,7 @@
  
 --- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
 +++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
-@@ -74,6 +74,15 @@
+@@ -75,6 +75,15 @@
          const views::View* child) const;
    };
  
@@ -1216,7 +1216,7 @@
    bool IsOlderView(const views::View* view) const;
    bool IsOlderTabView(const views::View* view) const;
    std::vector<views::View*> OlderViewsInDateOrder() const;
-@@ -140,6 +149,9 @@
+@@ -149,6 +158,9 @@
    void UpdateFocusTransitionFade(const BrowserAnimationController& controller);
    void ReleaseFocusTransitionFade();
  
@@ -1336,7 +1336,7 @@
  }
 --- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
 +++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
-@@ -814,8 +814,6 @@
+@@ -815,8 +815,6 @@
        }
      }
  
@@ -1345,7 +1345,7 @@
      TabStripModel* const model = source_context_->GetTabStripModel();
      const bool is_dragging_all_tabs =
          drag_data_.num_dragging_tabs() == model->count();
-@@ -826,7 +824,12 @@
+@@ -827,7 +825,12 @@
          model->GetFocusedGroup().has_value() &&
          drag_data_.group_header_id() == model->GetFocusedGroup();
  
@@ -1359,7 +1359,7 @@
        if (ShouldDragWindowUsingSystemDnD()) {
          return StartSystemDnDSessionIfNecessary(attached_context_,
                                                  point_in_screen);
-@@ -1099,6 +1102,19 @@
+@@ -1100,6 +1103,19 @@
      }
    }
  
@@ -1379,7 +1379,7 @@
    if (target_context != attached_context_) {
      is_dragging_new_browser_ = false;
      did_restore_window_ = false;
-@@ -1530,6 +1546,9 @@
+@@ -1547,6 +1563,9 @@
    // Insert at any valid index in the tabstrip. We'll fix up the insertion
    // index in MoveAttached() later, if we're transitioning to kDraggingTabs;
    // if we're transitioning to kDraggingWindow this is the correct index, 0.
@@ -1389,7 +1389,7 @@
    size_t index = tab_strip_model->IndexOfFirstNonPinnedTab();
    // When focus mode is active, initial insertion of attached dragged unpinned
    // tabs should target the focused group's range to prevent index desync.
-@@ -1579,6 +1598,12 @@
+@@ -1596,6 +1615,12 @@
          group_for_tab = focused_group;
        }
  
@@ -1402,7 +1402,7 @@
        const size_t inserted_index =
            attached_context_->GetTabStripModel()->InsertDetachedTabAt(
                index, std::move(tab->get()->tab), add_types, group_for_tab);
-@@ -1592,6 +1617,10 @@
+@@ -1609,6 +1634,10 @@
                &tab_or_collection);
  
        const bool pinned = detached_tab_collection->get()->pinned_;
@@ -1413,7 +1413,7 @@
  
        if (std::holds_alternative<std::unique_ptr<tabs::TabGroupTabCollection>>(
                detached_tab_collection->get()->collection_)) {
-@@ -2419,7 +2448,8 @@
+@@ -2443,7 +2472,8 @@
              group_id),
          target_index);
      source_context_->GetTabStripModel()->ChangeTabGroupVisuals(
@@ -1423,7 +1423,7 @@
      return;
    }
  
-@@ -2446,6 +2476,9 @@
+@@ -2470,6 +2500,9 @@
      }
    }
  

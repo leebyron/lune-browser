@@ -14,104 +14,76 @@
      "auth_session_request.h",
 --- a/chrome/browser/mac/sparkle_glue.h
 +++ b/chrome/browser/mac/sparkle_glue.h
-@@ -9,6 +9,14 @@
- #ifndef CHROME_BROWSER_MAC_SPARKLE_GLUE_H_
- #define CHROME_BROWSER_MAC_SPARKLE_GLUE_H_
+@@ -8,6 +8,8 @@
+ #include <optional>
+ #include <string>
  
-+#include <optional>
-+#include <string>
-+
 +#include "base/callback_list.h"
-+#include "base/functional/callback.h"
 +
-+class Profile;
-+
- #if defined(__OBJC__)
+ // Sparkle browser updates. UI thread only.
+ namespace helium {
  
- #import <AppKit/AppKit.h>
-@@ -86,6 +94,10 @@
- // Check if current application has an update which is ready to be installed.
- bool ApplicationIsNearlyUpdated();
+@@ -15,6 +17,10 @@
+ // only run while a profile allows updates.
+ void StartSparkleUpdater();
  
-+// UI-sequence notification, also usable before Sparkle is initialized.
++bool ApplicationIsNearlyUpdated();
 +base::CallbackListSubscription RegisterUpdateReadyChanged(
 +    base::RepeatingClosure callback);
 +
- // Replace the underlying profile tied to the updater with another one.
- void SwitchUnderlyingUpdaterProfile(Profile* profile);
+ // Version of a downloaded update that awaits a relaunch.
+ std::optional<std::string> GetSparklePendingUpdateVersion();
  
 --- a/chrome/browser/mac/sparkle_glue.mm
 +++ b/chrome/browser/mac/sparkle_glue.mm
-@@ -12,8 +12,9 @@
- #include "base/command_line.h"
- #include "base/functional/bind.h"
- #include "base/functional/callback_helpers.h"
--#include "base/memory/weak_ptr.h"
- #include "base/logging.h"
-+#include "base/memory/weak_ptr.h"
-+#include "base/no_destructor.h"
- #include "base/sequence_checker.h"
- #include "base/strings/escape.h"
- #include "base/strings/sys_string_conversions.h"
-@@ -33,12 +34,19 @@
- #include "content/public/browser/browser_task_traits.h"
- #include "content/public/browser/browser_thread.h"
- #include "content/public/browser/web_contents.h"
-+#include "third_party/sparkle/Sparkle/SPUHeadlessUserDriver.h"
-+#include "third_party/sparkle/Sparkle/Sparkle.h"
- #include "ui/base/l10n/l10n_util.h"
+@@ -39,6 +39,11 @@
  
--#include "third_party/sparkle/Sparkle/Sparkle.h"
--#include "third_party/sparkle/Sparkle/SPUHeadlessUserDriver.h"
-+namespace {
+ namespace {
+ 
 +base::RepeatingClosureList& UpdateReadyCallbacks() {
 +  static base::NoDestructor<base::RepeatingClosureList> callbacks;
 +  return *callbacks;
 +}
-+}  // namespace
- 
--@interface SparkleDriver : SPUHeadlessUserDriver {}
-+@interface SparkleDriver : SPUHeadlessUserDriver {
-+}
- @end
- 
- // SparkleObserver is a simple notification observer for Sparkle status.
-@@ -107,12 +115,13 @@
-   [self updateStatus:VersionUpdater::UPDATING error_string:nil];
- }
- 
--- (BOOL)updater:(SPUUpdater *)updater
--          shouldPostponeRelaunchForUpdate:(SUAppcastItem *)item
--          untilInvokingBlock:(void (^)(void))installHandler {
-+- (BOOL)updater:(SPUUpdater*)updater
-+    shouldPostponeRelaunchForUpdate:(SUAppcastItem*)item
-+                 untilInvokingBlock:(void (^)(void))installHandler {
-   currentlyDownloadedVersion_ = item.versionString;
--  [self updateStatus:VersionUpdater::NEARLY_UPDATED error_string:nil];
-   self.invocationBlock = installHandler;
-+  [self updateStatus:VersionUpdater::NEARLY_UPDATED error_string:nil];
++
+ const PrefService* GetUpdatePrefs() {
+   ProfileManager* profile_manager = g_browser_process->profile_manager();
+   if (!profile_manager) {
+@@ -411,6 +416,7 @@
+   pending_version_ = version;
+   install_handler_ = install_handler;
+   SetStatus(VersionUpdater::NEARLY_UPDATED);
 +  UpdateReadyCallbacks().Notify();
-   return YES;
  }
  
-@@ -354,12 +363,18 @@
+ void SparkleUpdater::AwaitApproval(NSString* version,
+@@ -471,7 +477,11 @@
+     return false;
+   }
+ 
+-  install_handler_();
++  auto handler = install_handler_;
++  install_handler_ = nil;
++  pending_version_ = nil;
++  UpdateReadyCallbacks().Notify();
++  handler();
+   return true;
+ }
+ 
+@@ -484,6 +494,15 @@
  
  namespace helium {
  
++bool ApplicationIsNearlyUpdated() {
++  return GetSparklePendingUpdateVersion().has_value();
++}
++
 +base::CallbackListSubscription RegisterUpdateReadyChanged(
 +    base::RepeatingClosure callback) {
 +  return UpdateReadyCallbacks().Add(std::move(callback));
 +}
 +
- void RelaunchBrowserUsingSparkle() {
-   SparkleObserver* observer = VersionUpdaterSparkle::sparkle_observer_;
- 
-   // Tell Sparkle to restart if possible.
-   if (observer && observer.invocationBlock) {
-     VersionUpdaterSparkle::sparkle_observer_ = nullptr;
-+    UpdateReadyCallbacks().Notify();
-     observer.invocationBlock();
-   }
+ void StartSparkleUpdater() {
+   SparkleUpdater::Get().Start();
  }
 --- a/chrome/browser/ui/startup/default_browser_prompt/BUILD.gn
 +++ b/chrome/browser/ui/startup/default_browser_prompt/BUILD.gn
@@ -670,7 +642,7 @@
  
    gemini_button_ =
        content_area_view_->AddChildView(std::make_unique<views::View>());
-@@ -328,6 +336,11 @@
+@@ -326,6 +334,11 @@
      return false;
    }
  
@@ -682,7 +654,7 @@
    if (content_area_view_->GetVisible() && header_view_->GetVisible() &&
        IsHitInView(header_view_, point)) {
      gfx::Point point_in_header = point;
-@@ -1016,7 +1029,7 @@
+@@ -1005,7 +1018,7 @@
    view->SetProperty(
        views::kFlexBehaviorKey,
        views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToMinimum,
@@ -691,7 +663,7 @@
    view->SetProperty(views::kMarginsKey,
                      gfx::Insets::TLBR(0, 0, kBottomContainerGap, 0));
  
-@@ -1154,14 +1167,9 @@
+@@ -1125,14 +1138,9 @@
  }
  
  gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
@@ -726,7 +698,7 @@
    LocationBarView* GetLocationBarView() const;
    VerticalTabStripHeaderView* header_view() const { return header_view_; }
  
-@@ -253,6 +255,7 @@
+@@ -255,6 +257,7 @@
    gfx::Insets interior_margin_;
  
    raw_ptr<VerticalTabStripHeaderView> header_view_ = nullptr;
@@ -736,7 +708,7 @@
    raw_ptr<views::ResizeArea> resize_area_ = nullptr;
 --- a/chrome/browser/ui/views/toolbar/BUILD.gn
 +++ b/chrome/browser/ui/views/toolbar/BUILD.gn
-@@ -241,6 +241,7 @@
+@@ -243,6 +243,7 @@
      "//chrome/app/theme:theme_resources_grit",
      "//chrome/app/vector_icons",
      "//chrome/browser:browser_process",
@@ -744,7 +716,7 @@
      "//chrome/browser:chained_back_navigation_tracker",
      "//chrome/browser:flags",
      "//chrome/browser:primitives",
-@@ -319,6 +320,7 @@
+@@ -321,6 +322,7 @@
      "//chrome/browser/ui/views/frame:horizontal_tab_strip_region_view",
      "//chrome/browser/ui/views/frame:toolbar_button_provider",
      "//chrome/browser/ui/views/frame:top_container_view",
@@ -752,7 +724,7 @@
      "//chrome/browser/ui/views/glic",
      "//chrome/browser/ui/views/global_media_controls",
      "//chrome/browser/ui/views/helium:native_frame_materials",
-@@ -402,6 +404,9 @@
+@@ -406,6 +408,9 @@
      deps += [ "//chrome/browser/ui/ai_overlay_dialog" ]
    }
    deps += [ "//chrome/browser/ui/views/extensions:extensions_toolbar_desktop" ]

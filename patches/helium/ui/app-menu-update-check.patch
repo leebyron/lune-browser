@@ -1,6 +1,6 @@
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -11812,6 +11812,9 @@
+@@ -11387,6 +11387,9 @@
  
          <!-- Import progress popup -->
          <if expr="is_macosx">
@@ -12,7 +12,7 @@
            </message>
 --- a/chrome/app/settings_strings.grdp
 +++ b/chrome/app/settings_strings.grdp
-@@ -59,6 +59,14 @@
+@@ -60,6 +60,14 @@
        Learn more about system requirements
      </message>
      <if expr="not is_chromeos">
@@ -40,7 +40,7 @@
  
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
-@@ -1713,6 +1713,10 @@
+@@ -1708,6 +1708,10 @@
      enable = YES;
    } else if (action == @selector(showPreferences:)) {
      enable = canOpenNewBrowser;
@@ -51,7 +51,7 @@
    } else if (action == @selector(orderFrontStandardAboutPanel:)) {
      enable = canOpenNewBrowser;
    } else if (action == @selector(toggleConfirmToQuit:)) {
-@@ -2159,6 +2163,25 @@
+@@ -2155,6 +2159,25 @@
    }
  }
  
@@ -79,89 +79,30 @@
    app_controller_mac::RunInLastProfileSafely(
 --- a/chrome/browser/mac/sparkle_glue.mm
 +++ b/chrome/browser/mac/sparkle_glue.mm
-@@ -61,6 +61,11 @@
- // URL of the Sparkle appcast.xml file
- @property(nonatomic, strong) NSString* currentlyDownloadedVersion;
- 
-+// Reopening About during a check/download must show its current state.
-+@property(nonatomic) VersionUpdater::Status lastStatus;
-+@property(nonatomic) int lastProgress;
-+@property(nonatomic, copy) NSString* lastError;
-+
- @end  // @interface SparkleObserver
- 
- @implementation SparkleObserver {
-@@ -83,6 +88,7 @@
- - (id)initWithProfile:(Profile*)profile {
-   if ((self = [super init])) {
-     DETACH_FROM_SEQUENCE(sequence_checker_);
-+    self.lastStatus = VersionUpdater::CHECKING;
-     [self updateProfile:profile];
-   }
- 
-@@ -192,11 +198,17 @@
- - (void)updateStatus:(VersionUpdater::Status)status
-         error_string:(NSString*)error_string {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-+  self.lastStatus = status;
-+  self.lastProgress = 0;
-+  self.lastError = error_string;
-   status_callbacks_.Notify(status, 0, error_string);
- }
- 
- - (void)updateProgress:(int)progress {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-+  self.lastStatus = VersionUpdater::UPDATING;
-+  self.lastProgress = progress;
-+  self.lastError = nil;
-   status_callbacks_.Notify(VersionUpdater::UPDATING, progress, @"");
- }
- 
-@@ -309,14 +321,13 @@
-       // When updater already has update, don't interrupt it by new check,
-       // instead suggest user to "Relaunch" browser.
-       UpdateStatus(NEARLY_UPDATED, 0, nil);
--    } else {
--      // Set initial status to CHECKING, callback will advance that status as
--      // progress of updates continue.
--      UpdateStatus(CHECKING, 0, nil);
--      // Launch a new update check, even if one was already completed, because
--      // a new update may be available or a new update may have been installed
--      // in the background since the last time the Help page was displayed.
-+    } else if (updater.canCheckForUpdates) {
-+      [observer updateStatus:CHECKING error_string:nil];
-       [updater checkForUpdatesInBackground];
-+    } else {
-+      // Sparkle already owns a check or download. Reuse it, including progress
-+      // and errors, instead of resetting the About page to an empty check.
-+      UpdateStatus(observer.lastStatus, observer.lastProgress, observer.lastError);
-     }
-   } else {
-     // There is no glue, or the application is on a read-only filesystem.
-@@ -387,13 +398,18 @@
+@@ -360,7 +360,9 @@
      return;
    }
+   // Don't wait for the next scheduled check.
+-  [updater_ checkForUpdatesInBackground];
++  if (updater_.canCheckForUpdates) {
++    [updater_ checkForUpdatesInBackground];
++  }
+ }
  
--  if (updater) {
-+  static bool started = false;
-+  if (updater && !started) {
-     NSError* err = nullptr;
-     updater.automaticallyChecksForUpdates = YES;
-     updater.automaticallyDownloadsUpdates = YES;
+ void SparkleUpdater::CheckForUpdates() {
+@@ -371,7 +373,8 @@
+   }
  
-     if ([updater startUpdater:&err]) {
--      [updater checkForUpdatesInBackground];
-+      started = true;
-+      if (updater.canCheckForUpdates) {
-+        [observer updateStatus:VersionUpdater::CHECKING error_string:nil];
-+        [updater checkForUpdatesInBackground];
-+      }
-     } else if (err && observer) {
-       [observer updateStatus:VersionUpdater::FAILED
-                 error_string:[err.localizedDescription copy]];
+   // Don't interrupt a pending update or a running session.
+-  if (install_handler_ || updater_.sessionInProgress) {
++  if (install_handler_ || updater_.sessionInProgress ||
++      !updater_.canCheckForUpdates) {
+     status_callbacks_.Notify(status_, progress_, message_);
+     return;
+   }
 --- a/chrome/browser/resources/settings/about_page/about_page.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page.html.ts
-@@ -41,6 +41,10 @@
+@@ -37,6 +37,10 @@
              .innerHTML="${this.getUpdateStatusMessage_()}">
          </div>
        </div>
@@ -174,7 +115,7 @@
          $i18n{aboutObsoleteSystem}
 --- a/chrome/browser/resources/settings/about_page/about_page.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page.ts
-@@ -234,16 +234,31 @@
+@@ -238,16 +238,31 @@
        this.showUpdateStatus_ = false;
        return;
      }
@@ -216,7 +157,7 @@
  #include "content/public/browser/web_contents.h"
  #include "extensions/browser/extension_prefs.h"
  #include "extensions/common/constants.h"
-@@ -614,9 +615,18 @@
+@@ -615,9 +616,18 @@
    ShowSettingsSubPage(browser, kImportDataSubPage);
  }
  
@@ -265,7 +206,7 @@
                    .tag(-1)
 --- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
 +++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
-@@ -352,6 +352,8 @@
+@@ -360,6 +360,8 @@
         IDS_SETTINGS_ABOUT_PAGE_LEARN_MORE_SYSTEM_REQUIREMENTS},
  #if BUILDFLAG(IS_MAC)
        {"aboutLearnMoreUpdating", IDS_SETTINGS_ABOUT_PAGE_LEARN_MORE_UPDATING},

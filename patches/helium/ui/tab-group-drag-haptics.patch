@@ -41,7 +41,7 @@
        last_tab_drop_destination_->group == group &&
 --- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
-@@ -424,30 +424,96 @@
+@@ -443,30 +443,96 @@
               .IsTabGroupPinnedForLayout(group->GetTabGroup().id());
  }
  
@@ -150,7 +150,7 @@
  }
  
  void UnpinnedTabContainerView::Layout(PassKey) {
-@@ -1015,8 +1081,6 @@
+@@ -1034,8 +1100,6 @@
        drag && drag->is_window_drag_only()) {
      return *this;
    }
@@ -159,7 +159,7 @@
    if (has_older_tabs_ && older_header_) {
      const auto local =
          views::View::ConvertPointFromScreen(this, point_in_screen);
-@@ -1053,6 +1117,7 @@
+@@ -1072,6 +1136,7 @@
            : std::nullopt;
    const views::ProposedLayout& target_layout = layout_manager_->target_layout();
    const bool is_horizontal = orientation_ == TabStripOrientation::kHorizontal;
@@ -167,7 +167,7 @@
    for (const views::ChildLayout& layout : target_layout.child_layouts) {
      if (!layout.visible || IsViewDragging(*layout.child_view)) {
        continue;
-@@ -1061,6 +1126,20 @@
+@@ -1080,6 +1145,20 @@
      if (!group_view) {
        continue;
      }
@@ -188,7 +188,7 @@
      if (group_view->IsCollapsed()) {
        // A collapsed vertical group exposes one incoming-tab slot below its
        // header without revealing its existing members. The slot remains part
-@@ -1071,10 +1150,6 @@
+@@ -1090,10 +1169,6 @@
        continue;
      }
  
@@ -304,7 +304,7 @@
  #endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_UNPINNED_TAB_CONTAINER_VIEW_VERTICAL_LAYOUT_H_
 --- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
 +++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
-@@ -1893,8 +1893,8 @@
+@@ -1912,8 +1912,8 @@
    const BrowserView* source_browser = GetBrowserViewForContext(attached_context_);
    const bool play_tear_off_haptic =
        event_source_ == ui::mojom::DragEventSource::kMouse &&
@@ -502,7 +502,7 @@
  
 --- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
-@@ -352,26 +352,17 @@
+@@ -353,29 +353,22 @@
    }
  }
  
@@ -515,8 +515,11 @@
 +    return;
 +  }
    const auto& drag_session_data = drag_controller_->GetSessionData();
-   if (node.type() == TabCollectionNode::Type::PINNED ||
-       node.type() == TabCollectionNode::Type::UNPINNED) {
+-  if (node.type() == TabCollectionNode::Type::PINNED ||
+-      node.type() == TabCollectionNode::Type::UNPINNED) {
++  if (node.orientation() == TabStripOrientation::kVertical &&
++      (node.type() == TabCollectionNode::Type::PINNED ||
++       node.type() == TabCollectionNode::Type::UNPINNED)) {
      SetDraggedTabPinned(node.type() == TabCollectionNode::Type::PINNED);
    }
 -  if (node.type() == TabCollectionNode::Type::UNPINNED) {
@@ -531,10 +534,15 @@
 -    }
 -  }
 -
-   const TabDragData* source_drag_data =
-       drag_session_data.source_view_drag_data();
-   const content::WebContents* source_contents = source_drag_data->contents;
-@@ -388,8 +379,18 @@
+   // Tabs are pinned as they enter the pinned tabs, and unpinned as they leave
+   // them.
+-  if (!IsDraggingGroups() &&
++  if (node.orientation() == TabStripOrientation::kHorizontal &&
++      !IsDraggingGroups() &&
+       (node.type() == TabCollectionNode::Type::PINNED ||
+        node.type() == TabCollectionNode::Type::UNPINNED)) {
+     helium_pins::SetDraggedTabsPinned(
+@@ -399,8 +392,18 @@
      // in the group.
      const auto& group = TabGroupDataFromNode(node);
      target_group_id = group.id();
@@ -554,7 +562,7 @@
      auto group_indexes = group.ListTabs();
      if (node.orientation() == TabStripOrientation::kVertical &&
          group.visual_data()->is_collapsed()) {
-@@ -1154,6 +1155,12 @@
+@@ -1165,6 +1168,12 @@
      if (tab_strip_model_->GetFocusedGroup() == dragged_group) {
        return false;
      }
@@ -581,7 +589,7 @@
    // Checks the model after a valid sidebar drag update. The initial source
 --- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
 +++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
-@@ -77,10 +77,14 @@
+@@ -78,10 +78,14 @@
    views::View* SetNewTabButtonContainer(std::unique_ptr<views::View> view);
    std::unique_ptr<views::View> RemoveNewTabButtonContainer();
    bool IsPinnedGroupView(const views::View* view) const;
@@ -599,7 +607,7 @@
    void Layout(PassKey) override;
  
    bool IsOlderView(const views::View* view) const;
-@@ -159,7 +163,6 @@
+@@ -168,7 +172,6 @@
    raw_ptr<views::View> new_tab_button_container_ = nullptr;
    raw_ptr<views::View> pinned_groups_separator_ = nullptr;
    std::map<const views::View*, raw_ptr<views::View>> expanded_group_separators_;
@@ -609,7 +617,7 @@
    raw_ptr<views::LabelButton> older_header_ = nullptr;
 --- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
-@@ -521,15 +521,11 @@
+@@ -522,15 +522,11 @@
    // it.
    if (orientation_ == TabStripOrientation::kVertical &&
        drag_handler_->CanChangeDraggedTabPinnedState()) {
@@ -632,7 +640,7 @@
      return &GetUnpinnedTabsContainer()->GetTabDragTarget(point_in_screen);
 --- a/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
-@@ -622,6 +622,32 @@
+@@ -643,6 +643,32 @@
    return unpinned_tabs_container_view_;
  }
  
@@ -667,7 +675,7 @@
  }
 --- a/chrome/browser/ui/views/tabs/common/tab_strip_view.h
 +++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.h
-@@ -50,6 +50,8 @@
+@@ -53,6 +53,8 @@
  
    PinnedTabContainerView* GetPinnedTabsContainer() const;
    UnpinnedTabContainerView* GetUnpinnedTabsContainer() const;

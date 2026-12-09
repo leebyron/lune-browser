@@ -4,60 +4,66 @@
      return re.match(r'^[0-9a-zA-Z-.]+$', bundle_identifier) is not None
  
  
--def _AddSparkleKeys(plist, ed_key, auto_checks, check_interval):
+-_SPARKLE_KEYS = ('SUPublicEDKey', 'SUEnableAutomaticChecks',
++_SPARKLE_KEYS = ('SUPublicEDKey', 'SUFeedURL', 'SUEnableAutomaticChecks',
+                  'SUAutomaticallyUpdate', 'SUScheduledCheckInterval',
+-                 'SUVerifyUpdateBeforeExtraction')
++                 'SUVerifyUpdateBeforeExtraction', 'SUShowReleaseNotes')
+ 
+ 
+-def _AddSparkleKeys(plist, ed_key, check_interval):
+-    plist['SUPublicEDKey'] = ed_key
+-    plist['SUEnableAutomaticChecks'] = True
+-    plist['SUAutomaticallyUpdate'] = True
+-    plist['SUScheduledCheckInterval'] = check_interval
+-    plist['SUVerifyUpdateBeforeExtraction'] = True
 +def _AddSparkleKeys(plist, ed_key, auto_checks, check_interval, feed_url):
-   plist['SUPublicEDKey'] = ed_key
--  plist['SUEnableAutomaticChecks'] = 'YES' if auto_checks else 'NO'
++  plist['SUPublicEDKey'] = ed_key
 +  plist['SUFeedURL'] = feed_url
 +  plist['SUEnableAutomaticChecks'] = bool(auto_checks)
-   plist['SUScheduledCheckInterval'] = check_interval
--  plist['SUVerifyUpdateBeforeExtraction'] = 'YES'
--  plist['SUShowReleaseNotes'] = 'NO'
++  plist['SUScheduledCheckInterval'] = check_interval
 +  plist['SUVerifyUpdateBeforeExtraction'] = True
 +  plist['SUShowReleaseNotes'] = False
  
  
  def _RemoveSparkleKeys(plist):
-   """Removes any set Sparkle keys."""
--  _RemoveKeys(plist, 'SUPublicEDKey', 'SUEnableAutomaticChecks',
-+  _RemoveKeys(plist, 'SUPublicEDKey', 'SUFeedURL', 'SUEnableAutomaticChecks',
-               'SUScheduledCheckInterval', 'SUVerifyUpdateBeforeExtraction',
-               'SUShowReleaseNotes')
- 
-@@ -381,6 +382,8 @@
-         default=False,
-         help='Enable Sparkle [1 or 0]'
+@@ -384,6 +385,10 @@
+         default=0,
+         help='Enable Sparkle [1 or 0]',
      )
-+    parser.add_option('--sparkle_feed_url', type='string', default='',
++    parser.add_option('--sparkle_feed_url', default='',
 +                      help='Lune HTTPS appcast URL')
-     parser.add_option('--sparkle_ed_key',
++    parser.add_option('--sparkle_automatic_checks', type='int', default=0,
++                      help='Enable automatic update checks [1 or 0]')
+     parser.add_option(
+         '--sparkle_ed_key',
          dest='sparkle_ed_key',
-         action='store',
-@@ -582,6 +585,9 @@
+@@ -576,8 +581,18 @@
  
      # Add Sparkle parameters if configured to do so.
      if options.use_sparkle:
-+      if not options.sparkle_feed_url.startswith("https://"):
-+        print("Sparkle requires an HTTPS appcast URL.", file=sys.stderr)
-+        return 1
-       if not options.sparkle_ed_key:
-         print('Sparkle updates require an EdDSA key.', file=sys.stderr)
-         return 1
-@@ -590,7 +596,7 @@
-         return 1
-       _AddSparkleKeys(plist, options.sparkle_ed_key,
-                       options.sparkle_automatic_checks,
--                      options.sparkle_check_interval)
-+                      options.sparkle_check_interval, options.sparkle_feed_url)
++        if not options.sparkle_feed_url.startswith("https://"):
++          print("Sparkle requires an HTTPS appcast URL.", file=sys.stderr)
++          return 1
++        if not options.sparkle_ed_key:
++          print('Sparkle updates require an EdDSA key.', file=sys.stderr)
++          return 1
++        if options.sparkle_check_interval < 3600:
++          print('Sparkle update check interval must be at least 1 hour (3600).', file=sys.stderr)
++          return 1
+         _AddSparkleKeys(plist, options.sparkle_ed_key,
+-                        options.sparkle_check_interval)
++                        options.sparkle_automatic_checks,
++                        options.sparkle_check_interval, options.sparkle_feed_url)
      else:
-       _RemoveSparkleKeys(plist)
+         _RemoveSparkleKeys(plist)
  
 --- a/chrome/BUILD.gn
 +++ b/chrome/BUILD.gn
-@@ -541,10 +541,12 @@
- 
-     if (enable_sparkle) {
-       assert(sparkle_ed_key != "")
+@@ -504,12 +504,17 @@
+       assert(sparkle_ed_key != "", "Sparkle updates need sparkle_ed_key")
+       assert(sparkle_check_interval >= 3600,
+              "sparkle_check_interval must be at least 3600 seconds")
 +      assert(sparkle_feed_url != "")
  
        args += [
@@ -66,19 +72,27 @@
 +        "--sparkle_feed_url=$sparkle_feed_url",
          "--sparkle_check_interval=$sparkle_check_interval",
        ]
++      if (sparkle_automatic_checks) {
++        args += [ "--sparkle_automatic_checks=1" ]
++      }
+     }
+   }
  
 --- a/chrome/updater/sparkle.gni
 +++ b/chrome/updater/sparkle.gni
-@@ -9,6 +9,9 @@
-   # SUPublicEDKey: EdDSA key used for signing Sparkle updates.
+@@ -9,6 +9,12 @@
+   # EdDSA public key that updates are signed with.
    sparkle_ed_key = ""
  
 +  # Lune-owned architecture-specific appcast, embedded in the app bundle.
 +  sparkle_feed_url = ""
 +
-   # SUEnableAutomaticChecks: enable automatic checking of updates
-   sparkle_automatic_checks = false
- 
++  # SUEnableAutomaticChecks: enable automatic checking of updates
++  sparkle_automatic_checks = false
++
+   # Seconds between update checks (at least 3600).
+   sparkle_check_interval = 3600
+ }
 --- a/components/helium_services/helium_services_helpers.cc
 +++ b/components/helium_services/helium_services_helpers.cc
 @@ -28,7 +28,7 @@

@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/views/tabs/common/tab_view.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
-@@ -1358,7 +1358,7 @@ void TabView::UpdateColors() {
+@@ -1421,7 +1421,7 @@
    title_->SetEnabledColor(colors.foreground_color);
    icon_->SetNativeIconColor(colors.foreground_color);
    close_button_->SetColors(colors);
@@ -11,7 +11,7 @@
  
 --- a/chrome/browser/ui/views/tabs/common/tab_view_horizontal_layout.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_view_horizontal_layout.cc
-@@ -141,9 +141,12 @@ views::ProposedLayout TabViewHorizontalL
+@@ -137,9 +137,12 @@
    const int after_title_padding =
        GetLayoutConstant(LayoutConstant::kTabAfterTitlePadding);
  
@@ -25,7 +25,7 @@
      // The visible size is the button's hover shape size. The actual size
      // includes the border insets for the button.
      const int close_button_visible_size =
-@@ -179,7 +182,11 @@ views::ProposedLayout TabViewHorizontalL
+@@ -175,7 +178,11 @@
                                       showing_close_button, close_button_bounds);
  
    gfx::Rect alert_indicator_bounds;
@@ -35,22 +35,28 @@
 +    alert_indicator_bounds.ClampToCenteredSize(
 +        TabView().alert_indicator_->GetPreferredSize());
 +  } else if (showing_alert_indicator) {
-     int right = contents_rect.right();
-     if (showing_close_button) {
-       right = close_x;
-@@ -221,9 +228,9 @@ views::ProposedLayout TabViewHorizontalL
+     int alert_left = start;
+     if (showing_icon) {
+       alert_left = favicon_bounds.right() + kIndicatorPadding;
+@@ -200,7 +207,7 @@
+   gfx::Rect title_bounds;
+   if (show_title) {
+     int title_left = start;
+-    if (showing_alert_indicator) {
++    if (showing_alert_indicator && !indicator_in_close_slot) {
+       title_left = alert_indicator_bounds.right() + kIndicatorPadding;
+     } else if (showing_icon) {
+       // When computing the spacing from the favicon, don't count the actual
+@@ -214,7 +221,7 @@
        title_left = std::max(title_left, after_favicon);
      }
      int title_right = contents_rect.right();
--    if (showing_alert_indicator) {
-+    if (showing_alert_indicator && !indicator_in_close_slot) {
-       title_right = alert_indicator_bounds.x() - after_title_padding;
--    } else if (showing_close_button) {
-+    } else if (showing_close_button || indicator_in_close_slot) {
+-    if (showing_close_button) {
++    if (showing_close_button || indicator_in_close_slot) {
        // Allow the title to overlay the close button's empty border padding.
-       title_right = close_x;
+       title_right = close_x - after_title_padding;
      }
-@@ -317,6 +324,19 @@ TabViewHorizontalLayout::CalculateChildV
+@@ -314,6 +321,19 @@
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -72,7 +78,7 @@
          declutter_eligible &&
 --- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
 +++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
-@@ -77,15 +77,24 @@ views::ProposedLayout TabViewVerticalLay
+@@ -77,15 +77,24 @@
                             !TabView().IsInExpandOnHover(width) &&
                             !TabView().IsPinDragAnimating();
  
@@ -98,7 +104,7 @@
        gfx::Rect child_bounds =
            GetChildBounds(bounds_remaining, child, is_centered);
        if (child.view == TabView().icon_ && TabView().IsPinDragAnimating()) {
-@@ -98,6 +107,13 @@ views::ProposedLayout TabViewVerticalLay
+@@ -98,6 +107,13 @@
        }
        layouts.child_layouts.emplace_back(child.view.get(), is_child_visible,
                                           child_bounds);
@@ -114,7 +120,7 @@
          bounds_remaining.Inset(
 --- a/chrome/browser/ui/views/tabs/tab.cc
 +++ b/chrome/browser/ui/views/tabs/tab.cc
-@@ -543,8 +543,12 @@ void Tab::Layout(PassKey) {
+@@ -540,8 +540,12 @@
    const int after_title_padding =
        GetLayoutConstant(LayoutConstant::kTabAfterTitlePadding);
  
@@ -128,7 +134,7 @@
      // The visible size is the button's hover shape size. The actual size
      // includes the border insets for the button.
      const int close_button_visible_size =
-@@ -579,7 +583,11 @@ void Tab::Layout(PassKey) {
+@@ -576,7 +580,11 @@
    close_button_->SetVisible(showing_close_button_);
  
    int alert_indicator_right = contents_rect.right();
@@ -141,7 +147,7 @@
      int alert_left = start;
      if (showing_icon_) {
        alert_left = favicon_bounds.right() + kIndicatorPadding;
-@@ -611,7 +619,7 @@ void Tab::Layout(PassKey) {
+@@ -608,7 +616,7 @@
  
    if (show_title) {
      int title_left = start;
@@ -150,7 +156,7 @@
        title_left = alert_indicator_right + kIndicatorPadding;
      } else if (showing_icon_) {
        // When computing the spacing from the favicon, don't count the actual
-@@ -624,7 +632,7 @@ void Tab::Layout(PassKey) {
+@@ -621,7 +629,7 @@
        title_left = std::max(title_left, after_favicon);
      }
      int title_right = contents_rect.right();
@@ -159,7 +165,7 @@
        // Allow the title to overlay the close button's empty border padding.
        title_right = close_x - after_title_padding;
      }
-@@ -1085,7 +1093,6 @@ void Tab::ActiveStateChanged() {
+@@ -1078,7 +1086,6 @@
    UpdateTabIconAttention();
    UpdateForegroundColors();
    icon_->SetActiveState(IsActive());
@@ -167,7 +173,7 @@
    alert_indicator_button_->UpdateEnabledForMuteToggle();
    DeprecatedLayoutImmediately();
  }
-@@ -1388,6 +1395,17 @@ void Tab::UpdateIconVisibility() {
+@@ -1380,6 +1387,17 @@
    const bool should_show_close_button = !base::CommandLine::ForCurrentProcess()->HasSwitch("hide-tab-close-buttons");
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -185,7 +191,7 @@
    if (IsActive()) {
      const bool active_tab_declutter_eligible =
          declutter_eligible &&
-@@ -1519,7 +1537,8 @@ void Tab::UpdateForegroundColors() {
+@@ -1511,7 +1529,8 @@
    title_->SetEnabledColor(colors.foreground_color);
    icon_->SetNativeIconColor(colors.foreground_color);
    close_button_->SetColors(colors);
@@ -205,7 +211,7 @@
  #include "chrome/browser/ui/views/tabs/tab.h"
  #include "chrome/browser/ui/views/tabs/tab_slot_controller.h"
  #include "chrome/common/chrome_features.h"
-@@ -106,6 +107,18 @@ ui::ImageModel GetTabAlertIndicatorImage
+@@ -106,6 +107,18 @@
    return tabs::GetAlertImageModel(pressed_alert_state, button_color);
  }
  
@@ -224,7 +230,7 @@
  }  // namespace
  
  class AlertIndicatorButton::FadeAnimationDelegate
-@@ -268,8 +281,19 @@ void AlertIndicatorButton::UpdateEnabled
+@@ -270,8 +283,19 @@
    SetEnabled(enable);
  }
  
@@ -246,7 +252,7 @@
        alert_state_ == tabs::TabAlert::kAudioMuting) {
      UpdateIconForAlertState(alert_state_.value());
    }
-@@ -482,6 +506,15 @@ AlertIndicatorButton::CreateTabAlertIndi
+@@ -484,6 +508,15 @@
  }
  
  void AlertIndicatorButton::UpdateIconForAlertState(tabs::TabAlert state) {
@@ -264,7 +270,7 @@
            ? tabs::GetAlertIndicatorColor(state, delegate_->IsApparentlyActive(),
 --- a/chrome/browser/ui/views/tabs/tab/alert_indicator_button.h
 +++ b/chrome/browser/ui/views/tabs/tab/alert_indicator_button.h
-@@ -84,7 +84,9 @@ class AlertIndicatorButton : public view
+@@ -84,7 +84,9 @@
  
    // Called when the parent tab's button color changes.  Determines whether
    // ResetImages() needs to be called.
@@ -275,7 +281,7 @@
  
    // Sets visibility of animation around alert indicator icon.
    void UpdateAlertIndicatorAnimation();
-@@ -152,6 +154,7 @@ class AlertIndicatorButton : public view
+@@ -153,6 +155,7 @@
    const raw_ptr<Delegate> delegate_;
  
    std::optional<tabs::TabAlert> alert_state_;
