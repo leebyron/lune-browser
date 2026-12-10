@@ -417,7 +417,7 @@
            ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
                                               ? kSplitSceneIcon
                                               : kSplitSceneOldIcon,
-@@ -431,6 +471,41 @@
+@@ -431,6 +471,40 @@
      SetElementIdentifierAt(GetItemCount() - 1, kArrangeSplitTabsMenuItem);
    }
  
@@ -432,11 +432,6 @@
 +                                              : kOpenInNewOldIcon,
 +            ui::kColorMenuIcon, ui::SimpleMenuModel::kDefaultIconSize));
 +  }
-+
-+  AddSeparator(ui::NORMAL_SEPARATOR);
-+  AddItemWithStringId(TabStripModel::CommandCopyURL,
-+                      num_tabs == 1 ? IDS_TAB_CXMENU_COPY_URL
-+                                    : IDS_TAB_CXMENU_COPY_URLS);
 +
 +  if (ExistingWindowSubMenuModel::ShouldShowSubmenu(tab_strip_->profile())) {
 +    // Create submenu with existing windows
@@ -456,10 +451,14 @@
 +    }
 +  }
 +
++  AddItemWithStringId(TabStripModel::CommandCopyURL,
++                      num_tabs == 1 ? IDS_TAB_CXMENU_COPY_URL
++                                    : IDS_TAB_CXMENU_COPY_URLS);
++
    if (tab_strip_->SupportsTabGroups() &&
        base::FeatureList::IsEnabled(features::kTabGroupsFocusing) &&
        std::ranges::none_of(tabs, [](tabs::TabHandle tab) {
-@@ -481,89 +556,6 @@
+@@ -481,89 +555,6 @@
      }
    }
  
@@ -551,10 +550,33 @@
    AddItemWithStringId(
 --- a/chrome/browser/ui/tabs/tab_menu_model_browsertest.cc
 +++ b/chrome/browser/ui/tabs/tab_menu_model_browsertest.cc
-@@ -135,6 +135,71 @@
-           .has_value());
- }
+@@ -129,10 +129,88 @@
+   TabMenuModel model(&delegate_, TabMenuModelDelegate::From(browser()),
+                      browser()->tab_strip_model(), 0);
  
+-  // Verify that CommandMoveTabsToNewWindow is in the menu.
+-  EXPECT_TRUE(
+-      model.GetIndexOfCommandId(TabStripModel::CommandMoveTabsToNewWindow)
+-          .has_value());
++  const auto move = model.GetIndexOfCommandId(
++      TabStripModel::CommandMoveTabsToNewWindow);
++  ASSERT_TRUE(move);
++  EXPECT_FALSE(
++      model.GetIndexOfCommandId(TabStripModel::CommandMoveToExistingWindow));
++  EXPECT_EQ(model.GetCommandIdAt(*move + 1), TabStripModel::CommandCopyURL);
++
++  ASSERT_TRUE(CreateBrowser(profile()));
++  TabMenuModel two_windows(&delegate_, TabMenuModelDelegate::From(browser()),
++                           browser()->tab_strip_model(), 0);
++  const auto new_window = two_windows.GetIndexOfCommandId(
++      TabStripModel::CommandMoveTabsToNewWindow);
++  ASSERT_TRUE(new_window);
++  EXPECT_EQ(two_windows.GetCommandIdAt(*new_window + 1),
++            TabStripModel::CommandMoveToExistingWindow);
++  EXPECT_EQ(two_windows.GetCommandIdAt(*new_window + 2),
++            TabStripModel::CommandCopyURL);
++}
++
 +IN_PROC_BROWSER_TEST_F(TabMenuModelBrowserTest, GroupSelectedTabsMenuOrder) {
 +  chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
 +  chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
@@ -586,7 +608,7 @@
 +                                           2));
 +    EXPECT_EQ(menu.GetCommandIdAt(index++),
 +              TabStripModel::CommandMoveTabsToNewWindow);
-+    EXPECT_EQ(menu.GetTypeAt(index), ui::MenuModel::TYPE_SEPARATOR);
++    EXPECT_EQ(menu.GetCommandIdAt(index), TabStripModel::CommandCopyURL);
 +  };
 +  check_order(false);
 +  const auto other_group = strip->AddToNewGroup({3});
@@ -618,12 +640,10 @@
 +  EXPECT_FALSE(
 +      menu.GetIndexOfCommandId(TabStripModel::CommandAddToExistingGroup));
 +  EXPECT_EQ(menu.GetCommandIdAt(1), TabStripModel::CommandRemoveFromGroup);
-+}
-+
+ }
+ 
  IN_PROC_BROWSER_TEST_F(TabMenuModelBrowserTest, AddToExistingGroupSubmenu) {
-   chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
-   chrome::NewTab(browser(), NewTabTypes::kNoUserAction);
-@@ -155,17 +220,14 @@
+@@ -155,17 +233,14 @@
            .value();
    ui::MenuModel* submenu = menu.GetSubmenuModelAt(submenu_index);
  
@@ -649,7 +669,7 @@
  }
  
  IN_PROC_BROWSER_TEST_F(TabMenuModelBrowserTest,
-@@ -189,14 +251,10 @@
+@@ -189,14 +264,10 @@
            .value();
    ui::MenuModel* submenu = menu.GetSubmenuModelAt(submenu_index);
  
@@ -666,7 +686,7 @@
              ExistingBaseSubMenuModel::kMinExistingTabGroupCommandId + 2);
  }
  
-@@ -221,13 +279,13 @@
+@@ -221,13 +292,13 @@
            .value();
    ui::MenuModel* submenu = menu.GetSubmenuModelAt(submenu_index);
  
