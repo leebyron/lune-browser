@@ -1,0 +1,230 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -460,11 +460,8 @@
+         Open a floating command bar with Cmd+T / Cmd+L instead, anywhere including settings pages
+       </message>
+     </if>
+-    <message name="IDS_SETTINGS_LINK_PEEK" desc="Label for the toggle that enables the native link peek preview.">
+-      Link peek
+-    </message>
+     <message name="IDS_SETTINGS_HOVER_LINK_PEEK" desc="Name of the switch for link previews on hover.">
+-      Link Peek on hover
++      Preview links on hover
+     </message>
+     <message name="IDS_SETTINGS_HOVER_LINK_PEEK_SIZE" desc="Setting for the size of the Link Peek popover.">
+       Preview size
+@@ -473,10 +470,7 @@
+       Page scale
+     </message>
+     <message name="IDS_SETTINGS_HOVER_LINK_PEEK_DESCRIPTION" desc="Description of how to preview a link on hover.">
+-      Pause over a link that opens in a new tab, or hold Shift while hovering over a link.
+-    </message>
+-    <message name="IDS_SETTINGS_LINK_PEEK_DESCRIPTION" desc="Description for the link peek toggle in appearance settings.">
+-      Preview Shift+click and force-new-tab links in a floating window instead of opening them right away
++      Hover over links that open in a new tab. Hold Shift for other links.
+     </message>
+     <message name="IDS_SETTINGS_BROWSER_ZEN_MODE" desc="Label for the toggle that enables zen mode, hiding browser chrome until hover.">
+       Frameless mode
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -361,8 +361,6 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumCommandBarEnabled] =
+       settings_api::PrefType::kBoolean;
+-  (*s_allowlist)[::prefs::kHeliumLinkPeekEnabled] =
+-      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumHoverLinkPeekEnabled] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumHoverLinkPeekSize] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -128,11 +128,6 @@ export function getHtml(this: SettingsAp
+         sub-label="$i18n{commandBarEnabledDescription}">
+     </settings-toggle-button>
+     <settings-toggle-button class="hr"
+-        pref-key="helium.link_peek.enabled"
+-        label="$i18n{linkPeekEnabled}"
+-        sub-label="$i18n{linkPeekEnabledDescription}">
+-    </settings-toggle-button>
+-    <settings-toggle-button class="hr"
+         pref-key="helium.link_peek.hover_enabled"
+         label="$i18n{hoverLinkPeekEnabled}"
+         sub-label="$i18n{hoverLinkPeekEnabledDescription}">
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -210,10 +210,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterDictionaryPref(prefs::kHeliumCommandBarBangUsage);
+   registry->RegisterDictionaryPref(prefs::kHeliumCommandBarCommandUsage);
+ 
+-  // Native link peek (Settings > Appearance > Link peek), off by default.
+-  // With it on, new-tab clicks open a floating preview instead of navigating.
+-  registry->RegisterBooleanPref(prefs::kHeliumLinkPeekEnabled, false);
+-  registry->RegisterBooleanPref(prefs::kHeliumHoverLinkPeekEnabled, false);
++  registry->RegisterBooleanPref(prefs::kHeliumHoverLinkPeekEnabled, true);
+   registry->RegisterIntegerPref(prefs::kHeliumHoverLinkPeekSize, 50);
+   registry->RegisterIntegerPref(prefs::kHeliumHoverLinkPeekScale, 50);
+ 
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -38,8 +38,6 @@
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+-#include "chrome/browser/ui/helium/helium_link_peek_controller.h"
+-#include "chrome/browser/ui/helium/helium_link_peek_modifiers.h"
+ #include "chrome/browser/ui/browser_window/public/desktop_browser_window_capabilities.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+@@ -612,20 +610,6 @@ content::WebContents* BrowserWebContents
+   CHECK(params.Valid(), base::NotFatalUntil::M162);
+ #endif
+ 
+-  // Native link peek: intercept new-tab clicks before any tab opens.
+-  if (HeliumLinkPeekController* peek =
+-          HeliumLinkPeekController::From(&*browser_)) {
+-    const bool is_link_click =
+-        ui::PageTransitionCoreTypeIs(params.transition,
+-                                    ui::PAGE_TRANSITION_LINK) &&
+-        params.is_renderer_initiated && params.user_gesture &&
+-        !params.started_from_context_menu;
+-    if (is_link_click &&
+-        peek->MaybePeek(source, params, helium::LinkPeekModifierHeld())) {
+-      return nullptr;
+-    }
+-  }
+-
+   if ((browser_->GetType() == BrowserWindowInterface::Type::TYPE_DEVTOOLS)) {
+     DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(source);
+     CHECK(window, base::NotFatalUntil::M162);
+@@ -757,22 +741,6 @@ content::WebContents* BrowserWebContents
+     }
+   }
+ 
+-  // Native link peek: featureless popups become previews instead of windows.
+-  if (HeliumLinkPeekController* peek =
+-          HeliumLinkPeekController::From(&*browser_)) {
+-    const bool has_window_features =
+-        window_features.has_x || window_features.has_y ||
+-        window_features.has_width || window_features.has_height;
+-    if (!window_features.is_split &&
+-        peek->MaybePeekPopup(source, target_url, has_window_features,
+-                             user_gesture, helium::LinkPeekModifierHeld())) {
+-      if (was_blocked) {
+-        *was_blocked = false;
+-      }
+-      return nullptr;
+-    }
+-  }
+-
+   FullscreenController* fullscreen_controller =
+       exclusive_access_manager_->fullscreen_controller();
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.cc
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.cc
+@@ -184,44 +184,6 @@ HeliumLinkPeekController::~HeliumLinkPee
+   }
+ }
+ 
+-bool HeliumLinkPeekController::MaybePeek(
+-    content::WebContents* source,
+-    const content::OpenURLParams& params,
+-    bool modifier_held) {
+-  if (IsShowing() || modifier_held) {
+-    return false;
+-  }
+-  if (params.disposition != WindowOpenDisposition::kNewForegroundTab &&
+-      params.disposition != WindowOpenDisposition::kNewWindow) {
+-    return false;
+-  }
+-  if (!browser_->GetProfile()->GetPrefs()->GetBoolean(
+-          prefs::kHeliumLinkPeekEnabled)) {
+-    return false;
+-  }
+-  return IsPreviewableLink(params.url) && Show(source, params.url, &params, false, nullptr);
+-}
+-
+-bool HeliumLinkPeekController::MaybePeekPopup(content::WebContents* source,
+-                                              const GURL& target_url,
+-                                              bool has_window_features,
+-                                              bool user_gesture,
+-                                              bool modifier_held) {
+-  if (IsShowing() || modifier_held || !user_gesture || has_window_features) {
+-    return false;
+-  }
+-  if (!browser_->GetProfile()->GetPrefs()->GetBoolean(
+-          prefs::kHeliumLinkPeekEnabled)) {
+-    return false;
+-  }
+-  if (!IsPreviewableLink(target_url)) {
+-    return false;
+-  }
+-  // The renderer's own WebContents is discarded; the preview loads the target
+-  // directly so open/split adopt the finished page with no reload.
+-  return Show(source, target_url, nullptr, false, nullptr);
+-}
+-
+ bool HeliumLinkPeekController::HoverEnabled() const {
+   return browser_->GetProfile()->GetPrefs()->GetBoolean(
+       prefs::kHeliumHoverLinkPeekEnabled);
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.h
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.h
+@@ -83,8 +83,7 @@ class PreviewBlocker : public content::W
+   bool hover_preview_ = false;
+ };
+ 
+-// Native link peek: intercepting new-tab clicks and window.open() popups shows
+-// a floating preview of the target page instead of navigating immediately.
++// Hovering over an eligible link shows a floating preview.
+ // Opening from the preview adopts the already-loaded WebContents (no reload),
+ // and splitting inserts it into a real Helium split view. This replaces the
+ // DiaPeek extension's content-script + iframe approach, which cannot run on
+@@ -102,24 +101,6 @@ class HeliumLinkPeekController : public
+       delete;
+   ~HeliumLinkPeekController() override;
+ 
+-  // Interception entry points, called from BrowserWebContentsDelegate.
+-  // Returns true when the navigation was consumed by a peek preview.
+-  // |modifier_held| is true when Cmd/Ctrl/Alt is down: those clicks keep
+-  // their native behavior (instant tab, context menu, native split).
+-  // Middle-click (background tab) also keeps its native behavior; peek
+-  // triggers on Shift+click and links that force a new foreground tab.
+-  // The full OpenURLParams are forwarded so the preview navigation is
+-  // built from the same record a real new tab would use (initiator,
+-  // referrer, gesture) rather than a hand-rolled URL load.
+-  bool MaybePeek(content::WebContents* source,
+-                 const content::OpenURLParams& params,
+-                 bool modifier_held);
+-  bool MaybePeekPopup(content::WebContents* source,
+-                      const GURL& target_url,
+-                      bool has_window_features,
+-                      bool user_gesture,
+-                      bool modifier_held);
+-
+   void UpdateHoveredLink(content::RenderFrameHost& frame,
+                          int32_t node_id,
+                          const GURL& url,
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -663,8 +663,6 @@ void AddAppearanceStrings(content::WebUI
+       {"showTabLoadingProgress", IDS_SETTINGS_SHOW_TAB_LOADING_PROGRESS},
+       {"commandBarEnabled", IDS_SETTINGS_COMMAND_BAR},
+       {"commandBarEnabledDescription", IDS_SETTINGS_COMMAND_BAR_DESCRIPTION},
+-      {"linkPeekEnabled", IDS_SETTINGS_LINK_PEEK},
+-      {"linkPeekEnabledDescription", IDS_SETTINGS_LINK_PEEK_DESCRIPTION},
+       {"hoverLinkPeekEnabled", IDS_SETTINGS_HOVER_LINK_PEEK},
+       {"hoverLinkPeekEnabledDescription",
+        IDS_SETTINGS_HOVER_LINK_PEEK_DESCRIPTION},
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -585,11 +585,6 @@ inline constexpr char kHeliumShowProgres
+ // Cmd+T / Cmd+L open the bar instead of their built-in actions.
+ inline constexpr char kHeliumCommandBarEnabled[] = "helium.command_bar.enabled";
+ 
+-// A boolean pref set to true if the native link peek is enabled. When on,
+-// Shift+click and links that force a new foreground tab open a floating
+-// preview instead of navigating immediately. Middle-click keeps its native
+-// background-tab behavior.
+-inline constexpr char kHeliumLinkPeekEnabled[] = "helium.link_peek.enabled";
+ inline constexpr char kHeliumHoverLinkPeekEnabled[] =
+     "helium.link_peek.hover_enabled";
+ inline constexpr char kHeliumHoverLinkPeekSize[] =
