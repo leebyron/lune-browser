@@ -83,7 +83,7 @@ onboarding-completion state into the repository or new profiles.
 - Vertical tabs, aligned left, expanded at 216 px in Standard density, with expand-on-hover enabled.
 - Frameless mode, sidebar pinned, top chrome unpinned, address bar in sidebar.
 - Standard density, 4 px frame, centered location bar, avatar button hidden.
-- Command bar enabled; link peek disabled. Both remain configurable.
+- Command bar and hover previews enabled. Both remain configurable.
 - Xelium's visual MRU tab switcher enabled; at most four pinned tabs per row.
 
 These are registration defaults, not migrations that overwrite existing choices.
@@ -132,7 +132,7 @@ CI runs `scripts/check-ui-port.py` and `scripts/check-onboarding.py` after sourc
 preparation. These checks verify defaults, Kagi ordering/text, surviving Helium
 credits, and all 80 generated onboarding strings. They do not replace native
 behavior checks: sidebar layout/pinning, Cmd+T/L, Ctrl+Tab with thumbnails and
-list mode, link peek opt-in, new-profile onboarding, About links, app icon, and
+list mode, hover preview opt-out, new-profile onboarding, About links, app icon, and
 profile isolation must be exercised on the built app on both architectures.
 
 After compilation finishes, run the isolated arm64 smoke test against that output:

@@ -91,8 +91,7 @@ def check_ui(request, path, internal_icons=False, icon_hashes=None):
         'helium.browser.visual_tab_switcher': True,
         'helium.browser.vertical_pinned_tabs_per_row': 4,
         'helium.command_bar.enabled': True,
-        'helium.link_peek.enabled': False,
-        'helium.link_peek.hover_enabled': False,
+        'helium.link_peek.hover_enabled': True,
         'helium.link_peek.popover_size': 50,
         'helium.link_peek.page_scale': 50,
         'vertical_tabs.expand_on_hover': True,
@@ -305,6 +304,20 @@ def check_settings(request, path):
     def set_pref(key, value):
         if js('const done = arguments[arguments.length-1]; chrome.settingsPrivate.setPref(arguments[0], arguments[1], "", done);', [key, value], True) is not True:
             raise RuntimeError('Failed to set test preference ' + key)
+
+    request('POST', path + '/url', {'url': 'chrome://settings/appearance'})
+    hover = """find('settings-toggle-button[pref-key="helium.link_peek.hover_enabled"]')"""
+    wait(f'return {hover}?.checked === true;')
+    assert js("""return !find('[pref-key="helium.link_peek.enabled"]');""")
+    assert js(f'return {hover}.label;') == 'Preview links on hover'
+    assert js(f'return {hover}.subLabel;') == (
+        'Hover over links that open in a new tab. Hold Shift for other links.')
+    js(f'{hover}.click();')
+    wait(f'return {hover}?.checked === false;')
+    assert pref('helium.link_peek.hover_enabled') is False
+    set_pref('helium.link_peek.hover_enabled', True)
+    wait(f'return {hover}?.checked === true;')
+    result['hover_link_peek'] = {'default_on': True, 'opt_out': True, 'legacy_toggle_absent': True}
 
     request('POST', path + '/url', {'url': 'chrome://settings/privacy/noise'})
     wait('return find("#noiseToggle")?.pref !== undefined;')

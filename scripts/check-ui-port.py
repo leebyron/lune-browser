@@ -48,7 +48,7 @@ def check(tree):
         'kHeliumUiDensity': 'std::to_underlying(HeliumUiDensity::kDefault)',
         'kHeliumRoundedFrameThickness': '4', 'kHeliumCenteredLocationBar': 'true',
         'kShowAvatarButton': 'false', 'kHeliumCommandBarEnabled': 'true',
-        'kHeliumLinkPeekEnabled': 'false', 'kVisualTabSwitcher': 'true',
+        'kHeliumHoverLinkPeekEnabled': 'true', 'kVisualTabSwitcher': 'true',
         'kTabCyclingMRU': 'true', 'kHeliumVerticalPinnedTabsPerRow': '4',
     }.items():
         assert re.search(r'prefs::' + name + r',\s*' + re.escape(value) + r'\)', prefs), name
@@ -60,6 +60,14 @@ def check(tree):
         'kVerticalTabsCollapsedState': 'false', 'kVerticalTabsExpandOnHoverEnabled': 'true',
     }.items():
         assert re.search(r'prefs::' + name + r',\s*' + re.escape(value) + r'\)', tabs), name
+    appearance = read('chrome/browser/resources/settings/appearance_page/appearance_page.html.ts')
+    assert appearance.count('pref-key="helium.link_peek.hover_enabled"') == 1
+    assert 'helium.link_peek.enabled' not in appearance
+    assert 'kHeliumLinkPeekEnabled' not in prefs
+    assert 'kHeliumLinkPeekEnabled' not in read(
+        'chrome/browser/extensions/api/settings_private/prefs_util.cc')
+    assert 'MaybePeek' not in read(
+        'chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc')
     layout = read('chrome/browser/ui/layout_constants.cc')
     assert re.search(r'GetVerticalTabStripDefaultUncollapsedWidth\(\)\s*\{\s*'
                      r'return IsSpaciousUiDensity\(\) \? 240 : 216;', layout)

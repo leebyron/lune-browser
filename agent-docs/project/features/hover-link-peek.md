@@ -1,9 +1,10 @@
 # Link Peek on hover
 
-Link Peek on hover is a macOS experiment with its own off-by-default toggle in
-Appearance settings. It shares the click experiment’s HTTP(S) URL requirement
-and download exclusions. Eligible hyperlinks that open a new browsing context can
-start the two-second dwell on their own. Holding Shift starts a 750-millisecond
+**Preview links on hover** is on by default in Appearance settings. A saved
+hover preference takes precedence. The former click preference has no effect.
+Shift-clicks, new-tab links and popups follow normal browser behavior unless
+the user selects an open preview. Only HTTP(S) links qualify, excluding downloads.
+Links that open a new browsing context start a two-second dwell. Holding Shift starts a 750-millisecond
 dwell and makes other eligible hyperlinks qualify, including when pressed after
 the pointer is already over a link. Releasing Shift before the dwell completes
 resets the timer. Command, Control, and Option suppress the dwell.
@@ -26,7 +27,7 @@ AppKit animates the entrance from that anchor when system motion is enabled.
 The preview uses the source browser window’s color scheme from preload through
 expansion. A site that follows the browser’s appearance therefore stays light
 when Lune is set to Light on a dark desktop, and stays dark in the reverse case.
-Click and hover previews attach Chromium’s tab preference helper before
+Hover previews attach Chromium’s tab preference helper before
 navigation, so changes to profile settings such as the default font size reach
 the page while the preview is open. The destination’s saved site zoom applies
 independently of the preview’s Page scale. With macOS Reduce Motion enabled,
@@ -133,3 +134,7 @@ records the macOS input and the checks run for its adoption.
 The [display preference verification](../builds/2026-12-08-link-peek-display-preferences.json)
 records the appearance, live font size, site zoom, contrast, and motion checks
 for the updated macOS input.
+
+The [hover-only verification](../builds/2026-12-10-hover-only-link-peek.json)
+records both packaged Settings checks, native dwell timings and navigation
+with the former click preference saved on.
