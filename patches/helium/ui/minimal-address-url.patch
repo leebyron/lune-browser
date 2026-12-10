@@ -1,0 +1,54 @@
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -92,4 +92,8 @@ export function getHtml(this: SettingsAp
+       </settings-dropdown-menu>
+     </div>
++    <settings-toggle-button class="hr" id="minimalLocationBar"
++        pref-key="helium.browser.minimal_location_bar"
++        label="$i18n{minimalLocationBar}">
++    </settings-toggle-button>
+     <settings-toggle-button class="hr" id="pageTopWindowDrag"
+         label="$i18n{pageTopWindowDrag}"
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -200,5 +200,5 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref(prefs::kHeliumCenteredLocationBar, true);
+ 
+-  registry->RegisterBooleanPref(prefs::kHeliumMinimalLocationBar, false);
++  registry->RegisterBooleanPref(prefs::kHeliumMinimalLocationBar, true);
+ 
+   registry->RegisterBooleanPref(prefs::kHeliumShowProgressBar, true);
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -133,4 +133,5 @@
+ #include "components/omnibox/browser/autocomplete_input.h"
+ #include "components/omnibox/browser/location_bar_model.h"
++#include "components/omnibox/browser/omnibox_pref_names.h"
+ #import "components/remote_cocoa/app_shim/bridged_content_view.h"
+ #include "components/prefs/pref_change_registrar.h"
+@@ -2982,4 +2983,10 @@ public:
+     }
+     suggest_prefs_.Init(profile->GetPrefs());
++    for (const char* pref : {prefs::kHeliumMinimalLocationBar,
++                             omnibox::kPreventUrlElisionsInOmnibox}) {
++      suggest_prefs_.Add(pref, base::BindRepeating(
++          &HeliumGlassAutocompleteObserver::OnDisplayChanged,
++          base::Unretained(this)));
++    }
+     suggest_prefs_.Add(
+         prefs::kSearchSuggestEnabled,
+@@ -3001,4 +3008,5 @@ public:
+ 
+  private:
++  void OnDisplayChanged() { [owner_ refresh]; }
+   void OnSuggestChanged() { [owner_ reloadSuggestions]; }
+   base::ScopedObservation<TemplateURLService, TemplateURLServiceObserver>
+@@ -4585,5 +4593,7 @@ CABasicAnimation* AddressFocusAnimation(
+     return;
+   }
+-  std::u16string display = model->GetURLForDisplay(false);
++  std::u16string display = model->GetURLForDisplay(
++      _browserView->GetProfile()->GetPrefs()->GetBoolean(
++          prefs::kHeliumMinimalLocationBar));
+   const auto security = model->GetSecureDisplayText();
+   if (!security.empty()) {
