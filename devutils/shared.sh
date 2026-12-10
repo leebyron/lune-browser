@@ -54,6 +54,13 @@ fetch_sources() {
   python3 "$_main_repo/utils/downloads.py" retrieve -i "${downloads[@]}" -c "$_download_cache" || return
   python3 "$_main_repo/utils/downloads.py" unpack -i "${downloads[@]}" -c "$_download_cache" "$_src_dir" || return
 
+  # Complete the reviewed Chromium .58 -> .59 Git delta before patch replay.
+  local delta="$_root_dir/devutils/chromium-159" version="$_src_dir/chrome/VERSION"
+  cmp "$delta/base" "$version" || return 1
+  cp "$delta/target" "$version" || return 1
+  cmp "$delta/target" "$version" || return 1
+  echo "Verified Chromium 159.0.8154.59 source delta"
+
   # The macOS remote wrapper uses a separate Linux compiler on workers.
   if [ -n "${SISO_REAPI_ADDRESS:-}" ]; then
     python3 "$_src_dir/tools/clang/scripts/update.py" \
