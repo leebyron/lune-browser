@@ -26,7 +26,7 @@ def check(source, arch):
     frame = (views / 'frame/browser_frame_view_mac.mm').read_text()
     retention = re.search(r'  const bool within_retention = .*?;', frame, re.S)[0]
     sidebar_header = re.search(r'  const bool in_sidebar_header = .*?;', frame, re.S)[0]
-    above = re.search(r'  const bool above_sidebar_header = .*?;', frame, re.S)[0]
+    above = re.search(r'  const auto above_header = .*?\n  };', frame, re.S)[0]
     reveal = re.search(r'  const bool in_rail = .*?;', frame, re.S)[0]
     in_window = re.search(r'  const bool in_window =.*?;', frame, re.S)[0]
     pointer_decision = '\n'.join([
@@ -89,6 +89,7 @@ struct Rect {
   int x() const { return left; }
   int y() const { return top; }
   int right() const { return left + width; }
+  bool IsEmpty() const { return width <= 0 || height <= 0; }
   bool Contains(const Point& p) const {
     return p.x() >= x() && p.x() < right() &&
            p.y() >= y() && p.y() < y() + height;
@@ -228,7 +229,8 @@ bool Retained(bool presented, bool in_hover_area, bool in_window, int y, int bot
 }
 bool PointerShowsToolbar(BrowserView* browser_view, gfx::Point cursor,
                          const gfx::Rect& sidebar_header, bool in_hover_area,
-                         bool already_presented, int offset) {
+                         bool already_presented, int offset,
+                         const gfx::Rect& bookmarks_header = {}) {
   TestBar* floating_address_bar_ = [TestBar new];
   floating_address_bar_.isPresented = already_presented;
   TestRect bounds{44 + offset};
@@ -396,6 +398,8 @@ int main() { @autoreleasepool {
                      sidebar_entry);
               assert(PointerShowsToolbar(&view,{x,depth},sidebar,true,true,0) ==
                      (sidebar_entry || retained));
+              assert(PointerShowsToolbar(&view,{x,depth},{},true,false,0,sidebar) ==
+                     sidebar_entry);
               assert(!PointerShowsToolbar(&view,{x,depth},{},true,false,0));
               if (!in_column)
                 assert(!PointerShowsToolbar(&view,{x,depth},sidebar,false,true,0));

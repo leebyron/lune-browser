@@ -84,3 +84,24 @@ or `--arch x86_64` for the focused paint-policy fixture.
 
 [Paired build and native color checks](../builds/2026-12-08-pinned-sidebar-color-parity.json) ·
 [Initial fullscreen investigation](../builds/2026-12-07-pinned-fullscreen-sidebar-backing.json)
+
+## Pointer ownership over the floating header
+
+A visible toolbar owns the cursor and hover at its hit points. The page gets a
+leave when the pointer moves onto the toolbar and resumes tracking on re-entry.
+A left drag that began on the page still reaches it through release.
+[Wheel forwarding](header-scroll-through.md) remains independent.
+
+A page press can outlive its matching native mouse-up. The Cocoa renderer used
+to treat ordinary movement as a drag in that state. `helium/ui/header-pointer.patch`
+limits the exception to left drag and release events, checks the native hit
+before restoring the page cursor, and ignores late cursor replies after leave.
+
+[The AppKit regression](../../../scripts/check-header-pointer.py) simulates a
+missing release and checks both hover isolation and drag delivery. In a wide
+Settings window, reveal the toolbar over the search field and move along the
+address bar. The page should lose hover and the inactive address bar should
+keep the arrow. Hide the toolbar and the search field should regain the I-beam.
+
+[December 10 validation](../builds/2026-12-10-header-pointer.json) records the
+reproduction limits, source comparison and paired checks.
