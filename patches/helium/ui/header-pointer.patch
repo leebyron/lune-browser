@@ -1,0 +1,116 @@
+--- a/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm
++++ b/content/app_shim_remote_cocoa/render_widget_host_view_cocoa.mm
+@@ -863,7 +863,7 @@ static NSWindow* __weak _deferredResignK
+ }
+ 
+ - (void)resetCursorRects {
+-  if (_currentCursor)
++  if (_currentCursor && !_mouseEventWasIgnored)
+     [self addCursorRect:[self visibleRect] cursor:_currentCursor];
+ }
+ 
+@@ -1102,6 +1102,11 @@ static NSWindow* __weak _deferredResignK
+     }
+   }
+ 
++  // A native control can consume the matching mouse-up. Only the drag
++  // and its release belong to the original renderer across an overlay.
++  const bool captured = _hasOpenMouseDown &&
++                        (theEvent.type == NSEventTypeLeftMouseDragged ||
++                         theEvent.type == NSEventTypeLeftMouseUp);
+   NSView* contentView = window.contentView;
+   // -hitTest: assumes use of the superview's coordinate system.
+   NSPoint pointForHitTestInContentView =
+@@ -1116,7 +1121,7 @@ static NSWindow* __weak _deferredResignK
+     if (view == self)
+       hitSelf = YES;
+     if ([view isKindOfClass:[self class]] && ![view isEqual:self] &&
+-        !_hasOpenMouseDown) {
++        !captured) {
+       // The cursor is over an overlapping render widget. This check is done by
+       // both views so the one that's returned by -hitTest: will end up
+       // processing the event.
+@@ -1124,7 +1129,7 @@ static NSWindow* __weak _deferredResignK
+       // drag started, even if mouse is  actually over another view or outside
+       // the window. Cocoa does this for us. We should handle these events and
+       // not ignore (since there is no other render view to handle them). Thus
+-      // the |!hasOpenMouseDown_| check above.
++      // the |!captured| check above.
+       return YES;
+     }
+     view = [view superview];
+@@ -1132,7 +1137,7 @@ static NSWindow* __weak _deferredResignK
+   // Ignore events which don't hit test to this subtree (and hit, for example,
+   // an overlapping view instead). As discussed above, the mouse may go outside
+   // the bounds of the view and keep sending events during a drag.
+-  return !hitSelf && !_hasOpenMouseDown;
++  return !hitSelf && !captured;
+ }
+ 
+ - (void)mouseEvent:(NSEvent*)theEvent {
+@@ -1212,6 +1217,26 @@ static NSWindow* __weak _deferredResignK
+     [[NSCursor arrowCursor] set];
+   }
+ 
++  if ([self shouldIgnoreMouseEvent:theEvent]) {
++    // If this is the first such event, send a mouse exit to the host view.
++    // Mouse exited events are also delivered for hidden views, so that hover
++    // state gets cleared when a view under the cursor is hidden (see the
++    // synthesized exit in -[BaseView viewDidHide]).
++    if (!_mouseEventWasIgnored &&
++        (!self.hidden || type == NSEventTypeMouseExited)) {
++      WebMouseEvent exitEvent =
++          WebMouseEventBuilder::Build(theEvent, self, _pointerType);
++      exitEvent.SetType(WebInputEvent::Type::kMouseLeave);
++      exitEvent.button = WebMouseEvent::Button::kNoButton;
++      // Route the leave through the input event router so that it also
++      // reaches an OOPIF under the cursor.
++      _hostHelper->RouteOrProcessMouseEvent(exitEvent);
++    }
++    _mouseEventWasIgnored = YES;
++    [self updateCursor:nil];
++    return;
++  }
++
+   // In macOS immersive fullscreen, the browser UI is held in an AppKit-managed
+   // `NSToolbarFullScreenWindow`. When this toolbar auto-hides, the window
+   // becomes invisible but remains positioned at the top of the screen.
+@@ -1235,26 +1260,6 @@ static NSWindow* __weak _deferredResignK
+     }
+   }
+ 
+-  if ([self shouldIgnoreMouseEvent:theEvent]) {
+-    // If this is the first such event, send a mouse exit to the host view.
+-    // Mouse exited events are also delivered for hidden views, so that hover
+-    // state gets cleared when a view under the cursor is hidden (see the
+-    // synthesized exit in -[BaseView viewDidHide]).
+-    if (!_mouseEventWasIgnored &&
+-        (!self.hidden || type == NSEventTypeMouseExited)) {
+-      WebMouseEvent exitEvent =
+-          WebMouseEventBuilder::Build(theEvent, self, _pointerType);
+-      exitEvent.SetType(WebInputEvent::Type::kMouseLeave);
+-      exitEvent.button = WebMouseEvent::Button::kNoButton;
+-      // Route the leave through the input event router so that it also
+-      // reaches an OOPIF under the cursor.
+-      _hostHelper->RouteOrProcessMouseEvent(exitEvent);
+-    }
+-    _mouseEventWasIgnored = YES;
+-    [self updateCursor:nil];
+-    return;
+-  }
+-
+   // After re-centering the cursor for pointer lock, macOS folds the
+   // re-centering distance into the delta of the first real mouse-move. Suppress
+   // locked move/crossing events until that movement is absorbed so the spurious
+@@ -3167,6 +3172,11 @@ extern NSString* NSTextInputReplacementR
+ }
+ 
+ - (void)updateCursor:(NSCursor*)cursor {
++  // A renderer cursor reply can arrive after we sent the page a leave.
++  // Do not register its cursor rect over the native view that took over.
++  if (_mouseEventWasIgnored && cursor) {
++    return;
++  }
+   if (_currentCursor == cursor)
+     return;
+ 
