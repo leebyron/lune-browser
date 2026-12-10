@@ -1,0 +1,27 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -4508,6 +4508,23 @@ CABasicAnimation* AddressFocusAnimation(
+   // suppression only after NSButton has dispatched that release's action.
+   _siteInfoMouseMonitor = [NSEvent
+-      addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
++      addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp |
++                                           NSEventMaskLeftMouseDown |
++                                           NSEventMaskRightMouseDown |
++                                           NSEventMaskOtherMouseDown
+       handler:^NSEvent*(NSEvent* event) {
++        if (event.type != NSEventTypeLeftMouseUp) {
++          // Background chrome need not take first responder. End editing
++          // before dispatch, preserving the original click for its target.
++          HeliumFloatingAddressBar* owner = weakSelf;
++          if (owner && owner->_editing &&
++              (event.window != owner.window ||
++               !NSPointInRect([owner convertPoint:event.locationInWindow fromView:nil],
++                              owner.bounds))) {
++            [owner->_address cancelFocusRestoration];
++            [owner.window makeFirstResponder:nil];
++            [owner finishEditing];
++          }
++          return event;
++        }
+         dispatch_async(dispatch_get_main_queue(), ^{
+           HeliumFloatingAddressBar* owner = weakSelf;
