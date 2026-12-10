@@ -6,6 +6,7 @@ The vertical browser chrome uses a centered native address capsule with separate
 
 - Cmd-L or the first click enters native address editing, selects the full address and opens suggestions. Later clicks position the caret. Focus uses Chromium's `GetFormattedFullURL()`. New Tab starts with empty editing text, while an explicit visit to `about:blank` retains the literal URL.
 - The focused input aligns with suggestion titles and extends to the trailing inset. Site Information and Reload disappear immediately. The site favicon scales from its center as the URL moves left. New Tab shows a magnifying glass and pages without a favicon show a globe. The leading icon is decorative.
+- A mouse press outside the editor and its results ends editing, including on empty toolbar or sidebar space. Deliver that same press to its original target. Clicks in the field or results still position the caret or choose a suggestion.
 - On blur, the focused icon disappears immediately. Site Information and the enabled Reload control fade in as the URL moves back to center. Both transitions use a 180 ms ease-out and respect Reduce Motion. AppKit's field editor, selection and container move together.
 - An address edit retained across app deactivation keeps the text and favicon at full contrast. The centered address display uses the inactive toolbar foreground when the owning window loses focus. It resolves the current window state when drawn. Activation notifications invalidate it immediately and schedule another redraw on the main queue. [Foreground validation](../builds/2026-12-02-address-foreground-refresh.json) [Paired validation](../builds/2026-12-02-tab-search-toolbar-polish.json)
 - Chromium's profile-aware `AutocompleteController` supplies matches. Up/Down changes selection, Return opens the result, Cmd-Return opens a foreground tab and Escape restores the page address. Cmd-T keeps its separate [command palette](command-bar.md). See [suggestion selection](address-suggestion-selection.md), [bangs](address-bar-bangs.md), [cursor behavior](address-bar-cursor.md) and [overflow padding](address-overflow-padding.md) before editing those paths.
@@ -20,6 +21,8 @@ The vertical browser chrome uses a centered native address capsule with separate
 - `performWindowDragWithEvent:` can return before physical mouse-up. Use the initiating-button latch for drag retention. Keep controls and native resize targets outside the drag region.
 
 ## Validation and evidence
+
+On December 10, a headed test in the combined address build opened the editor with Cmd-L. Clicking inside kept it open. Separate clicks on empty sidebar and toolbar areas restored the idle bar on arm64 and x86_64 under Rosetta. The native cursor fixture also checks focus, blur and repeated focus.
 
 The November 7 inputs passed strict replay, paired builds and browsing/settings/profile smoke checks (Intel under Rosetta). A native AppKit resize harness checked alignment during pending-versus-applied frame changes. The owner confirmed top anchoring on Apple silicon and the headed checks confirmed both empty New Tab editing and explicit `about:blank`. Synthetic clicks could not reliably exercise real pointer reveal, fullscreen edge entry or every hover transition.
 

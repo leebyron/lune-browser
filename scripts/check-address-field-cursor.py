@@ -12,7 +12,7 @@ args = parser.parse_args()
 src = args.source.resolve()
 frame = (src/'chrome/browser/ui/views/frame/browser_frame_view_mac.mm').read_text()
 start = frame.index('@interface HeliumGlassAddressField :')
-end = frame.index('// Preserve AppKit', start)
+end = frame.index('\n@end', frame.index('@implementation HeliumGlassAddressField', start)) + len('\n@end')
 field = frame[start:end]
 surface_start = frame.index('- (void)resetCursorRects', frame.index('@implementation HeliumFloatingAddressBar'))
 surface_end = frame.index('- (instancetype)initWithBrowserView:', surface_start)
@@ -21,6 +21,7 @@ fixture = r'''
 #import <AppKit/AppKit.h>
 #import "chrome/browser/ui/views/helium/native_text_field_mac.h"
 #include <cassert>
+namespace helium { bool IsNativeToolbarWindowActive(NSWindow*) { return true; } }
 ADDRESS_FIELD
 @interface CursorApp : NSApplication
 @end
