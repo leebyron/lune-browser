@@ -61,6 +61,10 @@ exists, **Add Tab to New Split View** or **Add Tabs to New Split View**, and
 **Move Tab to New Window** or **Move Tabs to New Window**. Grouping creates a
 new group. The Add submenu contains existing destinations.
 
+**Move Tabs to New Window**, **Move Tabs to Another Window** and **Copy URLs**
+appear consecutively with no separator. With only one normal window, **Copy URLs**
+follows **Move Tabs to New Window** directly. Single-tab selections use the singular labels. The Another Window submenu lists only existing destination windows.
+
 A grouped tab's menu offers **Remove From Group** and, when another group
 exists, **Move Tab to Group** or **Move Tabs to Group**. The submenu excludes
 the clicked tab's group, including for selections that span groups. Tab

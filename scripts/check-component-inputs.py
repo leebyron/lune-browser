@@ -34,17 +34,24 @@ def check(platform, source_strings=False):
     print('Locked core/platform patch series and translation files passed.')
     if not source_strings:
         return
-    # The upstream CLI fetches moving Windows/Linux/macOS branches. Use only its
+    # The upstream CLI fetches auxiliary sources. Use only its
     # extractor on our checked core and platform; do not call prep_platform_repos.
     sys.path[:0] = [str(core / 'devutils'), str(core)]
     import i18n_generate
-    i18n_generate.PLATFORMS = ('macos',)
     expected = json.loads((core / 'i18n/source.gen.json').read_text())
     # The extractor expects a directory named macos; an isolated adapter also
     # prevents it from picking up an unrelated sibling onboarding checkout.
     with tempfile.TemporaryDirectory(prefix='lune-string-audit-') as temp:
-        (Path(temp) / 'macos').symlink_to(platform, target_is_directory=True)
-        extracted = list(i18n_generate.extract_strings(core, Path(temp)))
+        auxiliary = Path(temp)
+        if hasattr(i18n_generate, 'PLATFORMS'):
+            # Earlier locked cores discover platform patches through this layout.
+            i18n_generate.PLATFORMS = ('macos',)
+            (auxiliary / 'macos').symlink_to(platform, target_is_directory=True)
+            extracted = list(i18n_generate.extract_strings(core, auxiliary))
+        else:
+            # Helium 0.23 reads only the supplied component's patches and sources.
+            extracted = list(i18n_generate.extract_strings(core, auxiliary))
+            extracted.extend(i18n_generate.extract_strings(platform, auxiliary))
     missing = catalog_gaps(extracted, expected)
     if missing:
         print(f'WARNING: {len(missing)} extracted core/macOS messages are missing or changed '

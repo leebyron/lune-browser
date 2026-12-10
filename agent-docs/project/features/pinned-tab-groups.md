@@ -2,6 +2,14 @@
 
 Issue [#31](https://github.com/leebyron/lune-browser/issues/31), requested November 12, 2026. The owner accepted the final native preview for future main builds through signed input `inputs/pinned-tab-groups-1/macos` (`40b750326568d91254f3834e0f665a287314a2bc`). Published browser releases retain their frozen inputs.
 
+## Opt-in sharing across windows and sessions
+
+In the isolated Helium 0.23.0 port, **Keep pinned tabs across windows and sessions** defaults to off for new and existing profiles. With it off, the sidebar and session restore keep each window’s existing pins and groups. Turning it on adopts existing pins and pinned groups into the normal windows of the same profile.
+
+Normal windows share group order, titles (including a leading emoji), colors, membership, member order and split layout. Each window controls its own selection and collapse state. Navigating a group member from A to B leaves its pinned URL at A. **Use current URL as pinned URL** changes the saved destination. A new window opens the pinned destination.
+
+Closing a member removes it from the shared group. Closing the last member removes the group. Unpinning a group leaves an ordinary group in that window and removes the other copies. Closing a whole window or quitting the browser preserves the group's saved definition. Private windows and other profiles have their own browsing state.
+
 ## Behavior
 
 The vertical sidebar orders pinned tab tiles, pinned tab groups, a separator, New Tab when enabled, regular tabs/groups, then Older Tabs. Pinned groups and everything below them share one scrolling contents and scrollbar. The pinned tiles retain their existing viewport.
