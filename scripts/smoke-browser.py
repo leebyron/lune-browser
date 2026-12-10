@@ -85,6 +85,7 @@ def check_ui(request, path, internal_icons=False, icon_hashes=None):
         'helium.browser.ui_density': 0,
         'helium.browser.rounded_frame_thickness': 4,
         'helium.browser.centered_location_bar': True,
+        'helium.browser.minimal_location_bar': True,
         'helium.browser.show_avatar_button': False,
         'helium.browser.mru_tab_cycling': True,
         'helium.browser.bracket_tab_cycling_mru': False,
@@ -306,6 +307,16 @@ def check_settings(request, path):
             raise RuntimeError('Failed to set test preference ' + key)
 
     request('POST', path + '/url', {'url': 'chrome://settings/appearance'})
+    minimal = 'find("#minimalLocationBar")'
+    wait(f'return {minimal}?.checked === true && {minimal}.getClientRects().length > 0;')
+    assert js(f'return {minimal}.pref.key;') == 'helium.browser.minimal_location_bar'
+    js(f'{minimal}.click();')
+    wait(f'return {minimal}?.checked === false;')
+    assert pref('helium.browser.minimal_location_bar') is False
+    set_pref('helium.browser.minimal_location_bar', True)
+    wait(f'return {minimal}?.checked === true;')
+    result['minimal_location_bar'] = {'default_on': True, 'opt_out': True}
+
     hover = """find('settings-toggle-button[pref-key="helium.link_peek.hover_enabled"]')"""
     wait(f'return {hover}?.checked === true;')
     assert js("""return !find('[pref-key="helium.link_peek.enabled"]');""")

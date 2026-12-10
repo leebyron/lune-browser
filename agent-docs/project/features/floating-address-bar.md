@@ -4,6 +4,7 @@ The vertical browser chrome uses a centered native address capsule with separate
 
 ## Behavior
 
+- **Settings → Appearance → Minimal URL in the address bar** defaults to on. The idle capsule uses Chromium’s minimal display URL. Turning it off restores the usual formatted URL with path and query. Respect explicit full-URL preferences and Chromium’s security exceptions. Changing the preference updates the idle address immediately.
 - Cmd-L or the first click enters native address editing, selects the full address and opens suggestions. Later clicks position the caret. Focus uses Chromium's `GetFormattedFullURL()`. New Tab starts with empty editing text, while an explicit visit to `about:blank` retains the literal URL.
 - The focused input aligns with suggestion titles and extends to the trailing inset. Site Information and Reload disappear immediately. The site favicon scales from its center as the URL moves left. New Tab shows a magnifying glass and pages without a favicon show a globe. The leading icon is decorative.
 - A mouse press outside the editor and its results ends editing, including on empty toolbar or sidebar space. Deliver that same press to its original target. Clicks in the field or results still position the caret or choose a suggestion.
@@ -22,7 +23,7 @@ The vertical browser chrome uses a centered native address capsule with separate
 
 ## Validation and evidence
 
-On December 10, a headed test in the combined address build opened the editor with Cmd-L. Clicking inside kept it open. Separate clicks on empty sidebar and toolbar areas restored the idle bar on arm64 and x86_64 under Rosetta. The native cursor fixture also checks focus, blur and repeated focus.
+On December 10, a headed test in the combined address build opened the editor with Cmd-L. Clicking inside kept it open. Separate clicks on empty sidebar and toolbar areas restored the idle bar on arm64 and x86_64 under Rosetta. The native cursor fixture also checks focus, blur and repeated focus. [Paired build and URL display checks](../builds/2026-12-10-address-display.json) cover the default, opt-out and restoration.
 
 The November 7 inputs passed strict replay, paired builds and browsing/settings/profile smoke checks (Intel under Rosetta). A native AppKit resize harness checked alignment during pending-versus-applied frame changes. The owner confirmed top anchoring on Apple silicon and the headed checks confirmed both empty New Tab editing and explicit `about:blank`. Synthetic clicks could not reliably exercise real pointer reveal, fullscreen edge entry or every hover transition.
 
