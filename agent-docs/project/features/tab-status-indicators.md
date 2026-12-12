@@ -53,6 +53,16 @@ builds, smoke checks, and native sidebar menu checks passed. The Intel checks
 ran under Rosetta on Apple silicon. See the
 [adoption validation](../builds/2026-11-23-contextual-tab-menu.json).
 
+### Reload without Cache
+
+Holding Option while the tab context menu is open replaces **Reload** with
+**Reload without Cache** in the same row. Releasing Option restores **Reload**.
+Both commands target the clicked tab, or all selected tabs if the clicked tab
+is selected. Reloading a background tab leaves the active tab in place.
+The alternate bypasses the cache for this reload and preserves repost prompts.
+
+[Option-key and cache validation](../builds/2026-12-12-tab-option-reload.json)
+
 ### Tab grouping menu
 
 An ungrouped tab's menu starts with **New Tab Below**, **Group Tab** or
