@@ -1,0 +1,2775 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -247,4 +247,5 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kHeliumZenModeSidebarPinned] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)["helium.browser.sidebar_toolbar"] = settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumZenModeTopChromePinned] =
+       settings_api::PrefType::kBoolean;
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -92,4 +92,9 @@ export function getHtml(this: SettingsAp
+       </settings-dropdown-menu>
+     </div>
++    <settings-toggle-button class="hr" id="sidebarToolbar"
++        label="Use sidebar toolbar"
++        sub-label="Move navigation and tools to the sidebar. Click the active tab to edit its address."
++        pref-key="helium.browser.sidebar_toolbar">
++    </settings-toggle-button>
+     <settings-toggle-button class="hr" id="minimalLocationBar"
+         pref-key="helium.browser.minimal_location_bar"
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -238,4 +238,5 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref(prefs::kShowBackButton, true);
+   registry->RegisterBooleanPref(prefs::kShowReloadButton, true);
++  registry->RegisterBooleanPref("helium.browser.sidebar_toolbar", false);
+   registry->RegisterBooleanPref(prefs::kHeliumContentAwareChrome, true);
+   registry->RegisterBooleanPref(prefs::kShowAvatarButton, false);
+--- a/chrome/browser/ui/helium/native_result_row_mac.h
++++ b/chrome/browser/ui/helium/native_result_row_mac.h
+@@ -21,4 +21,8 @@ inline constexpr int kHeliumNativeResult
+ // Callers retain selection, result semantics, activation, and optional hover.
+ @interface HeliumNativeResultRow : NSButton
++// Coordinates in the row, independent of the selection background.
++- (void)alignIconCenter:(CGFloat)iconCenter
++             textOrigin:(CGFloat)textOrigin
++       paddingReduction:(CGFloat)reduction;
+ @property(nonatomic, copy) NSString* primaryText;
+ @property(nonatomic, copy) NSString* secondaryText;
+--- a/chrome/browser/ui/helium/native_result_row_mac.mm
++++ b/chrome/browser/ui/helium/native_result_row_mac.mm
+@@ -57,4 +57,7 @@ void DrawText(NSString* text,
+ @implementation HeliumNativeResultRow {
+   HeliumNativeScopePill* _scopePill;
++  CGFloat _iconCenter;
++  CGFloat _textOrigin;
++  CGFloat _paddingReduction;
+ }
+ @synthesize primaryText = _primaryText, secondaryText = _secondaryText,
+@@ -64,4 +67,6 @@ void DrawText(NSString* text,
+ - (instancetype)initWithFrame:(NSRect)frame {
+   if ((self = [super initWithFrame:frame])) {
++    _iconCenter = 22;
++    _textOrigin = 44;
+     _scopePill = [[HeliumNativeScopePill alloc] init];
+     _scopePill.hidden = YES;
+@@ -76,11 +81,23 @@ void DrawText(NSString* text,
+     _scopePill.label.stringValue = self.primaryText ?: @"";
+     const CGFloat width = NSWidth(self.bounds);
+-    const CGFloat textWidth = std::max(0.0, width - (width >= 240 ? 146 : 56));
++    const CGFloat textWidth = std::max(0.0, width + 2 * _paddingReduction - (width >= 240 ? 146 : 56));
+     const CGFloat pillWidth = std::min(_scopePill.fittingSize.width,
+                                       std::min(220.0, textWidth));
+-    _scopePill.frame = NSMakeRect(14, 12, pillWidth, 28);
++    _scopePill.frame = NSMakeRect(14 - _paddingReduction, 12, pillWidth, 28);
+     [_scopePill layoutSubtreeIfNeeded];
+   }
+ }
++- (void)alignIconCenter:(CGFloat)iconCenter
++             textOrigin:(CGFloat)textOrigin
++       paddingReduction:(CGFloat)reduction {
++  if (_iconCenter == iconCenter && _textOrigin == textOrigin &&
++      _paddingReduction == reduction)
++    return;
++  _iconCenter = iconCenter;
++  _textOrigin = textOrigin;
++  _paddingReduction = reduction;
++  self.needsLayout = YES;
++  self.needsDisplay = YES;
++}
+ - (void)setSelected:(BOOL)selected {
+   if (_selected != selected) {
+@@ -148,5 +165,5 @@ void DrawText(NSString* text,
+     const NSSize drawSize =
+         NSMakeSize(imageSize.width * scale, imageSize.height * scale);
+-    [image drawInRect:NSMakeRect(14 + (16 - drawSize.width) / 2,
++    [image drawInRect:NSMakeRect(_iconCenter - drawSize.width / 2,
+                                 18 + (16 - drawSize.height) / 2,
+                                 drawSize.width, drawSize.height)
+@@ -159,21 +176,23 @@ void DrawText(NSString* text,
+   CGFloat width = NSWidth(self.bounds);
+   const BOOL showTag = self.tagText.length > 0 && width >= 240;
+-  const CGFloat textWidth = std::max<CGFloat>(0, width - (showTag ? 146 : 56));
++  const CGFloat textEnd = width - (showTag ? 102 : 12) + _paddingReduction;
+   if (self.showsScopePill) {
+     const CGFloat x = NSMaxX(_scopePill.frame) + 10;
+     DrawText(self.secondaryText,
+-             NSMakeRect(x, 17, std::max(0.0, 44 + textWidth - x), 20),
++             NSMakeRect(x, 17, std::max(0.0, textEnd - x), 20),
+              13, NSColor.placeholderTextColor);
+   } else {
+     BOOL subtitle = self.secondaryText.length > 0;
+-    DrawText(self.primaryText, NSMakeRect(44, subtitle ? 7 : 17, textWidth, 20),
++    const CGFloat available =
++        std::max<CGFloat>(0, textEnd - _textOrigin);
++    DrawText(self.primaryText, NSMakeRect(_textOrigin, subtitle ? 7 : 17, available, 20),
+              13, NSColor.labelColor);
+     if (subtitle) {
+-      DrawText(self.secondaryText, NSMakeRect(44, 28, textWidth, 17), 11,
++      DrawText(self.secondaryText, NSMakeRect(_textOrigin, 28, available, 17), 11,
+                NSColor.secondaryLabelColor);
+     }
+   }
+   if (showTag) {
+-    DrawText(self.tagText, NSMakeRect(width - 94, 18, 82, 18), 11,
++    DrawText(self.tagText, NSMakeRect(width - 94 + _paddingReduction, 18, 82, 18), 11,
+              NSColor.tertiaryLabelColor, NSTextAlignmentRight);
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
+@@ -59,5 +59,6 @@ DownloadBubbleStartedAnimationViews::Dow
+     const gfx::Rect& toolbar_icon_bounds,
+     SkColor image_foreground_color,
+-    SkColor image_background_color)
++    SkColor image_background_color,
++    Target target)
+     : DownloadStartedAnimationViews(
+           web_contents,
+@@ -65,5 +66,6 @@ DownloadBubbleStartedAnimationViews::Dow
+           GetDownloadIconImageModel(image_foreground_color,
+                                     image_background_color)),
+-      toolbar_icon_bounds_(toolbar_icon_bounds) {}
++      toolbar_icon_bounds_(toolbar_icon_bounds),
++      target_(target) {}
+ 
+ DownloadBubbleStartedAnimationViews::~DownloadBubbleStartedAnimationViews() =
+@@ -73,6 +75,11 @@ int DownloadBubbleStartedAnimationViews:
+   const int end = toolbar_icon_bounds_.CenterPoint().x() -
+                   GetPreferredSize().width() / 2;
+-  const int travel =
+-      std::clamp(end - web_contents_bounds().x(), 0, kHorizontalTravel);
++  // A pinned sidebar sits outside the page bounds. Clamping its cue to
++  // the page would erase the horizontal motion on the left.
++  const int travel = target_ == Target::kHeader
++                         ? std::clamp(end - web_contents_bounds().x(), 0,
++                                      kHorizontalTravel)
++                         : (target_ == Target::kLeftFooter ? -kHorizontalTravel
++                                                           : kHorizontalTravel);
+   return gfx::Tween::IntValueBetween(
+       gfx::Tween::CalculateValue(gfx::Tween::EASE_OUT, GetCurrentValue()),
+@@ -84,5 +91,7 @@ int DownloadBubbleStartedAnimationViews:
+   const int end = toolbar_icon_bounds_.CenterPoint().y() - height / 2;
+   const int start =
+-      std::clamp(end + kVerticalTravel, web_contents_bounds().y(),
++      std::clamp(end + (target_ == Target::kHeader ? kVerticalTravel
++                                                       : -kVerticalTravel),
++                 web_contents_bounds().y(),
+                  web_contents_bounds().bottom() - height);
+   return gfx::Tween::IntValueBetween(
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
+@@ -19,6 +19,5 @@ class Size;
+ }  // namespace gfx
+ 
+-// Briefly moves a download symbol from below and left of the toolbar button
+-// into the button, fading as it arrives.
++// Move the symbol toward Downloads from the page-facing side of the toolbar.
+ // TODO(crbug.com/40255939): Investigate writing this using more modern
+ // frameworks like layers and views animation builder.
+@@ -29,8 +28,11 @@ class DownloadBubbleStartedAnimationView
+ 
+  public:
++  enum class Target { kHeader, kLeftFooter, kRightFooter };
++
+   DownloadBubbleStartedAnimationViews(content::WebContents* web_contents,
+                                       const gfx::Rect& toolbar_icon_bounds,
+                                       SkColor image_foreground_color,
+-                                      SkColor image_background_color);
++                                      SkColor image_background_color,
++                                      Target target = Target::kHeader);
+   DownloadBubbleStartedAnimationViews(
+       const DownloadBubbleStartedAnimationViews&) = delete;
+@@ -46,4 +48,5 @@ class DownloadBubbleStartedAnimationView
+   // Bounds of the download bubble icon in the screen coordinate system.
+   gfx::Rect toolbar_icon_bounds_;
++  const Target target_;
+ };
+ 
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -43,4 +43,6 @@ DEFINE_USER_DATA(DownloadToolbarUIContro
+ #include "chrome/browser/ui/views/toolbar/download_button.h"
+ #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -677,8 +679,22 @@ void DownloadToolbarUIController::ShowPe
+   // Animation cleans itself up after it's done.
+   if (auto* button = GetDownloadsButton(browser_view_)) {
++    using Target = DownloadBubbleStartedAnimationViews::Target;
++    Target target = Target::kHeader;
++#if BUILDFLAG(IS_MAC)
++    if (browser_view_->ShouldDrawVerticalTabStrip() &&
++        browser_view_->IsVerticalAddressBarInSidebar() &&
++        browser_view_->GetSidebarView() &&
++        browser_view_->GetProfile()->GetPrefs()->GetBoolean(
++            sidebar_toolbar::kEnabled)) {
++      target = browser_view_->IsVerticalTabStripRightAligned()
++                   ? Target::kRightFooter
++                   : Target::kLeftFooter;
++    }
++#endif
+     new DownloadBubbleStartedAnimationViews(
+         web_contents, button->GetBoundsInScreen(),
+         button->GetColor(kColorDownloadToolbarButtonAnimationForeground),
+-        button->GetColor(kColorDownloadToolbarButtonAnimationBackground));
++        button->GetColor(kColorDownloadToolbarButtonAnimationBackground),
++        target);
+   }
+ }
+--- a/chrome/browser/ui/views/extensions/extension_popup.cc
++++ b/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -20,4 +20,5 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/mojom/dialog_button.mojom.h"
+@@ -137,4 +138,8 @@ gfx::Rect ExtensionPopup::GetAnchorRect(
+   if (const views::View* anchor = GetAnchorView();
+       helium::IsFloatingToolbarControl(anchor)) {
++    if (views::FooterPopupDirection(anchor->GetWidget())) {
++      bounds.Inset(gfx::Insets::VH(-4, 0));
++      return bounds;
++    }
+     // The control widget and the glass pill share the same bounds. Preserve
+     // the button's horizontal alignment and clear the base of the glass.
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -41,4 +41,5 @@
+ #include "chrome/browser/profiles/profile_observer.h"
+ #include "chrome/browser/search/search.h"
++#include "chrome/browser/ui/sidebar_font.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/themes/theme_properties.h"
+@@ -85,11 +86,17 @@
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
++#include "chrome/browser/ui/views/frame/sidebar_footer_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/helium/frame_corner_radius.h"
+ #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_dialog_view.h"
+ #include "chrome/browser/ui/views/helium/native_popover_components.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/base/class_property.h"
+ #include "ui/views/border.h"
+@@ -220,8 +227,14 @@
+ #include "ui/views/widget/widget_observer.h"
+ 
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
++#include "ui/views/view_targeter.h"
++#include "ui/views/view_targeter_delegate.h"
++
+ namespace {
+ 
+ constexpr int kExpandedAddressBarMaxWidth = 724;
+ constexpr int kAddressResultOutset = kHeliumNativeResultInset + 4;
++constexpr int kSidebarPaddingReduction = 4;
++constexpr int kSidebarAddressOutset = kAddressResultOutset - kSidebarPaddingReduction;
+ 
+ constexpr int kPreferredMinimumCapsuleWidth = 400;
+@@ -246,6 +259,33 @@ void CollectVisibleFloatingToolbarButton
+ }
+ 
++// Adjacent groups can share a row and each group's layout spans the
++// whole grid. Leave unused cells available to the sibling beneath them.
++class FooterTargeter final : public views::ViewTargeterDelegate,
++                             public views::ViewTargeter {
++ public:
++  FooterTargeter() : views::ViewTargeter(this) {}
++
++  bool DoesIntersectRect(const views::View* target,
++                         const gfx::Rect& rect) const override {
++    if (!target->GetProperty(sidebar_toolbar::kGridWidth))
++      return views::ViewTargeterDelegate::DoesIntersectRect(target, rect);
++    for (const views::View* child : target->children()) {
++      if (child->GetVisible() && child->bounds().Intersects(rect) &&
++          !child->GetProperty(views::kViewIgnoredByLayoutKey))
++        return true;
++    }
++    return false;
++  }
++};
++
+ class FloatingToolbarLayout : public views::LayoutManagerBase {
+  public:
++  void SetGridWidth(int width) {
++    if (grid_width_ != width) {
++      grid_width_ = width;
++      InvalidateHost(true);
++    }
++  }
++
+   int MenuWidth() const {
+     for (views::View* child : host_view()->children()) {
+@@ -271,4 +311,42 @@ class FloatingToolbarLayout : public vie
+     views::ProposedLayout layout;
+     const int height = helium::kNativeToolbarControlHeight;
++    if (grid_width_) {
++      sidebar_toolbar::Grid grid(grid_width_);
++      int total = 0;
++      for (views::View* child : host_view()->children()) {
++        if (!child->GetProperty(views::kViewIgnoredByLayoutKey) &&
++            IsChildIncludedInLayout(child)) {
++          total += ButtonCount(child);
++        }
++      }
++      grid.wraps = total > grid.columns;
++      int count = 0;
++      for (views::View* child : host_view()->children()) {
++        if (child->GetProperty(views::kViewIgnoredByLayoutKey))
++          continue;
++        gfx::Rect bounds;
++        if (IsChildIncludedInLayout(child)) {
++          if (views::AsViewClass<ToolbarIconContainerView>(child)) {
++            const int first = count;
++            count += ButtonCount(child);
++            if (count > first) {
++              const int top = grid.Slot(first).y();
++              bounds = gfx::Rect(0, top, grid.width, grid.Slot(count-1).bottom() - top);
++            }
++          } else if (views::Button::AsButton(child)) {
++            const bool menu = IsMenu(*child);
++            if (menu && grid.wraps)
++              count += grid.columns - 1 - count % grid.columns;
++            bounds = grid.Slot(count++);
++            if (menu)
++              bounds.set_x(grid.width - bounds.width());
++          }
++        }
++        layout.child_layouts.emplace_back(child, !bounds.IsEmpty(), bounds,
++             views::SizeBounds(bounds.width(), bounds.height()));
++      }
++      layout.host_size = gfx::Size(grid.width, count ? grid.Slot(count-1).bottom() : 0);
++      return layout;
++    }
+     int remaining = optional_width_;
+     int x = 0;
+@@ -315,4 +393,45 @@ class FloatingToolbarLayout : public vie
+ 
+  private:
++  static int ButtonCount(views::View* child) {
++    auto* container = views::AsViewClass<ToolbarIconContainerView>(child);
++    if (!container)
++      return views::Button::AsButton(child) ? 1 : 0;
++    auto& manager = *container->GetAnimatingLayoutManager();
++    int count = 0;
++    for (views::View* item : container->children()) {
++      if (!item->GetProperty(views::kViewIgnoredByLayoutKey) &&
++          manager.CanBeVisible(item) && views::Button::AsButton(item) &&
++          ToolbarIconContainerView::FloatingButtonWidth(*item))
++        ++count;
++    }
++    return count;
++  }
++
++  void BeforeApplyLayout(const views::ProposedLayout& layout) override {
++    const bool wraps = grid_width_ &&
++                       layout.host_size.height() > sidebar_toolbar::kButtonSize;
++    int start = 0;
++    for (const auto& entry : layout.child_layouts) {
++      auto* container = views::AsViewClass<ToolbarIconContainerView>(entry.child_view);
++      if (!container) {
++        if (entry.visible)
++          ++start;
++        continue;
++      }
++      if (grid_width_ && !container->targeter())
++        container->SetEventTargeter(std::make_unique<FooterTargeter>());
++      if (container->GetProperty(sidebar_toolbar::kGridWraps) != wraps ||
++          container->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_ ||
++          container->GetProperty(sidebar_toolbar::kGridOffset) != start) {
++        container->SetProperty(sidebar_toolbar::kGridWraps, wraps);
++        container->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
++        container->SetProperty(sidebar_toolbar::kGridOffset, start);
++        container->InvalidateLayout();
++      }
++      if (entry.visible && grid_width_)
++        start += ButtonCount(container);
++    }
++  }
++
+   static bool IsMenu(const views::View& child) {
+     return child.GetProperty(views::kElementIdentifierKey) ==
+@@ -320,12 +439,28 @@ class FloatingToolbarLayout : public vie
+   }
+ 
++  int grid_width_ = 0;
+   int optional_width_ = 0;
+   bool show_menu_ = false;
+ };
+ 
++bool SidebarToolbar(BrowserView* view) {
++  return view && view->GetProfile()->GetPrefs()->GetBoolean(sidebar_toolbar::kEnabled) &&
++         view->ShouldDrawVerticalTabStrip() && view->IsVerticalAddressBarInSidebar() &&
++         view->GetSidebarView();
++}
++
++views::View* AddressTab(BrowserView* view) {
++  auto* sidebar = static_cast<VerticalTabStripRegionView*>(view->GetSidebarView());
++  auto* tab = view->browser()->GetTabStripModel()->GetActiveTab();
++  return sidebar && tab ? sidebar->GetTabAnchorView(tab->GetHandle()) : nullptr;
++}
++
+ int FloatingNavigationWidth(BrowserView* view) {
+   auto* prefs = view->GetProfile()->GetPrefs();
+-  return 36 * (static_cast<int>(prefs->GetBoolean(prefs::kShowBackButton)) +
+-               static_cast<int>(prefs->GetBoolean(prefs::kShowForwardButton)));
++  const bool sidebar = SidebarToolbar(view);
++  return (sidebar ? sidebar_toolbar::kButtonSize : 36) *
++         (static_cast<int>(prefs->GetBoolean(prefs::kShowBackButton)) +
++               static_cast<int>(prefs->GetBoolean(prefs::kShowForwardButton)) +
++               static_cast<int>(sidebar && prefs->GetBoolean(prefs::kShowReloadButton)));
+ }
+ 
+@@ -675,4 +810,5 @@ cc::Region DockedDevToolsHeaderExclusion
+ @interface HeliumChromeHitRegion : NSView
+ @property(nonatomic, weak) NSWindow* controlsWindow;
++@property(nonatomic) BOOL sliding;
+ @property(nonatomic) NSEdgeInsets controlsInsets;
+ - (void)setSidePanelClip:(NSRect)clip;
+@@ -757,5 +893,5 @@ cc::Region DockedDevToolsHeaderExclusion
+   NSWindow* controls = self.controlsWindow;
+   NSWindow* parent = self.window;
+-  if (!controls || !parent || NSIsEmptyRect(self.bounds)) {
++  if (self.sliding || !controls || !parent || NSIsEmptyRect(self.bounds)) {
+     return;
+   }
+@@ -803,4 +939,9 @@ cc::Region DockedDevToolsHeaderExclusion
+ @end
+ 
++@interface HeliumFlatHeaderControls : NSView
++@end
++@implementation HeliumFlatHeaderControls
++@end
++
+ // AppKit renders the material, focus ring and motion of the native surfaces.
+ @interface HeliumGlassSurface : HeliumChromeHitRegion {
+@@ -814,4 +955,5 @@ cc::Region DockedDevToolsHeaderExclusion
+ @property(nonatomic, copy) NSColor* themeTintColor;
+ @property(nonatomic, copy) void (^onAppearanceChanged)(NSAppearance*);
++- (void)setFlatHeader:(BOOL)flat;
+ - (NSView*)chromeContentView;
+ - (void)publishForegroundAppearance;
+@@ -830,4 +972,6 @@ cc::Region DockedDevToolsHeaderExclusion
+   BOOL _presented;
+   BOOL _fullyHidden;
++  HeliumFlatHeaderControls* _flatHeader;
++  NSShadow* _savedHeaderShadow;
+   NSUInteger _presentationGeneration;
+   NSRect _shadowBounds;
+@@ -908,4 +1052,29 @@ cc::Region DockedDevToolsHeaderExclusion
+   return self;
+ }
++- (void)setFlatHeader:(BOOL)flat {
++  if (flat == (_flatHeader != nil))
++    return;
++  // Leave the glass content view attached to AppKit. Only move the
++  // interactive buttons and separator when the toolbar mode changes.
++  if (flat) {
++    _flatHeader = [[HeliumFlatHeaderControls alloc] initWithFrame:_material.bounds];
++    _flatHeader.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [_material addSubview:_flatHeader];
++    for (NSView* control in _controls.subviews.copy)
++      [_flatHeader addSubview:control];
++    _savedHeaderShadow = _material.shadow;
++    _material.shadow = nil;
++    _effect.hidden = YES;
++  } else {
++    _effect.hidden = NO;
++    for (NSView* control in _flatHeader.subviews.copy)
++      [_controls addSubview:control];
++    [_flatHeader removeFromSuperview];
++    _flatHeader = nil;
++    _material.shadow = _savedHeaderShadow;
++    _savedHeaderShadow = nil;
++  }
++  [self updateBackdrop];
++}
+ - (void)setThemeTintColor:(NSColor*)color {
+   if ([_themeTintColor isEqual:color] || _themeTintColor == color) {
+@@ -933,5 +1102,5 @@ cc::Region DockedDevToolsHeaderExclusion
+     has_glass = [_effect isKindOfClass:NSGlassEffectView.class];
+   }
+-  _backdrop.hidden = _contentAware || !has_glass;
++  _backdrop.hidden = _flatHeader || _contentAware || !has_glass;
+   const BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:
+       @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
+@@ -1128,18 +1297,4 @@ NSRect ToolbarHighlightRect(NSRect slot,
+ }
+ 
+-void DrawToolbarHighlight(NSRect bounds, BOOL pressed) {
+-  const BOOL dark = [[NSAppearance.currentDrawingAppearance
+-      bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
+-                                          NSAppearanceNameDarkAqua]]
+-      isEqualToString:NSAppearanceNameDarkAqua];
+-  const CGFloat opacity = dark ? (pressed ? .16 : .105)
+-                               : (pressed ? .08 : .04);
+-  NSColor* color = dark ? NSColor.whiteColor : NSColor.blackColor;
+-  [[color colorWithAlphaComponent:opacity] setFill];
+-  const CGFloat radius = std::min(NSWidth(bounds), NSHeight(bounds)) / 2;
+-  [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:radius
+-                                  yRadius:radius] fill];
+-}
+-
+ bool WindowReceivesToolbarPointer(NSWindow* window, NSPoint screen_point) {
+   return window.isVisible && !window.ignoresMouseEvents &&
+@@ -1151,4 +1306,5 @@ bool WindowReceivesToolbarPointer(NSWind
+ 
+ @interface HeliumToolbarHighlight : NSView
++@property(nonatomic) BOOL flat;
+ @property(nonatomic) BOOL pressed;
+ @end
+@@ -1163,5 +1319,5 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ - (void)drawRect:(NSRect)dirtyRect {
+-  DrawToolbarHighlight(self.bounds, self.pressed);
++  helium::toolbar_button::DrawHighlight(self.bounds, self.pressed, self.flat);
+ }
+ - (void)setPressed:(BOOL)pressed {
+@@ -1176,4 +1332,5 @@ bool WindowReceivesToolbarPointer(NSWind
+ - (void)trackButtonsInView:(NSView*)view;
+ - (void)hostViewsContent:(BridgedContentView*)view;
++- (void)setFlat:(BOOL)flat;
+ - (BOOL)hostsViewsContent;
+ - (void)setButtons:(const std::vector<views::View*>&)buttons;
+@@ -1210,8 +1367,17 @@ bool WindowReceivesToolbarPointer(NSWind
+   view.frame = _controls.bounds;
+ }
++- (void)setFlat:(BOOL)flat {
++  _effect.hidden = flat;
++  if (flat) {
++    _backdrop.hidden = YES;
++    _material.shadow = nil;
++  }
++}
+ - (BOOL)hostsViewsContent {
+   return _viewsContent != nil;
+ }
+ - (NSView*)hitTest:(NSPoint)point {
++  if (_effect.hidden)
++    return nil;
+   if (_viewsContent && ![self isPresented]) {
+     return nil;
+@@ -1306,15 +1472,20 @@ bool WindowReceivesToolbarPointer(NSWind
+       continue;
+     }
+-    const NSRect slot = [_controls
++    NSView* surface = _effect.hidden ? _material : _controls;
++    const NSRect slot = [surface
+         convertRect:[self.window convertRectFromScreen:screen_bounds]
+            fromView:nil];
+-    const bool standalone = _buttons.size() == 1;
+-    const NSRect frame = ToolbarHighlightRect(
+-        standalone ? _controls.bounds : slot, standalone);
++    const bool standalone = !_effect.hidden && _buttons.size() == 1;
++    const NSRect frame = _effect.hidden
++        ? helium::toolbar_button::HighlightRect(slot)
++        : ToolbarHighlightRect(standalone ? _controls.bounds : slot, standalone);
+     if (!_highlight) {
+       _highlight = [[HeliumToolbarHighlight alloc] initWithFrame:frame];
+       _highlight.wantsLayer = YES;
+-      [_controls addSubview:_highlight positioned:NSWindowBelow relativeTo:nil];
++      [surface addSubview:_highlight
++               positioned:(_effect.hidden ? NSWindowAbove : NSWindowBelow)
++               relativeTo:nil];
+     }
++    _highlight.flat = _effect.hidden;
+     _highlight.frame = frame;
+     _highlight.pressed = button->GetState() == views::Button::STATE_PRESSED;
+@@ -1366,6 +1537,8 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ - (BOOL)showsHoverOrFocus {
+-  return self.enabled && !self.hidden &&
+-         ([self isPointerOverButton] || (_focused && self.window.isKeyWindow));
++  if (!self.enabled || self.hidden)
++    return NO;
++  return ([self.superview isKindOfClass:HeliumFlatHeaderControls.class] && _hovered) ||
++         [self isPointerOverButton] || (_focused && self.window.isKeyWindow);
+ }
+ - (BOOL)becomeFirstResponder {
+@@ -1489,5 +1662,11 @@ bool WindowReceivesToolbarPointer(NSWind
+     const bool standalone = [pill isKindOfClass:HeliumGlassContent.class] &&
+         NSEqualRects(self.frame, pill.bounds);
+-    DrawToolbarHighlight(ToolbarHighlightRect(self.bounds, standalone), pressed);
++    if ([pill isKindOfClass:HeliumFlatHeaderControls.class]) {
++      helium::toolbar_button::DrawHighlight(
++          helium::toolbar_button::HighlightRect(self.bounds), pressed, true);
++    } else {
++      helium::toolbar_button::DrawHighlight(
++          ToolbarHighlightRect(self.bounds, standalone), pressed, false);
++    }
+   }
+   [super drawRect:dirtyRect];
+@@ -1533,12 +1712,6 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ - (NSColor*)activeToolbarTint {
+-  NSColor* tint = NSColor.secondaryLabelColor;
+-  if (self.cell.isHighlighted) {
+-    tint = [tint colorWithSystemEffect:NSColorSystemEffectPressed];
+-  } else if (!self.decorative) {
+-    NSColor* hover = [tint colorWithSystemEffect:NSColorSystemEffectRollover];
+-    tint = [tint blendedColorWithFraction:self.hoverAmount ofColor:hover];
+-  }
+-  return tint;
++  return helium::toolbar_button::Tint(self.cell.isHighlighted,
++                                      self.decorative ? 0 : self.hoverAmount);
+ }
+ @end
+@@ -1604,4 +1777,5 @@ int SidebarPillWidth(bool show_search, b
+   HeliumGlassToolbarButton* _button;
+   HeliumSemanticToolbarButton* _searchButton;
++  std::optional<bool> _sidebarOnRight;
+ }
+ - (instancetype)initWithBrowserView:(BrowserView*)view host:(views::View*)host {
+@@ -1642,9 +1816,13 @@ int SidebarPillWidth(bool show_search, b
+ }
+ - (void)showSearch:(BOOL)showSearch showToggle:(BOOL)showToggle {
+-  const CGFloat slot = helium::kNativeToolbarControlHeight;
++  const int count = showSearch + showToggle;
++  const CGFloat slot = count ? NSWidth(self.bounds) / count : 0;
+   _searchButton.hidden = !showSearch;
+-  _searchButton.frame = NSMakeRect(0, 0, slot, slot);
++  const BOOL toggle_first = SidebarToolbar(_browser.get());
++  _searchButton.frame = NSMakeRect(toggle_first && showToggle ? slot : 0,
++                                   0, slot, NSHeight(self.bounds));
+   _button.hidden = !showToggle;
+-  _button.frame = NSMakeRect(showSearch ? slot : 0, 0, slot, slot);
++  _button.frame = NSMakeRect(!toggle_first && showSearch ? slot : 0,
++                             0, slot, NSHeight(self.bounds));
+ }
+ - (void)searchTabs:(id)sender {
+@@ -1680,6 +1858,10 @@ int SidebarPillWidth(bool show_search, b
+                         ? @"Unpin sidebar" : @"Pin sidebar";
+   _button.accessibilityLabel = _button.toolTip;
++  const bool right = _browser->IsVerticalTabStripRightAligned();
++  if (_sidebarOnRight == right)
++    return;
++  _sidebarOnRight = right;
+   _button.image = [[NSImage
+-      imageWithSystemSymbolName:_browser->IsVerticalTabStripRightAligned()
++      imageWithSystemSymbolName:right
+                                     ? @(helium::command_symbols::kSidebarRight)
+                                     : @(helium::command_symbols::kSidebarLeft)
+@@ -2588,4 +2770,6 @@ void ConfigureNativeToolbarMenu(HeliumHe
+   HeliumHeaderSymbolButton* _back;
+   HeliumHeaderSymbolButton* _forward;
++  HeliumHeaderSymbolButton* _refreshPage;
++  std::optional<bool> _showingStop;
+   NSBox* _separator;
+ }
+@@ -2606,9 +2790,14 @@ void ConfigureNativeToolbarMenu(HeliumHe
+                target:self
+                action:@selector(goForward:)];
++  _refreshPage = [HeliumHeaderSymbolButton
++      buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.clockwise"
++                                accessibilityDescription:nil]
++               target:self action:@selector(reloadPage:)];
++  _refreshPage.hidden = YES;
+   ConfigureNativeToolbarMenu(_back, _browserView, VIEW_ID_BACK_BUTTON);
+   ConfigureNativeToolbarMenu(_forward, _browserView, VIEW_ID_FORWARD_BUTTON);
+   _back.frame = NSMakeRect(0, 0, 36, 36);
+   _forward.frame = NSMakeRect(36, 0, 36, 36);
+-  for (NSButton* button in @[ _back, _forward ]) {
++  for (NSButton* button in @[ _back, _forward, _refreshPage ]) {
+     button.bordered = NO;
+     button.image =
+@@ -2650,5 +2839,27 @@ void ConfigureNativeToolbarMenu(HeliumHe
+     _back.hidden = !back;
+     _forward.hidden = !forward;
+-    _forward.frame = NSMakeRect(back ? 36 : 0, 0, 36, 36);
++    _refreshPage.hidden = !SidebarToolbar(_browserView.get()) ||
++                          !prefs->GetBoolean(prefs::kShowReloadButton);
++    auto* contents = _browserView->GetActiveWebContents();
++    const bool loading = contents && contents->IsLoading();
++    if (!_refreshPage.hidden && _showingStop != loading) {
++      _showingStop = loading;
++      _refreshPage.image = [[NSImage imageWithSystemSymbolName:
++          loading ? @"xmark" : @"arrow.clockwise" accessibilityDescription:nil]
++          imageWithSymbolConfiguration:[NSImageSymbolConfiguration
++              configurationWithPointSize:14 weight:NSFontWeightMedium]];
++      _refreshPage.toolTip = base::SysUTF16ToNSString(l10n_util::GetStringUTF16(
++          loading ? IDS_TOOLTIP_STOP : IDS_TOOLTIP_RELOAD));
++      _refreshPage.accessibilityLabel = _refreshPage.toolTip;
++    }
++    const int count = back + forward + !_refreshPage.hidden;
++    const CGFloat slot = count && SidebarToolbar(_browserView.get())
++        ? NSWidth(self.bounds) / count : 36;
++    const CGFloat height = NSHeight(self.bounds);
++    _back.frame = NSMakeRect(0, 0, slot, height);
++    _forward.frame = NSMakeRect(back ? slot : 0, 0, slot, height);
++    _separator.frame = NSMakeRect(NSMaxX(_back.frame) - .5,
++                                  (height - 20) / 2, 1, 20);
++    _refreshPage.frame = NSMakeRect((back + forward) * slot, 0, slot, height);
+   }
+   const bool has_contents = _browserView && _browserView->GetActiveWebContents();
+@@ -2658,4 +2869,13 @@ void ConfigureNativeToolbarMenu(HeliumHe
+   [self updateSeparator];
+ }
++- (void)reloadPage:(id)sender {
++  if (!_browserView)
++    return;
++  auto* contents = _browserView->GetActiveWebContents();
++  if (contents && contents->IsLoading())
++    chrome::Stop(_browserView->browser());
++  else
++    chrome::Reload(_browserView->browser(), WindowOpenDisposition::kCurrentTab);
++}
+ - (void)goBack:(id)sender {
+   if (_browserView) {
+@@ -2803,4 +3023,7 @@ static NSRect HeliumAddressEditingFrame(
+ }
+ - (NSRect)focusRingMaskBounds {
++  // AppKit draws the ring outside our animated material mask.
++  if ([self.focusSurface.layer.mask.name isEqualToString:@"SidebarMorph"])
++    return NSZeroRect;
+   return [self hasActiveEditor]
+       ? [self convertRect:self.focusSurface.bounds fromView:self.focusSurface]
+@@ -2912,6 +3135,4 @@ static void ConfigureWindowControlsClose
+   const NSUInteger generation = ++_generation;
+   const CGFloat amount = presented ? 1 : sideReveal;
+-  const BOOL reduced =
+-      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+   self.hidden = NO;
+   if (!presented && !wasTop) {
+@@ -2922,4 +3143,6 @@ static void ConfigureWindowControlsClose
+     return;
+   }
++  const BOOL reduced =
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+   [self.layer removeAnimationForKey:@"traffic-light-presentation"];
+   self.layer.transform = CATransform3DIdentity;
+@@ -2946,5 +3169,32 @@ static void ConfigureWindowControlsClose
+ @end
+ 
++// A transient editor or footer panel can take focus without becoming main.
++@interface HeliumKeyablePanel : NSPanel
++@end
++@implementation HeliumKeyablePanel
++- (BOOL)canBecomeKeyWindow { return YES; }
++- (BOOL)canBecomeMainWindow { return NO; }
++@end
++
++// The window draws the shadow outside its bounds. An additional shadow
++// on the material would be clipped to the panel's rectangular frame.
++@interface HeliumFooterPanelSurface : HeliumGlassSurface
++@end
++@implementation HeliumFooterPanelSurface
++- (BOOL)usesHeaderShadow { return NO; }
++@end
++
+ @interface HeliumFloatingAddressBar : HeliumGlassSurface <NSTextFieldDelegate>
++- (void)showTabPanel:(NSWindow*)parent bounds:(NSRect)bounds;
++- (void)hideTabPanel;
++- (BOOL)usesTabPanel;
++@property(nonatomic) BOOL resultsAbove;
++@property(nonatomic) NSInteger resultCapacity;
++@property(nonatomic) NSRect tabSource;
++@property(nonatomic) NSRect tabIconSource;
++@property(nonatomic) NSRect tabLabelSource;
++@property(nonatomic) CGFloat tabContentShift;
++- (void)holdSidebar;
++- (void)morphFromTab;
+ - (instancetype)initWithBrowserView:(BrowserView*)browserView;
+ - (void)refresh;
+@@ -3795,16 +4045,4 @@ class ToolbarPopoverWidget : public view
+     [controller.view addSubview:contents];
+ 
+-    popover_delegate_ = [[HeliumToolbarPopoverDelegate alloc]
+-        initWithWidget:GetWidget()->GetWeakPtr()];
+-    popover_ = [[NSPopover alloc] init];
+-    // The browser can reclaim key focus during toolbar activation. Downloads
+-    // dismisses on outside input and app deactivation using the real window.
+-    popover_.behavior = anchor_rect_ ? NSPopoverBehaviorApplicationDefined
+-                                    : NSPopoverBehaviorTransient;
+-    popover_.delegate = popover_delegate_;
+-    popover_.appearance = anchor.effectiveAppearance;
+-    popover_.contentViewController = controller;
+-    popover_.contentSize = content_size;
+-
+     NSRect button_rect;
+     if (anchor_rect_) {
+@@ -3818,19 +4056,100 @@ class ToolbarPopoverWidget : public view
+     // the native address bar control.
+     const CGFloat gap = anchor_rect_ ? 4 : 2;
+-    const CGFloat downward_offset = positioning_view.isFlipped ? gap : -gap;
+-    const NSRect positioning_rect =
+-        NSOffsetRect(button_rect, 0, downward_offset);
++    const bool footer = anchor_rect_ && SidebarToolbar(browser) &&
++                        icon_renderer_ != RenderSiteInfoSymbol;
++    // AppKit clamps the popover body at the display edge. Omit the
++    // pointer when its base would run into a rounded corner.
++    NSRect panel_area = NSZeroRect;
++    if (footer) {
++      const NSRect button = gfx::ScreenRectToNSRect(*anchor_rect_);
++      const NSPoint tip = NSMakePoint(NSMidX(button), NSMidY(button));
++      for (NSScreen* screen in NSScreen.screens) {
++        if (!NSPointInRect(tip, screen.frame))
++          continue;
++        constexpr CGFloat kArrowClearance = 37;
++        const NSRect area = screen.visibleFrame;
++        if (tip.x - NSMinX(area) < kArrowClearance ||
++            NSMaxX(area) - tip.x < kArrowClearance) {
++          panel_area = area;
++          panel_align_right_ = tip.x > NSMidX(area);
++        }
++        break;
++      }
++    }
++    const NSRect positioning_rect = footer
++        ? NSInsetRect(button_rect, 0, -gap)
++        : NSOffsetRect(button_rect, 0, positioning_view.isFlipped ? gap : -gap);
+     const NSRectEdge preferred_edge =
+-        positioning_view.isFlipped ? NSRectEdgeMaxY : NSRectEdgeMinY;
++        positioning_view.isFlipped != footer ? NSRectEdgeMaxY : NSRectEdgeMinY;
+     NSWindow* previous_key_window = NSApp.keyWindow;
+     remote_cocoa::mojom::NativeWidgetNSWindowHost* host = GetNSWindowHost();
+     // The popover presents the Views contents in a separate AppKit window.
+     host->OnVisibilityChanged(true);
+-    [popover_ showRelativeToRect:positioning_rect
+-                         ofView:positioning_view
+-                  preferredEdge:preferred_edge];
+-    if (!popover_.shown) {
+-      GetWidget()->Close();
+-      return;
++    if (!NSIsEmptyRect(panel_area)) {
++      // NSPopover always draws a pointer. Use the same native glass and
++      // input handling in a child panel, with a real window shadow.
++      const NSRect button = gfx::ScreenRectToNSRect(*anchor_rect_);
++      // Anchor bounds exclude the toolbar ink insets. Measure the gap
++      // from the full highlight, including its vertical padding.
++      const CGFloat top = NSMidY(button) + sidebar_toolbar::kButtonSize / 2;
++      const CGFloat left = panel_align_right_
++          ? NSMaxX(button) - content_size.width : NSMinX(button);
++      const CGFloat x = std::clamp(left, NSMinX(panel_area),
++          std::max(NSMinX(panel_area), NSMaxX(panel_area) - content_size.width));
++      const NSRect frame = NSMakeRect(x, top + gap, content_size.width,
++                                     content_size.height);
++      panel_ = [[HeliumKeyablePanel alloc]
++          initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless
++          backing:NSBackingStoreBuffered defer:NO];
++      panel_.releasedWhenClosed = NO;
++      panel_.opaque = NO;
++      panel_.backgroundColor = NSColor.clearColor;
++      panel_.hasShadow = YES;
++      panel_.appearance = anchor.effectiveAppearance;
++      panel_.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
++                                  NSWindowCollectionBehaviorTransient;
++      auto* surface = [[HeliumFooterPanelSurface alloc]
++          initWithFrame:controller.view.bounds];
++      surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      surface.contentAware = YES;
++      // Glass also draws a halo beyond its corners. Keep the window's
++      // alpha silhouette rounded so AppKit shadows only the panel.
++      surface.wantsLayer = YES;
++      surface.layer.cornerRadius = surface.materialCornerRadius;
++      surface.layer.masksToBounds = YES;
++      panel_.contentView = surface;
++      controller.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      [surface.chromeContentView addSubview:controller.view];
++      [surface setRevealFraction:1];
++      [positioning_window addChildWindow:panel_ ordered:NSWindowAbove];
++      [panel_ invalidateShadow];
++      auto weak_widget = GetWidget()->GetWeakPtr();
++      fullscreen_observer_ = [NSNotificationCenter.defaultCenter
++          addObserverForName:NSWindowWillExitFullScreenNotification
++                      object:browser->GetWidget()->GetNativeWindow().GetNativeNSWindow()
++                       queue:nil
++                  usingBlock:^(NSNotification*) {
++        if (weak_widget)
++          weak_widget->Close();
++      }];
++    } else {
++      popover_delegate_ = [[HeliumToolbarPopoverDelegate alloc]
++          initWithWidget:GetWidget()->GetWeakPtr()];
++      popover_ = [[NSPopover alloc] init];
++      // The browser can reclaim key focus during toolbar activation. Downloads
++      // dismisses on outside input and app deactivation using the real window.
++      popover_.behavior = anchor_rect_ ? NSPopoverBehaviorApplicationDefined
++                                      : NSPopoverBehaviorTransient;
++      popover_.delegate = popover_delegate_;
++      popover_.appearance = anchor.effectiveAppearance;
++      popover_.contentViewController = controller;
++      popover_.contentSize = content_size;
++      [popover_ showRelativeToRect:positioning_rect
++                           ofView:positioning_view
++                    preferredEdge:preferred_edge];
++      if (!popover_.shown) {
++        GetWidget()->Close();
++        return;
++      }
+     }
+     // BridgedContentView clears its size when it moves into an NSWindow
+@@ -3997,13 +4316,22 @@ class ToolbarPopoverWidget : public view
+   void SetBounds(const gfx::Rect& bounds) override {
+     NativeWidgetMac::SetBounds(bounds);
+-    if (popover_) {
+-      popover_.contentSize = NativeWidgetMac::GetClientAreaBoundsInScreen()
+-                                 .size()
+-                                 .ToCGSize();
++    if (panel_ || popover_) {
++      const NSSize size = NativeWidgetMac::GetClientAreaBoundsInScreen()
++                              .size().ToCGSize();
++      if (panel_) {
++        // Keep the lower edge attached as downloads are added or removed.
++        NSRect frame = panel_.frame;
++        if (panel_align_right_)
++          frame.origin.x = NSMaxX(frame) - size.width;
++        frame.size = size;
++        [panel_ setFrame:frame display:YES];
++      } else {
++        popover_.contentSize = size;
++      }
+     }
+   }
+ 
+   gfx::Rect GetClientAreaBoundsInScreen() const override {
+-    NSView* contents = popover_.contentViewController.view;
++    NSView* contents = PopoverContent();
+     NSWindow* window = contents.window;
+     return window ? gfx::ScreenRectFromNSRect(
+@@ -4015,5 +4343,5 @@ class ToolbarPopoverWidget : public view
+ 
+   gfx::Rect GetWindowBoundsInScreen() const override {
+-    NSWindow* window = popover_.contentViewController.view.window;
++    NSWindow* window = PopoverContent().window;
+     return window ? gfx::ScreenRectFromNSRect(window.frame)
+                   : NativeWidgetMac::GetWindowBoundsInScreen();
+@@ -4026,5 +4354,5 @@ class ToolbarPopoverWidget : public view
+ 
+   void Activate() override {
+-    [popover_.contentViewController.view.window makeKeyWindow];
++    [PopoverContent().window makeKeyWindow];
+   }
+ 
+@@ -4058,6 +4386,10 @@ class ToolbarPopoverWidget : public view
+   void OnWindowDestroying(gfx::NativeWindow) override { ClosePopover(); }
+ 
++  NSView* PopoverContent() const {
++    return panel_ ? panel_.contentView : popover_.contentViewController.view;
++  }
++
+   void ClosePopover() {
+-    if (!popover_) {
++    if (!popover_ && !panel_) {
+       return;
+     }
+@@ -4075,4 +4407,10 @@ class ToolbarPopoverWidget : public view
+       app_deactivation_observer_ = nil;
+     }
++    if (panel_) {
++      [NSNotificationCenter.defaultCenter removeObserver:fullscreen_observer_];
++      fullscreen_observer_ = nil;
++      [panel_.parentWindow removeChildWindow:panel_];
++      [panel_ orderOut:nil];
++    }
+     popover_.delegate = nil;
+     [popover_ close];
+@@ -4083,4 +4421,5 @@ class ToolbarPopoverWidget : public view
+     SetNativeWindowProperty(
+         views::NativeWidgetMacNSWindowHost::kMovedContentNSView, nullptr);
++    panel_ = nil;
+     popover_ = nil;
+     popover_delegate_ = nil;
+@@ -4096,4 +4435,7 @@ class ToolbarPopoverWidget : public view
+   const base::RepeatingCallback<void(views::View*)> configure_;
+   const views::VectorIconRenderer icon_renderer_;
++  bool panel_align_right_ = false;
++  HeliumKeyablePanel* __strong panel_;
++  id __strong fullscreen_observer_;
+   NSPopover* __strong popover_;
+   id __strong escape_monitor_;
+@@ -4313,5 +4655,5 @@ CABasicAnimation* AddressFocusAnimation(
+   HeliumGlassAddressField* _address;
+   NSView* _addressContainer;
+-  NSMutableArray<NSButton*>* _suggestions;
++  NSMutableArray<HeliumNativeResultRow*>* _suggestions;
+   std::unique_ptr<AutocompleteController> _autocomplete;
+   std::unique_ptr<HeliumGlassAutocompleteObserver> _observer;
+@@ -4319,4 +4661,6 @@ CABasicAnimation* AddressFocusAnimation(
+   std::string _scopeKeyword;
+   BOOL _scopeWasTyped;
++  HeliumKeyablePanel* _tabPanel;
++  base::ScopedClosureRunner _sidebarHold;
+   BOOL _selectionIsExplicit;
+   HeliumNativeScopePill *_scopePill;
+@@ -4332,8 +4676,10 @@ CABasicAnimation* AddressFocusAnimation(
+   HeliumAddressLeadingIcon* _focusedIcon;
+   NSImage* _defaultPageSymbol;
++  NSImage* _tabPageSymbol;
+   NSImage* _searchSymbol;
+   HeliumHeaderSymbolButton* _reload;
+   HeliumToolbarWindowActivation* _activation;
+ }
++@synthesize tabContentShift = _tabContentShift;
+ 
+ - (void)viewDidMoveToWindow {
+@@ -4492,4 +4838,7 @@ CABasicAnimation* AddressFocusAnimation(
+     HeliumFloatingAddressBar* owner = weakSelf;
+     if (owner && [owner isEditing]) {
++      if (owner->_tabPanel && owner->_address.preservingFocus &&
++          owner->_tabPanel.parentWindow.isKeyWindow)
++        return;
+       [owner->_address cancelFocusRestoration];
+       [owner.window makeFirstResponder:nil];
+@@ -4565,5 +4914,5 @@ CABasicAnimation* AddressFocusAnimation(
+     return;
+   }
+-  NSImage* image = _defaultPageSymbol;
++  NSImage* image = _tabPanel && _tabPageSymbol ? _tabPageSymbol : _defaultPageSymbol;
+   auto* contents = _browserView->GetActiveWebContents();
+   auto* entry =
+@@ -4637,6 +4986,14 @@ CABasicAnimation* AddressFocusAnimation(
+   _reload.hidden = !show_reload;
+   const CGFloat outset = [self horizontalOutset];
++  const CGFloat reduction = editing && SidebarToolbar(_browserView.get())
++                                ? kSidebarPaddingReduction : 0;
+   NSRect site_frame = _siteInfo.frame;
+   site_frame.origin.x = 2 + outset;
++  if (_tabPanel) {
++    const NSRect icon = [self convertRect:[self.window convertRectFromScreen:self.tabIconSource]
++                                  fromView:nil];
++    site_frame.origin.x = NSMidX(icon) + self.tabContentShift - NSWidth(site_frame) / 2;
++  }
++  site_frame.origin.y = self.resultsAbove ? 2 : NSHeight(_controls.bounds) - 34;
+   _siteInfo.frame = site_frame;
+   _focusedIcon.frame = site_frame;
+@@ -4645,7 +5002,19 @@ CABasicAnimation* AddressFocusAnimation(
+   _reload.frame = reload_frame;
+   NSRect address_frame = _addressContainer.frame;
++  address_frame.size.height = _address.cell.cellSize.height;
++  address_frame.origin.y = (self.resultsAbove ? 0 : NSHeight(_controls.bounds) - 36) +
++                            (36 - NSHeight(address_frame)) / 2;
+   // Keep the editor's fixed 2 pt scroll inset, and line up the text with
+   // the suggestion titles in the wider capsule.
+   address_frame.origin.x = (editing ? 38 : 40) + outset;
++  if (_tabPanel && !NSIsEmptyRect(self.tabLabelSource)) {
++    const NSRect label = [self convertRect:[self.window convertRectFromScreen:self.tabLabelSource]
++                                   fromView:nil];
++    address_frame.origin.x = NSMinX(label) + self.tabContentShift - 2;
++    // Views rounds the top of an odd-height line down to a whole point.
++    // AppKit's unflipped coordinates round the other way. Keep the field
++    // on the tab's baseline instead of centering it half a point lower.
++    address_frame.origin.y = std::ceil(NSMidY(label) - NSHeight(address_frame) / 2);
++  }
+   // Keep the leading control fixed as results widen the glass. Editing can
+   // use the full trailing edge of the wider capsule as well as Reload's slot.
+@@ -4654,5 +5023,5 @@ CABasicAnimation* AddressFocusAnimation(
+   address_frame.size.width = std::max<CGFloat>(
+       0, NSWidth(_controls.bounds) - NSMinX(address_frame) -
+-             (show_reload ? 40 : 8) - (editing ? 0 : outset));
++             (show_reload ? 40 : 8 - reduction) - (editing ? 0 : outset));
+   _addressContainer.frame = address_frame;
+   NSRect field_bounds = _addressContainer.bounds;
+@@ -4665,4 +5034,15 @@ CABasicAnimation* AddressFocusAnimation(
+   _address.frame =
+       editing ? HeliumAddressEditingFrame(field_bounds) : field_bounds;
++  // Use the actual input columns after display clamping. Keep the row
++  // background and hit target at their standard insets.
++  if (editing) {
++    const CGFloat textX = NSMinX(address_frame) + NSMinX(_address.frame);
++    for (HeliumNativeResultRow* row in _suggestions) {
++      const CGFloat left = NSMinX(row.frame);
++      [row alignIconCenter:NSMidX(site_frame) - left
++                textOrigin:textX - left
++          paddingReduction:reduction];
++    }
++  }
+   [self layoutScope];
+   self.contentAware = _browserView->GetProfile()->GetPrefs()->GetBoolean(
+@@ -4679,4 +5059,6 @@ CABasicAnimation* AddressFocusAnimation(
+   _browserView.reset();
+   _editing = NO;
++  [self hideTabPanel];
++  _sidebarHold.RunAndReset();
+   [_address cancelFocusRestoration];
+   _address.delegate = nil;
+@@ -4716,4 +5098,6 @@ CABasicAnimation* AddressFocusAnimation(
+ - (CGFloat)horizontalOutset {
+   // Expand around the fixed header controls to align the padded result rows.
++  if ([self isEditing] && SidebarToolbar(_browserView.get()))
++    return kSidebarAddressOutset;
+   return _results.empty() ? 0 : kAddressResultOutset;
+ }
+@@ -4762,5 +5146,27 @@ CABasicAnimation* AddressFocusAnimation(
+     [layer addAnimation:motion forKey:key];
+   };
+-  const CGFloat offset = previousTextOrigin - [self addressTextOriginInWindow];
++  CGFloat offset = previousTextOrigin - [self addressTextOriginInWindow];
++  NSPoint iconDelta = NSZeroPoint;
++  if (SidebarToolbar(_browserView.get())) {
++    // A tab's label is leading-aligned. Compact pins have no text, so
++    // reveal their URL alongside the moving icon, never from the center.
++    if (!_editing)
++      return;
++    const NSRect icon = [self.window convertRectFromScreen:self.tabIconSource];
++    const NSRect label = [self.window convertRectFromScreen:self.tabLabelSource];
++    const NSRect target = [_focusedIcon convertRect:_focusedIcon.bounds toView:nil];
++    iconDelta = NSMakePoint(NSMidX(icon) - NSMidX(target), NSMidY(icon) - NSMidY(target));
++    const CGFloat startX = NSIsEmptyRect(label) ? NSMaxX(icon) + 7 : NSMinX(label);
++    offset = startX - [self addressTextOriginInWindow];
++    if (_tabPanel) {
++      // The whole surface carries the horizontal motion, including results.
++      offset = 0;
++      iconDelta.x = 0;
++    } else if (!NSIsEmptyRect(label)) {
++      const NSRect field = [_address convertRect:_address.bounds toView:nil];
++      add(_addressContainer.layer, @"transform.translation.y",
++          AddressFocusAnimation(@"transform.translation.y", NSMidY(label) - NSMidY(field), 0));
++    }
++  }
+   add(_addressContainer.layer, kAddressTextTranslation,
+       AddressFocusAnimation(kAddressTextTranslation, offset, 0));
+@@ -4776,7 +5182,7 @@ CABasicAnimation* AddressFocusAnimation(
+       AddressFocusAnimation(@"transform.scale", 0, 1),
+       AddressFocusAnimation(kAddressTextTranslation,
+-                            (.5 - anchor.x) * size.width, 0),
++                            (.5 - anchor.x) * size.width + iconDelta.x, 0),
+       AddressFocusAnimation(@"transform.translation.y",
+-                            (.5 - anchor.y) * size.height, 0),
++                            (.5 - anchor.y) * size.height + iconDelta.y, 0),
+     ];
+     add(layer, kAddressIconPop, pop);
+@@ -4789,4 +5195,104 @@ CABasicAnimation* AddressFocusAnimation(
+ }
+ 
++- (BOOL)usesTabPanel {
++  return _tabPanel != nil;
++}
++
++- (void)showTabPanel:(NSWindow*)parent bounds:(NSRect)bounds {
++  // Leave the full blur and its downward offset inside the transparent
++  // panel. The editor's own frame and hit area stay anchored to the tab.
++  constexpr CGFloat padding = 40;
++  const NSRect outer = NSInsetRect(bounds, -padding, -padding);
++  if (!_tabPanel) {
++    // Keep the source tab's type size and fallback artwork. The text and
++    // result column positions already come from the actual tab bounds.
++    if (!_tabPageSymbol)
++      _tabPageSymbol = helium::NativeMenuFallbackGlobe();
++    const auto font = GetSidebarFont(views::Label::GetDefaultFontList());
++    _address.font = (__bridge NSFont*)font.GetPrimaryFont().GetCTFont();
++    _tabPanel = [[HeliumKeyablePanel alloc]
++        initWithContentRect:outer styleMask:NSWindowStyleMaskBorderless
++        backing:NSBackingStoreBuffered defer:NO];
++    _tabPanel.releasedWhenClosed = NO;
++    _tabPanel.opaque = NO;
++    _tabPanel.backgroundColor = NSColor.clearColor;
++    _tabPanel.hasShadow = NO;
++    _tabPanel.hidesOnDeactivate = NO;
++    _tabPanel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
++                                   NSWindowCollectionBehaviorTransient;
++    _address.restoresPopupKeyWindow = YES;
++    [_tabPanel.contentView addSubview:self];
++    [parent addChildWindow:_tabPanel ordered:NSWindowAbove];
++    // Reset presentation only on attachment. Repeating this while results
++    // arrive would remove the opening animation from the material layer.
++    [self setRevealFraction:1];
++  }
++  if (!NSEqualRects(_tabPanel.frame, outer))
++    [_tabPanel setFrame:outer display:NO];
++  self.frame = NSMakeRect(padding, padding, NSWidth(bounds), NSHeight(bounds));
++  self.hidden = NO;
++}
++
++- (void)hideTabPanel {
++  if (!_tabPanel)
++    return;
++  NSPanel* panel = _tabPanel;
++  [_material.layer removeAnimationForKey:@"sidebarSlide"];
++  _tabPanel = nil;
++  _address.font = [NSFont systemFontOfSize:13];
++  _address.restoresPopupKeyWindow = NO;
++  NSWindow* parent = panel.parentWindow;
++  const BOOL restore = panel.isKeyWindow && NSApp.active && parent.isVisible;
++  [self removeFromSuperview];
++  [parent removeChildWindow:panel];
++  [panel orderOut:nil];
++  if (restore)
++    [parent makeKeyWindow];
++}
++
++- (void)holdSidebar {
++  if (!_sidebarHold && _browserView)
++    _sidebarHold = BrowserView::HoldChromeRevealForMenu(_browserView->GetWidget(), true);
++}
++- (void)morphFromTab {
++  if (NSIsEmptyRect(self.tabSource) || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
++    return;
++  NSRect source = [self convertRect:[self.window convertRectFromScreen:self.tabSource] fromView:nil];
++  const NSRect target = self.bounds;
++  if (NSIsEmptyRect(target))
++    return;
++  // Reveal the surface without rescaling the favicon or the field editor.
++  CAShapeLayer* clip = [CAShapeLayer layer];
++  clip.name = @"SidebarMorph";
++  clip.frame = target;
++  // The mask moves with the material. Keep its first frame on the tab.
++  if (_tabPanel)
++    source.origin.x += self.tabContentShift;
++  CGPathRef from = CGPathCreateWithRoundedRect(source, 9, 9, nullptr);
++  CGPathRef to = CGPathCreateWithRoundedRect(target, 18, 18, nullptr);
++  clip.path = to;
++  CABasicAnimation* motion = [CABasicAnimation animationWithKeyPath:@"path"];
++  motion.fromValue = (__bridge id)from;
++  motion.toValue = (__bridge id)to;
++  motion.duration = kAddressFocusDuration;
++  motion.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
++  _material.layer.mask = clip;
++  [_address noteFocusRingMaskChanged];
++  [CATransaction begin];
++  [CATransaction setCompletionBlock:^{
++    if (self->_material.layer.mask == clip) {
++      self->_material.layer.mask = nil;
++      [self->_address noteFocusRingMaskChanged];
++    }
++  }];
++  if (_tabPanel && self.tabContentShift != 0) {
++    [_material.layer addAnimation:AddressFocusAnimation(
++        kAddressTextTranslation, -self.tabContentShift, 0) forKey:@"sidebarSlide"];
++  }
++  [clip addAnimation:motion forKey:@"sidebarMorph"];
++  [CATransaction commit];
++  CGPathRelease(from);
++  CGPathRelease(to);
++}
+ - (void)beginEditing {
+   if (!_browserView) {
+@@ -4812,4 +5318,5 @@ CABasicAnimation* AddressFocusAnimation(
+                 notificationWithName:NSControlTextDidChangeNotification
+                               object:_address]];
++  [_tabPanel makeKeyWindow];
+   [self.window makeFirstResponder:_address];
+   _address.currentEditor.alignment = NSTextAlignmentLeft;
+@@ -4835,5 +5342,6 @@ CABasicAnimation* AddressFocusAnimation(
+   const CGFloat width = std::min(_scopePill.fittingSize.width,
+                                  NSWidth(_addressContainer.bounds) * .4);
+-  _scopePill.frame = NSMakeRect(NSMinX(_addressContainer.frame), 4, width, 28);
++  _scopePill.frame = NSMakeRect(NSMinX(_addressContainer.frame),
++      NSMidY(_addressContainer.frame) - 14, width, 28);
+   NSRect field = _addressContainer.bounds;
+   field.origin.x = width + 8;
+@@ -4934,4 +5442,6 @@ CABasicAnimation* AddressFocusAnimation(
+   const CGFloat previousTextOrigin = [self presentedAddressTextOriginInWindow];
+   _editing = NO;
++  _sidebarHold.RunAndReset();
++  _material.layer.mask = nil;
+   [_address cancelFocusRestoration];
+   _scopeKeyword.clear();
+@@ -5015,4 +5525,6 @@ CABasicAnimation* AddressFocusAnimation(
+       append_bangs();
+   }
++  if (self.resultCapacity > 0 && _results.size() > static_cast<size_t>(self.resultCapacity))
++    _results.resize(self.resultCapacity);
+   _selected = 0;
+   _selectionIsExplicit = NO;
+@@ -5069,5 +5581,6 @@ CABasicAnimation* AddressFocusAnimation(
+     button.frame =
+         NSMakeRect(kHeliumNativeResultInset,
+-                   kHeliumNativeResultInset +
++                   self.resultsAbove ? 40 + kHeliumNativeResultRowHeight * i :
++                     kHeliumNativeResultInset +
+                        kHeliumNativeResultRowHeight * (_results.size() - i - 1),
+                    self.bounds.size.width - 2 * kHeliumNativeResultInset,
+@@ -5145,4 +5658,13 @@ CABasicAnimation* AddressFocusAnimation(
+       return YES;
+     }
++    // Closing the native editor can send a mouse-enter to the underlying
++    // tab even though the pointer hasn't left it.
++    if (SidebarToolbar(_browserView.get())) {
++      auto* tab = views::AsViewClass<TabView>(AddressTab(_browserView.get()));
++      if (tab && tab->GetBoundsInScreen().Contains(
++                     gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation))) {
++        tab->SuppressAddressUntilMouseExit();
++      }
++    }
+     [self.window makeFirstResponder:nil];
+     [self finishEditing];
+@@ -5167,5 +5689,5 @@ CABasicAnimation* AddressFocusAnimation(
+     _autocomplete->Stop(AutocompleteStopReason::kInteraction);
+     _selectionIsExplicit = YES;
+-    _selected = (_selected + (command == @selector(moveDown:) ? 1 : -1) +
++    _selected = (_selected + ((command == @selector(moveDown:)) != self.resultsAbove ? 1 : -1) +
+                  static_cast<NSInteger>(_results.size())) %
+                 static_cast<NSInteger>(_results.size());
+@@ -5214,6 +5736,16 @@ CABasicAnimation* AddressFocusAnimation(
+     return;
+   }
+-  const NSRect anchor = [self.window
++  // The tab's site button is painted by Views. Anchor to its screen
++  // bounds in the browser, since the editing surface is hidden on release.
++  const bool from_tab = SidebarToolbar(_browserView.get()) &&
++                        !NSIsEmptyRect(self.tabIconSource);
++  const NSRect anchor = from_tab ? self.tabIconSource : [self.window
+       convertRectToScreen:[_siteInfo convertRect:_siteInfo.bounds toView:nil]];
++  NSView* anchor_view = from_tab
++      ? _browserView->GetWidget()->GetNativeWindow().GetNativeNSWindow().contentView
++      : _siteInfo;
++  std::optional<gfx::Rect> tab_anchor;
++  if (from_tab)
++    tab_anchor = gfx::ScreenRectFromNSRect(anchor);
+   auto specification =
+       PageInfoBubbleSpecification::Builder(
+@@ -5228,6 +5760,6 @@ CABasicAnimation* AddressFocusAnimation(
+           std::move(specification),
+           base::BindOnce(
+-              [](gfx::NativeView anchor, views::Widget::InitParams* params,
+-                 views::Widget* widget) {
++              [](gfx::NativeView anchor, std::optional<gfx::Rect> tab_anchor,
++                 views::Widget::InitParams* params, views::Widget* widget) {
+                 auto* bubble = params->delegate->AsBubbleDialogDelegate();
+                 bubble->SetArrow(views::BubbleBorder::NONE);
+@@ -5245,10 +5777,10 @@ CABasicAnimation* AddressFocusAnimation(
+                 params->native_widget =
+                     new ToolbarPopoverWidget(
+-                        widget, anchor.GetNativeNSView(), std::nullopt,
++                        widget, anchor.GetNativeNSView(), tab_anchor,
+                         /*reveal_top=*/true,
+                         base::BindRepeating(ConfigureSiteInfoPopoverContent),
+                         RenderSiteInfoSymbol);
+               },
+-              gfx::NativeView(_siteInfo)))
++              gfx::NativeView(anchor_view), tab_anchor))
+           ->GetWidget();
+   _siteInfoWidget = widget->GetWeakPtr();
+@@ -6288,7 +6820,20 @@ bool BrowserFrameViewMac::FocusFloatingA
+     return false;
+   }
++  auto* view = GetBrowserView();
++  const bool sidebar = SidebarToolbar(view);
++  auto hold = sidebar ? BrowserView::HoldChromeRevealForMenu(view->GetWidget(), true)
++                      : base::ScopedClosureRunner();
++  if (sidebar) {
++    if (auto* tab = AddressTab(view))
++      tab->ScrollViewToVisible();
++  }
++  const bool opening = ![floating_address_bar_ isEditing];
+   floating_address_focus_requested_ = true;
+   UpdateFloatingAddressBar();
++  if (sidebar)
++    [floating_address_bar_ holdSidebar];
+   [floating_address_bar_ beginEditing];
++  if (opening && sidebar)
++    [floating_address_bar_ morphFromTab];
+   floating_address_focus_requested_ = false;
+   return floating_address_bar_ != nil;
+@@ -6301,4 +6846,13 @@ bool BrowserView::ShowFloatingSiteInform
+ 
+ bool BrowserFrameViewMac::ShowFloatingSiteInformation() {
++  if (SidebarToolbar(GetBrowserView())) {
++    auto hold = BrowserView::HoldChromeRevealForMenu(GetBrowserView()->GetWidget(), true);
++    floating_address_focus_requested_ = true;
++    UpdateFloatingAddressBar();
++    floating_address_focus_requested_ = false;
++    [floating_address_bar_ showSiteInfo:nil];
++    UpdateFloatingAddressBar();
++    return true;
++  }
+   if (!floating_address_bar_ || floating_address_bar_.hidden) {
+     return false;
+@@ -6310,5 +6864,8 @@ bool BrowserFrameViewMac::ShowFloatingSi
+ void BrowserFrameViewMac::UpdateFloatingAddressBar() {
+   auto* browser_view = GetBrowserView();
+-  if (!GetWidget() || GetWidget()->IsClosed() || !browser_view->toolbar()) {
++  // Pinned-action migration can synchronously request a reveal while
++  // ToolbarView::Init is still binding navigation preferences.
++  if (!GetWidget() || GetWidget()->IsClosed() || !browser_view->initialized() ||
++      !browser_view->toolbar()) {
+     return;
+   }
+@@ -6357,11 +6914,30 @@ void BrowserFrameViewMac::UpdateFloating
+   const bool editing =
+       floating_address_focus_requested_ || [floating_address_bar_ isEditing];
++  const bool in_sidebar = SidebarToolbar(browser_view);
++  const int controls_right =
++      16 + base::ClampCeil(helium::NativeWindowControlsWidth(
++               GetWidget()->GetNativeWindow().GetNativeNSWindow()));
++  const int tools_start = controls_right - 4;
++  const int tools_width = in_sidebar ? sidebar_toolbar::kButtonSize *
++      (ShowsNativeTabSearch(browser_view) +
++       browser_view->GetProfile()->GetPrefs()->GetBoolean(
++           prefs::kShowVerticalTabsCollapseButton)) : 0;
++  int navigation_width = FloatingNavigationWidth(browser_view);
++  // Set the header minimum without overwriting the user's saved width.
++  if (auto* strip = browser_view->GetSidebarView()) {
++    const int minimum = in_sidebar ? tools_start + tools_width +
++        navigation_width + sidebar_toolbar::kEdgeInset : 0;
++    if (strip->GetProperty(sidebar_toolbar::kHeaderMinWidth) != minimum) {
++      strip->SetProperty(sidebar_toolbar::kHeaderMinWidth, minimum);
++      strip->InvalidateLayout();
++    }
++  }
+   if (!HasFloatingAddressBar() ||
+-      (!browser_view->IsZenModeTopChromePinned() && !editing &&
++      (!in_sidebar && !browser_view->IsZenModeTopChromePinned() && !editing &&
+        !dragging && !resizing && !window_menu_open && !customize_open &&
+        ((!GetWidget()->IsActive() && !command_bar_open && !bubble_open) ||
+         !NSApp.active))) {
+     UpdateFloatingToolbar(gfx::Rect(), false,
+-                          FloatingNavigationWidth(browser_view),
++                          navigation_width,
+                           floating_toolbar_target_bounds_.width());
+     UpdateFloatingWindowControls(false);
+@@ -6404,8 +6980,4 @@ void BrowserFrameViewMac::UpdateFloating
+   }
+   content.Intersect(header_area);
+-  // Fixed traffic lights have priority when the left sidebar is absent.
+-  const int controls_right =
+-      16 + base::ClampCeil(helium::NativeWindowControlsWidth(
+-               GetWidget()->GetNativeWindow().GetNativeNSWindow()));
+   const int top = kGlassControlInset + TopUIFullscreenYOffset();
+   const int pill_width =
+@@ -6442,5 +7014,13 @@ void BrowserFrameViewMac::UpdateFloating
+   auto* toolbar_layout =
+       static_cast<FloatingToolbarLayout*>(toolbar_contents->GetLayoutManager());
+-  int navigation_width = FloatingNavigationWidth(browser_view);
++  static_assert(sidebar_toolbar::kButtonSize == helium::toolbar_button::kHighlightSize);
++  const int grid_width = in_sidebar
++      ? std::max(sidebar_toolbar::kButtonSize,
++                 browser_view->GetSidebarView()->width() - 2 * sidebar_toolbar::kEdgeInset)
++      : 0;
++  toolbar_layout->SetGridWidth(grid_width);
++  if (auto* strip = static_cast<VerticalTabStripRegionView*>(browser_view->GetSidebarView())) {
++    strip->footer()->SetToolbarHeight(in_sidebar ? toolbar_contents->GetPreferredSize().height() : 0);
++  }
+   const int menu_width = toolbar_layout->MenuWidth();
+   const int optional_width = bar_region.width() -
+@@ -6450,10 +7030,10 @@ void BrowserFrameViewMac::UpdateFloating
+   // width from the leading end of the action row. If the reserved controls
+   // alone leave less than 400 points, drop both pills in the same layout.
+-  if (optional_width < 0) {
++  if (!in_sidebar && optional_width < 0) {
+     navigation_width = 0;
+   }
+   const bool dragging_action = FloatingToolbarWidget::IsDraggingOrLanding(
+       floating_toolbar_widget_.get());
+-  if (!dragging_action) {
++  if (!in_sidebar && !dragging_action) {
+     // Without an ellipsis, only spend the inter-pill gap when an action fits.
+     toolbar_layout->SetWidthBudget(
+@@ -6482,5 +7062,5 @@ void BrowserFrameViewMac::UpdateFloating
+   const int address_outset =
+       floating_address_bar_ ? [floating_address_bar_ horizontalOutset] : 0;
+-  const gfx::Rect bounds(
++  gfx::Rect bounds(
+       address_left + (address_right - address_left - capsule_width) / 2 -
+           address_outset,
+@@ -6543,5 +7123,5 @@ void BrowserFrameViewMac::UpdateFloating
+                                 helium::IsWithinNativeTopChromeRetention(
+                                     cursor.y(), bounds.bottom());
+-  if (host && host->GetVisible()) {
++  if (!in_sidebar && host && host->GetVisible()) {
+     host->SetBoundsRect(bounds);
+     [floating_address_bar_ refresh];
+@@ -6551,5 +7131,5 @@ void BrowserFrameViewMac::UpdateFloating
+   // native menu. In particular, dragging the sidebar must not reveal a hidden
+   // header. Geometry still updates throughout the gesture.
+-  const bool present = browser_view->IsTopChromeRevealHeldForMenu() ||
++  const bool present = in_sidebar ? editing : browser_view->IsTopChromeRevealHeldForMenu() ||
+       browser_view->IsZenModeTopChromePinned() || customize_open ||
+       ((dragging || resizing || window_menu_open)
+@@ -6558,7 +7138,23 @@ void BrowserFrameViewMac::UpdateFloating
+                 editing || ([floating_address_bar_ isPresented] &&
+                             (bubble_open || tab_search_open)));
+-  UpdateFloatingToolbar(bar_region, present, navigation_width, toolbar_width);
+-  UpdateFloatingWindowControls(present);
+-  UpdateFloatingSidebar(present, toolbar_toggle_bounds);
++  const bool side_visible = !side.IsEmpty() && browser_view->GetSideChromeRevealRatio() > 0;
++  if (in_sidebar) {
++    const int begin = side.x() + tools_start;
++    const int end = side.right() - sidebar_toolbar::kEdgeInset;
++    // Leave surplus space between the sidebar tools and navigation.
++    constexpr int button_size = sidebar_toolbar::kButtonSize;
++    const int button_y = top + (height - button_size) / 2;
++    const gfx::Rect nav_region(end - navigation_width, button_y,
++                               navigation_width, button_size);
++    UpdateFloatingSidebar(side_visible,
++        gfx::Rect(begin, button_y, tools_width, button_size));
++    UpdateFloatingToolbar(nav_region, side_visible, navigation_width, toolbar_width);
++    // Both mounting sides use the sidebar's own reveal and origin.
++    UpdateFloatingWindowControls(false);
++  } else {
++    UpdateFloatingToolbar(bar_region, present, navigation_width, toolbar_width);
++    UpdateFloatingWindowControls(present);
++    UpdateFloatingSidebar(present, toolbar_toggle_bounds);
++  }
+   const bool needs_cursor_poll = browser_view->IsZenModeTopChromePinned()
+       ? (browser_view->GetSideChromeRevealRatio() > 0 &&
+@@ -6583,10 +7179,117 @@ void BrowserFrameViewMac::UpdateFloating
+       host->Attach(gfx::NativeView(floating_address_bar_));
+     }
++    bool use_panel = false;
++    if (in_sidebar) {
++      auto* tab = AddressTab(browser_view);
++      gfx::Rect source = tab && tab->GetWidget() ? tab->GetBoundsInScreen() : gfx::Rect();
++      if (tab && tab->GetWidget()) {
++        floating_address_bar_.tabSource = gfx::ScreenRectToNSRect(source);
++        floating_address_bar_.tabIconSource = floating_address_bar_.tabSource;
++        floating_address_bar_.tabLabelSource = NSZeroRect;
++        for (views::View* child : tab->children()) {
++          if (views::AsViewClass<TabIcon>(child) && !child->bounds().IsEmpty())
++            floating_address_bar_.tabIconSource =
++                gfx::ScreenRectToNSRect(child->GetBoundsInScreen());
++          if (child->GetVisible() && child->GetProperty(views::kElementIdentifierKey) ==
++                                         kVerticalTabTitleElementId)
++            floating_address_bar_.tabLabelSource =
++                gfx::ScreenRectToNSRect(child->GetBoundsInScreen());
++        }
++      }
++      source = views::View::ConvertRectFromScreen(browser_view, source);
++      if (source.IsEmpty())
++        source = gfx::Rect(side.x() + 8, top + 48,
++                           std::max(1, side.width() - 16), 36);
++      const int input_y = std::clamp(source.CenterPoint().y() - 18, 0,
++                                     std::max(0, browser_view->height()-36));
++      // Anchor the text and icon separately. Their spacing in a tab is
++      // tighter than in the centered toolbar. Reserve the results inset even
++      // before the first match arrives so typing never shifts either one.
++      const bool panel_layout = !right_sidebar && tab && tab->GetWidget() &&
++          !NSIsEmptyRect(floating_address_bar_.tabLabelSource);
++      use_panel = panel_layout && [floating_address_bar_ isEditing];
++      const gfx::Rect display = gfx::ScreenRectFromNSRect(window.screen.visibleFrame);
++      auto screen_input = gfx::Rect(0, input_y, 1, 36);
++      views::View::ConvertRectToScreen(browser_view, &screen_input);
++      const int below = panel_layout ? display.bottom() - screen_input.bottom() - 6
++                                  : browser_view->height() - input_y - 36;
++      const int above = panel_layout ? screen_input.y() - display.y() - 6 : input_y;
++      if (![floating_address_bar_ isEditing]) {
++        floating_address_bar_.resultsAbove = below < 12 + 6 * kHeliumNativeResultRowHeight &&
++                                            above > below;
++        const int room = floating_address_bar_.resultsAbove ? above : below;
++        floating_address_bar_.resultCapacity = std::clamp<int>(
++            (room - 12) / kHeliumNativeResultRowHeight, 1, 6);
++      }
++      int w = std::min(std::max(1, browser_view->width()-16),
++          std::max(source.width(), kPreferredMinimumCapsuleWidth) + 2 * address_outset);
++      int x = right_sidebar ? source.right() - w + address_outset : source.x() - address_outset;
++      if (use_panel) {
++        // Leave equal space on either side of the row contents.
++        constexpr int kResultIconCenter =
++            kHeliumNativeResultInset + (12 - kSidebarPaddingReduction) + 8;
++        const auto icon =
++            gfx::ScreenRectFromNSRect(floating_address_bar_.tabIconSource);
++        w = std::min(std::max(1, display.width() - 12),
++            std::max(source.width(), kPreferredMinimumCapsuleWidth) + 2 * kSidebarAddressOutset);
++        const int ideal_left = icon.CenterPoint().x() - kResultIconCenter;
++        const int left = std::clamp(ideal_left, display.x() + 6,
++            std::max(display.x() + 6, display.right() - w - 6));
++        floating_address_bar_.tabContentShift = left - ideal_left;
++        x = left - screen_input.x();
++      } else {
++        x = std::clamp(x, 8, std::max(8, browser_view->width()-w-8));
++      }
++      bounds = gfx::Rect(x, input_y - (floating_address_bar_.resultsAbove ? bounds.height()-36 : 0),
++                         w, bounds.height());
++    } else {
++      floating_address_bar_.resultsAbove = NO;
++      floating_address_bar_.resultCapacity = 0;
++    }
++    if (use_panel) {
++      auto screen = bounds;
++      views::View::ConvertRectToScreen(browser_view, &screen);
++      if (host->native_view()) {
++        if (floating_sidebar_widget_) {
++          NSView* controls = floating_sidebar_widget_->GetNativeWindow().GetNativeNSWindow().contentView;
++          if ([controls.layer.mask.name isEqualToString:@"SidebarAddress"])
++            controls.layer.mask = nil;
++        }
++        host->SetVisible(false);
++        host->Detach();
++      }
++      [floating_address_bar_ showTabPanel:window bounds:gfx::ScreenRectToNSRect(screen)];
++      [floating_address_bar_ refresh];
++      floating_drag_region_.addressBounds = NSZeroRect;
++      return;
++    }
++    if ([floating_address_bar_ usesTabPanel]) {
++      [floating_address_bar_ hideTabPanel];
++      host->Attach(gfx::NativeView(floating_address_bar_));
++    }
++    if (in_sidebar && floating_sidebar_widget_) {
++      NSView* controls = floating_sidebar_widget_->GetNativeWindow().GetNativeNSWindow().contentView;
++      auto screen = bounds;
++      views::View::ConvertRectToScreen(browser_view, &screen);
++      NSRect cutout = [controls convertRect:[controls.window
++          convertRectFromScreen:gfx::ScreenRectToNSRect(screen)] fromView:nil];
++      CAShapeLayer* mask = [CAShapeLayer layer];
++      mask.name = @"SidebarAddress";
++      mask.frame = controls.bounds;
++      mask.fillRule = kCAFillRuleEvenOdd;
++      CGMutablePathRef path = CGPathCreateMutable();
++      CGPathAddRect(path, nullptr, controls.bounds);
++      CGPathAddRoundedRect(path, nullptr, cutout, 16, 16);
++      mask.path = path;
++      CGPathRelease(path);
++      controls.layer.mask = mask;
++    }
+     host->SetBoundsRect(bounds);
+     [floating_address_bar_ refresh];
+     host->SetVisible(true);
+-    [floating_address_bar_ setPresented:YES];
+-    floating_navigation_.appearance = FloatingChromeAppearance(GetBrowserView());
+-    floating_toolbar_material_.appearance = FloatingChromeAppearance(GetBrowserView());
++    if (in_sidebar && ![floating_address_bar_ isPresented])
++      [floating_address_bar_ setRevealFraction:1];
++    else
++      [floating_address_bar_ setPresented:YES];
+ 
+     floating_drag_region_.addressBounds =
+@@ -6595,7 +7298,20 @@ void BrowserFrameViewMac::UpdateFloating
+     return;
+   }
++  if ([floating_address_bar_ usesTabPanel]) {
++    [floating_address_bar_ setRevealFraction:0];
++    [floating_address_bar_ hideTabPanel];
++    if (host && !host->native_view())
++      host->Attach(gfx::NativeView(floating_address_bar_));
++  }
+   if (!host || !host->GetVisible()) {
+     return;
+   }
++  if (in_sidebar) {
++    // The tab already paints its unfocused state underneath the editor.
++    // Don't flash the centered resting address while returning to it.
++    [floating_address_bar_ setRevealFraction:0];
++    host->SetVisible(false);
++    return;
++  }
+   [floating_address_bar_ setPresented:NO];
+   if (floating_address_bar_.hidden) {
+@@ -6610,7 +7326,9 @@ void BrowserFrameViewMac::UpdateFloating
+   auto* view = GetBrowserView();
+   const bool eligible = HasFloatingAddressBar();
+-  const CGFloat side_reveal = view->IsVerticalTabStripRightAligned()
+-                                  ? 0
+-                                  : view->GetSideChromeRevealRatio();
++  const bool follow_sidebar = SidebarToolbar(view);
++  const CGFloat side_reveal =
++      follow_sidebar || !view->IsVerticalTabStripRightAligned()
++          ? view->GetSideChromeRevealRatio()
++          : 0;
+   auto* host = static_cast<views::NativeViewHost*>(
+       floating_window_controls_host_.view());
+@@ -6631,10 +7349,12 @@ void BrowserFrameViewMac::UpdateFloating
+     host->Attach(gfx::NativeView(floating_window_controls_));
+   }
+-  const gfx::Rect side = view->GetFloatingSidebarBounds();
+-  const int x =
+-      helium::kNativeWindowControlsLeadingMargin +
+-      (!view->IsVerticalTabStripRightAligned() && !presented && !side.IsEmpty()
+-           ? side.x()
+-           : 0);
++  gfx::Rect side = view->GetFloatingSidebarBounds();
++  if (follow_sidebar && view->IsZenModeSideChromePinnedForLayout()) {
++    auto* strip = view->GetSidebarView();
++    side = views::View::ConvertRectToTarget(strip, view, strip->GetLocalBounds());
++  }
++  const int x = helium::kNativeWindowControlsLeadingMargin +
++                (!presented && (follow_sidebar || !view->IsVerticalTabStripRightAligned())
++                     ? side.x() : 0);
+   // All controls follow the menu bar's live overlap.
+   const int y = 8 + TopUIFullscreenYOffset();
+@@ -6660,4 +7380,10 @@ void BrowserFrameViewMac::UpdateFloating
+ void BrowserFrameViewMac::EnsureFloatingToolbar() {
+   auto* toolbar = GetBrowserView()->toolbar();
++  bool host_content = false;
++  if (@available(macOS 27, *))
++    host_content = !SidebarToolbar(GetBrowserView());
++  if (floating_toolbar_widget_ &&
++      [floating_toolbar_material_ hostsViewsContent] != host_content)
++    ResetFloatingToolbar();
+   if (!floating_toolbar_widget_) {
+     floating_toolbar_owner_.SetView(toolbar);
+@@ -6692,7 +7418,6 @@ void BrowserFrameViewMac::EnsureFloating
+     auto* content = static_cast<BridgedContentView*>(window.contentView);
+     material_host->Attach(gfx::NativeView(floating_toolbar_material_));
+-    if (@available(macOS 27, *)) {
+-      // The widget still owns layout and the Views controls. Their native
+-      // content lives under AppKit glass in the browser window.
++    if (host_content) {
++      // The top toolbar's Views controls live under its AppKit glass.
+       floating_toolbar_widget_->SetNativeWindowProperty(
+           views::NativeWidgetMacNSWindowHost::kMovedContentNSView,
+@@ -6713,6 +7438,20 @@ void BrowserFrameViewMac::EnsureFloating
+     window.backgroundColor = NSColor.clearColor;
+   }
++  // Set the placement before attaching buttons so their first border and
++  // icon layout use the footer's square size instead of the glass pill's.
++  auto* root = floating_toolbar_widget_->GetContentsView();
++  const int direction = SidebarToolbar(GetBrowserView())
++      ? (GetBrowserView()->IsVerticalTabStripRightAligned()
++             ? views::kAboveLeft : views::kAboveRight)
++      : 0;
++  const bool changed_size =
++      (root->GetProperty(&views::kFooterPopupDirection) != 0) != (direction != 0);
++  root->SetProperty(&views::kFooterPopupDirection, direction);
+   toolbar->SetFloatingNavigation(true);
+-  toolbar->SetFloatingControlsHost(floating_toolbar_widget_->GetContentsView());
++  toolbar->SetFloatingControlsHost(root);
++  if (changed_size) {
++    floating_toolbar_widget_->ResetLastColorProviderKey();
++    floating_toolbar_widget_->ScheduleThemeChanged();
++  }
+ }
+ 
+@@ -6756,4 +7495,34 @@ void BrowserFrameViewMac::ResetFloatingT
+ }
+ 
++namespace {
++// Moving the child at its final size avoids a compositor resize and a new
++// tab layout at every tick. Only its visible part can paint over the parent.
++void ClipSlidingControls(NSWindow* window, NSWindow* parent, bool sliding) {
++  NSView* content = window.contentView;
++  if (!sliding) {
++    if ([content.layer.mask.name isEqualToString:@"SidebarSlide"])
++      content.layer.mask = nil;
++    return;
++  }
++  content.wantsLayer = YES;
++  const NSRect viewport = [parent convertRectToScreen:
++      [parent.contentView convertRect:parent.contentView.bounds toView:nil]];
++  NSRect local = [content convertRect:[window convertRectFromScreen:viewport]
++                             fromView:nil];
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  CALayer* mask = content.layer.mask;
++  if (![mask.name isEqualToString:@"SidebarSlide"]) {
++    mask = [CALayer layer];
++    mask.name = @"SidebarSlide";
++    mask.backgroundColor = NSColor.blackColor.CGColor;
++    mask.cornerRadius = GetSystemWindowRadius();
++    content.layer.mask = mask;
++  }
++  mask.frame = local;
++  [CATransaction commit];
++}
++}  // namespace
++
+ void BrowserFrameViewMac::UpdateFloatingToolbar(const gfx::Rect& region,
+                                                 bool presented,
+@@ -6761,5 +7530,6 @@ void BrowserFrameViewMac::UpdateFloating
+                                                 int width) {
+   auto* view = GetBrowserView();
+-  helium::SetNativeToastToolbarPresented(*view, presented,
++  const bool in_sidebar = SidebarToolbar(view);
++  helium::SetNativeToastToolbarPresented(*view, presented && !in_sidebar,
+                                          TopUIFullscreenYOffset());
+   auto* nav =
+@@ -6791,11 +7561,19 @@ void BrowserFrameViewMac::UpdateFloating
+   }
+   if (nav) {
++    [floating_navigation_ setFlatHeader:in_sidebar];
++    NSAppearance* appearance = FloatingChromeAppearance(view);
++    if (![floating_navigation_.appearance isEqual:appearance])
++      floating_navigation_.appearance = appearance;
+     floating_navigation_.themeTintColor = helium::NativeGlassThemeTintColor(view);
+     floating_navigation_.contentAware = view->GetProfile()->GetPrefs()->GetBoolean(
+         prefs::kHeliumContentAwareChrome);
+-    [floating_navigation_ refresh];
++    if (!in_sidebar)
++      [floating_navigation_ refresh];
+     const bool has_navigation = navigation_width > 0;
+     if (has_navigation) {
+-      [floating_navigation_ setPresented:presented];
++      if (in_sidebar)
++        [floating_navigation_ setRevealFraction:presented ? view->GetSideChromeRevealRatio() : 0];
++      else
++        [floating_navigation_ setPresented:presented];
+     } else {
+       [floating_navigation_ setRevealFraction:0];
+@@ -6805,10 +7583,12 @@ void BrowserFrameViewMac::UpdateFloating
+   }
+   if (drag) {
+-    floating_drag_region_.enabled = presented;
+-    drag->SetVisible(presented);
++    floating_drag_region_.enabled = presented && !in_sidebar;
++    drag->SetVisible(presented && !in_sidebar);
+   }
+   if (!region.IsEmpty() && nav) {
+     nav->SetBoundsRect(gfx::Rect(region.x(), region.y(),
+-                                 navigation_width, 36));
++                                 navigation_width, in_sidebar ? region.height() : 36));
++    if (in_sidebar)
++      [floating_navigation_ refresh];
+     // Cover the gap above controls even while the fullscreen menu bar lowers
+     // them. Only the controls move; the input shield stays at the window top.
+@@ -6860,5 +7640,5 @@ void BrowserFrameViewMac::UpdateFloating
+   NSWindow* window =
+       floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
+-  if (width == 0) {
++  if (width == 0 || (in_sidebar && !presented)) {
+     [floating_toolbar_material_ setRevealFraction:0];
+     [floating_toolbar_material_ setButtons:{}];
+@@ -6885,5 +7665,9 @@ void BrowserFrameViewMac::UpdateFloating
+       GetBrowserView()->GetProfile()->GetPrefs()->GetBoolean(
+           prefs::kHeliumContentAwareChrome);
+-  [floating_toolbar_material_ setPresented:presented];
++  [floating_toolbar_material_ setFlat:in_sidebar];
++  if (in_sidebar)
++    [floating_toolbar_material_ setRevealFraction:view->GetSideChromeRevealRatio()];
++  else
++    [floating_toolbar_material_ setPresented:presented];
+   material_host->SetVisible(presented || !floating_toolbar_material_.hidden);
+   if (!presented) {
+@@ -6896,14 +7680,25 @@ void BrowserFrameViewMac::UpdateFloating
+       ![floating_toolbar_material_.appearance isEqual:appearance]) {
+     window.appearance = appearance;
++    // The sidebar can appear without ever presenting the address editor.
++    // Record its scheme here so a slide does not rerasterize every icon.
++    floating_toolbar_material_.appearance = appearance;
+     window.contentView.appearance = appearance;
+     floating_toolbar_widget_->ResetLastColorProviderKey();
+     floating_toolbar_widget_->ScheduleThemeChanged();
+   }
+-  const BOOL reduceMotion =
+-      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+   if (presented) {
+     gfx::Rect bounds(region.right() - width, region.y(), width, 36);
++    if (in_sidebar) {
++      auto* strip = view->GetSidebarView();
++      auto rect = views::View::ConvertRectToTarget(strip, view, strip->GetLocalBounds());
++      const int rows_height = floating_toolbar_widget_->GetContentsView()->GetPreferredSize().height();
++      bounds = gfx::Rect(rect.x() + sidebar_toolbar::kEdgeInset,
++                         rect.bottom() - sidebar_toolbar::kEdgeInset - rows_height,
++                         width, rows_height);
++    }
++    const bool sliding = in_sidebar && view->GetSideChromeRevealRatio() < 1;
++    floating_toolbar_material_.sliding = sliding;
+     material_host->SetBoundsRect(bounds);
+-    window.ignoresMouseEvents = hosted_content;
++    window.ignoresMouseEvents = hosted_content || sliding;
+     floating_toolbar_material_.controlsWindow = window;
+     if (hosted_content) {
+@@ -6921,4 +7716,9 @@ void BrowserFrameViewMac::UpdateFloating
+       floating_toolbar_target_bounds_ = bounds;
+     }
++    if (in_sidebar) {
++      ClipSlidingControls(window, GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++                          sliding);
++      window.contentView.alphaValue = view->GetSideChromeRevealRatio();
++    }
+     floating_toolbar_widget_->LayoutRootViewIfNecessary();
+     if (layout_changed || !floating_toolbar_presented_) {
+@@ -6937,5 +7737,9 @@ void BrowserFrameViewMac::UpdateFloating
+                 floating_toolbar_widget_->GetNativeWindow());
+         host->OnVisibilityChanged(true);
++      } else if (in_sidebar) {
++        floating_toolbar_widget_->ShowInactive();
+       } else {
++        const BOOL reduceMotion =
++            NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+         // Chromium owns window alpha while waiting for a compositor frame.
+         window.contentView.alphaValue = 0;
+@@ -6951,4 +7755,6 @@ void BrowserFrameViewMac::UpdateFloating
+     [floating_toolbar_material_ setButtons:buttons];
+   } else if (floating_toolbar_presented_) {
++    const BOOL reduceMotion =
++        NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+     [floating_toolbar_material_ setButtons:{}];
+     window.ignoresMouseEvents = YES;
+@@ -7493,4 +8299,6 @@ void BrowserFrameViewMac::UpdateFloating
+     gfx::Rect bounds = views::View::ConvertRectToTarget(
+         sidebar, view, sidebar->GetLocalBounds());
++    const bool sliding = SidebarToolbar(view) && reveal < 1;
++    floating_sidebar_material_.sliding = sliding;
+     background->SetBoundsRect(bounds);
+     background->SetVisible(reveal > 0);
+@@ -7510,4 +8318,5 @@ void BrowserFrameViewMac::UpdateFloating
+     // Keep the existing tab geometry identical to the pinned sidebar.
+     const int header_clearance =
++        SidebarToolbar(view) ? 26 + sidebar_toolbar::kButtonSize / 2 + top_offset :
+         right ? 10 + top_offset
+               : std::max(0, 8 + 36 + top_offset - bounds.y());
+@@ -7516,11 +8325,19 @@ void BrowserFrameViewMac::UpdateFloating
+     // Row padding belongs inside the scrollable content. The native child
+     // window must not clip its scrollbar, edge hairlines or trailing rows.
++    int footer_clearance = 0;
++    if (SidebarToolbar(view) && floating_toolbar_widget_)
++      footer_clearance =
++          floating_toolbar_widget_->GetContentsView()->GetPreferredSize().height() +
++          sidebar_toolbar::kEdgeInset;
++    // AppKit and Views must agree on both insets, or every frame of
++    // the slide resizes the child twice and relays out all tabs.
+     floating_sidebar_material_.controlsInsets =
+-        NSEdgeInsetsMake(header_clearance, 0, 0, 0);
+-    bounds.Inset(gfx::Insets::TLBR(header_clearance, 0, 0, 0));
+-    // A child NSWindow is not clipped by its parent during the slide.
+-    bounds.Intersect(view->GetLocalBounds());
++        NSEdgeInsetsMake(header_clearance, 0, footer_clearance, 0);
++    bounds.Inset(gfx::Insets::TLBR(header_clearance, 0, footer_clearance, 0));
++    if (!sliding)
++      bounds.Intersect(view->GetLocalBounds());
+     views::View::ConvertRectToScreen(view, &bounds);
+-    floating_sidebar_widget_->SetBounds(bounds);
++    if (floating_sidebar_widget_->GetWindowBoundsInScreen() != bounds)
++      floating_sidebar_widget_->SetBounds(bounds);
+     sidebar->LayoutFloatingControls();
+     floating_sidebar_widget_->LayoutRootViewIfNecessary();
+@@ -7541,5 +8358,10 @@ void BrowserFrameViewMac::UpdateFloating
+       floating_sidebar_widget_->ScheduleThemeChanged();
+     }
+-    window.ignoresMouseEvents = reveal == 0;
++    ClipSlidingControls(window, GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++                        sliding);
++    window.ignoresMouseEvents = sliding || reveal == 0 ||
++        (SidebarToolbar(view) && (floating_address_focus_requested_ || [floating_address_bar_ isEditing]));
++    if (content.layer.mask && [content.layer.mask.name isEqual:@"SidebarAddress"])
++      content.layer.mask = nil;
+     if (reveal > 0 && !floating_sidebar_widget_->IsVisible()) {
+       floating_sidebar_widget_->ShowInactive();
+@@ -7561,5 +8383,5 @@ void BrowserFrameViewMac::UpdateFloating
+     button_host->Attach(gfx::NativeView(floating_sidebar_button_));
+   }
+-  if (right) {
++  if (right || SidebarToolbar(view)) {
+     if (!toolbar_toggle_bounds.IsEmpty()) {
+       button_host->SetBoundsRect(toolbar_toggle_bounds);
+@@ -7568,8 +8390,10 @@ void BrowserFrameViewMac::UpdateFloating
+     const gfx::Rect sidebar_bounds = views::View::ConvertRectToTarget(
+         sidebar, view, sidebar->GetLocalBounds());
+-    button_host->SetBounds(sidebar_bounds.right() - pill_width - kGlassControlInset,
++    const int button_x = sidebar_bounds.right() - pill_width - kGlassControlInset;
++    button_host->SetBounds(button_x,
+                            sidebar_bounds.y() + top_offset + kGlassControlInset,
+                            pill_width, helium::kNativeToolbarControlHeight);
+   }
++  [floating_sidebar_button_ setFlatHeader:SidebarToolbar(view)];
+   [floating_sidebar_button_ showSearch:show_search showToggle:show_toggle];
+   floating_sidebar_button_.themeTintColor =
+@@ -7591,5 +8415,9 @@ void BrowserFrameViewMac::UpdateFloating
+   const bool can_present = pill_width > 0 &&
+       (right ? !toolbar_toggle_bounds.IsEmpty() || !top_presented : reveal > 0);
+-  if (!can_present) {
++  if (SidebarToolbar(view)) {
++    const bool visible = can_present && top_presented;
++    button_host->SetVisible(visible);
++    [floating_sidebar_button_ setRevealFraction:visible ? reveal : 0];
++  } else if (!can_present) {
+     [floating_sidebar_button_ setRevealFraction:0];
+     button_host->SetVisible(false);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -58,4 +58,5 @@
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search/search.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+@@ -1228,4 +1229,8 @@ BrowserView::BrowserView(BrowserWindowIn
+                           base::Unretained(this)));
+   registrar_.Add(
++      "helium.browser.sidebar_toolbar",
++      base::BindRepeating(&BrowserView::OnZenModeTopChromePinnedPrefChanged,
++                          base::Unretained(this)));
++  registrar_.Add(
+       prefs::kHeliumContentAwareChrome,
+       base::BindRepeating(&BrowserView::UpdateZenModeRevealFromCursor,
+@@ -1886,4 +1891,7 @@ bool BrowserView::IsZenModeTopChromePinn
+   }
+ #endif
++  if (GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar") &&
++      ShouldDrawVerticalTabStrip() && IsVerticalAddressBarInSidebar())
++    return false;
+   return zen_mode_enabled_ && browser_->GetProfile()->GetPrefs()->GetBoolean(
+              prefs::kHeliumZenModeTopChromePinned);
+@@ -2304,5 +2312,9 @@ base::ScopedClosureRunner BrowserView::H
+   if (reveal_top) {
+     ++view->chrome_top_menu_hold_count_;
+-    view->RevealZenModeTopChromeImmediately();
++    if (view->GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar") &&
++        view->ShouldDrawVerticalTabStrip()) {
++      view->RevealZenModeSideChromeImmediately();
++    } else
++      view->RevealZenModeTopChromeImmediately();
+   }
+   return base::ScopedClosureRunner(base::BindOnce(
+@@ -2659,4 +2671,9 @@ void BrowserView::UpdateZenModeReveal(bo
+   }
+ 
++  if (GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar") &&
++      (IsTopChromeRevealHeldForMenu() || HasOpenBubbleFromTopContainer())) {
++    reveal_side = true;
++  }
++
+   // Apply eligibility after menu/focus holds so none can reveal a sidebar in
+   // webpage fullscreen. Saved side and pin preferences remain unchanged.
+@@ -2921,4 +2938,7 @@ void BrowserView::AppMenuShown() {
+ 
+ bool BrowserView::IsAppMenuInSidebar() const {
++  if (GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar") &&
++      ShouldDrawVerticalTabStrip())
++    return true;
+   if (vertical_tab_strip_region_view_) {
+     if (auto* header = vertical_tab_strip_region_view_->header_view()) {
+@@ -3782,4 +3802,17 @@ PinnedToolbarActions* BrowserView::GetPi
+ 
+ void BrowserView::SetFocusToLocationBar(bool is_user_initiated) {
++  // Opening a New Tab should not turn the tab itself into an editor.
++  // Explicit focus commands and the normal toolbar keep their usual behavior.
++  if (!is_user_initiated &&
++      GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar") &&
++      ShouldDrawVerticalTabStrip() && IsVerticalAddressBarInSidebar()) {
++    if (auto* contents = GetActiveWebContents()) {
++      const GURL& url = contents->GetVisibleURL();
++      if (search::IsNTPURL(url) || search::IsWebUINewTabPageOrigin(url) ||
++          search::IsSplitViewNewTabPage(url) || search::IsInstantNTP(contents)) {
++        return;
++      }
++    }
++  }
+   if (auto* frame = GetFrameView(); frame && frame->FocusFloatingAddressBar()) {
+     return;
+--- a/chrome/browser/ui/views/frame/sidebar_footer_view.cc
++++ b/chrome/browser/ui/views/frame/sidebar_footer_view.cc
+@@ -437,4 +437,15 @@ SidebarFooterView::SidebarFooterView(
+       &SidebarFooterView::UpdateState, base::Unretained(this)));
+ #endif
++  toolbar_space_ = AddChildView(std::make_unique<views::View>());
++  toolbar_space_->SetVisible(false);
++  toolbar_space_->SetCanProcessEventsWithinSubtree(false);
++  UpdateState();
++}
++
++void SidebarFooterView::SetToolbarHeight(int height) {
++  if (!toolbar_space_ || toolbar_space_->GetPreferredSize().height() == height)
++    return;
++  toolbar_space_->SetPreferredSize(gfx::Size(1, height));
++  toolbar_space_->SetVisible(height > 0);
+   UpdateState();
+ }
+@@ -529,5 +540,6 @@ void SidebarFooterView::UpdateState() {
+ #endif
+   update_prompt_->SetVisible(ready);
+-  SetVisible(has_default_prompt_ || ready || services_updated);
++  SetVisible(has_default_prompt_ || ready || services_updated ||
++             (toolbar_space_ && toolbar_space_->GetVisible()));
+   PreferredSizeChanged();
+ }
+--- a/chrome/browser/ui/views/frame/sidebar_footer_view.h
++++ b/chrome/browser/ui/views/frame/sidebar_footer_view.h
+@@ -52,4 +52,5 @@ class SidebarFooterView : public views::
+   // both automatically; the tab viewport never reserves footer padding.
+   void SetContentPadding(int padding);
++  void SetToolbarHeight(int height);
+   void SetScrollOverflow(bool overflow, gfx::Insets sidebar_insets);
+   void Layout(PassKey) override;
+@@ -65,4 +66,5 @@ class SidebarFooterView : public views::
+       ui::mojom::MenuSourceType source_type) override;
+   void ExecuteCommand(int command_id, int event_flags) override;
++  raw_ptr<views::View> toolbar_space_ = nullptr;
+   raw_ptr<views::Separator> scroll_separator_;
+   gfx::Insets sidebar_insets_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -37,4 +37,10 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/event_utils.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/omnibox/browser/location_bar_model.h"
++#include "components/prefs/pref_service.h"
++#include "ui/views/controls/image_view.h"
++#include "chrome/common/pref_names.h"
++#include "ui/views/metrics.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
+@@ -531,4 +537,53 @@ void TabView::UpdateFocusFreezing() {
+ }
+ 
++namespace {
++constexpr int kSidebarInfoIcon = 0x6c756e;
++BrowserView* AddressOwner(const TabView* tab) {
++  const auto* item = tab->GetTabInterface();
++  if (!item || !item->IsActivated() ||
++      !item->GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar"))
++    return nullptr;
++  auto* view = BrowserView::GetBrowserViewForBrowser(item->GetBrowserWindowInterface());
++  return view && view->ShouldDrawVerticalTabStrip() && view->IsVerticalAddressBarInSidebar()
++             ? view : nullptr;
++}
++}  // namespace
++
++void TabView::SuppressAddressUntilMouseExit() {
++  ResetAddressPress();
++  address_hover_ = AddressHover::kWaitForExit;
++  InvalidateLayout();
++}
++
++bool TabView::ShowsAddressPreview() const {
++  return address_hover_ == AddressHover::kReady && hovered_ && !pinned_ &&
++         !address_preview_suppressed_ && AddressOwner(this) && !IsDragging();
++}
++
++void TabView::CancelAddressClick() {
++  address_click_timer_.Stop();
++  address_preview_suppressed_ = true;
++  InvalidateLayout();
++}
++
++void TabView::ResetAddressPress() {
++  address_click_timer_.Stop();
++  site_info_pressed_ = false;
++  if (address_preview_suppressed_) {
++    address_preview_suppressed_ = false;
++    InvalidateLayout();
++  }
++}
++
++void TabView::OnMouseCaptureLost() {
++  if (address_click_timer_.IsRunning() && GetWidget() &&
++      GetWidget()->IsMouseButtonDown()) {
++    CancelAddressClick();
++  } else if (!GetWidget() || !GetWidget()->IsMouseButtonDown()) {
++    ResetAddressPress();
++  }
++  views::View::OnMouseCaptureLost();
++}
++
+ void TabView::UpdateHovered(bool hovered) {
+   if (hovered_ == hovered) {
+@@ -668,4 +723,25 @@ void TabView::AnimationEnded(const gfx::
+ void TabView::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
++  auto* owner = ShowsAddressPreview() ? AddressOwner(this) : nullptr;
++  auto* info = views::AsViewClass<views::ImageView>(GetViewByID(kSidebarInfoIcon));
++  if (owner || info) {
++    UpdateTitle(tab_data_.title, tab_data_.should_render_loading_title);
++    if (!info) {
++      info = AddChildView(std::make_unique<views::ImageView>());
++      info->SetID(kSidebarInfoIcon);
++      info->SetCanProcessEventsWithinSubtree(false);
++    }
++    auto* model = owner ? LocationBarModel::From(owner->browser()) : nullptr;
++    const bool show = model && model->ShouldDisplayURL();
++    if (show) {
++      if (info->GetImageModel().IsEmpty())
++        info->SetImage(ui::ImageModel::FromImageSkia(
++            helium::NativeToolbarSymbolForName("slider.horizontal.below.rectangle",
++                18, GetColorProvider()->GetColor(ui::kColorLabelForeground), 14)));
++      info->SetBoundsRect(icon_->bounds());
++    }
++    info->SetVisible(show);
++    icon_->SetShowingAddressPreview(show);
++  }
+   loading_progress_view_->SetBoundsRect(GetLocalBounds());
+   if (IsPinDragAnimating() && IsDragging()) {
+@@ -770,4 +846,13 @@ bool TabView::OnMousePressed(const ui::M
+ 
+   auto* controller = collection_node_->GetController();
++  ResetAddressPress();
++  if (address_hover_ == AddressHover::kReady && event.IsOnlyLeftMouseButton() &&
++      !(event.flags() & (ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN |
++                         ui::EF_ALT_DOWN | ui::EF_COMMAND_DOWN)) &&
++      AddressOwner(this)) {
++    site_info_pressed_ = !pinned_ && icon_->bounds().Contains(event.location());
++    address_click_timer_.Start(FROM_HERE, views::GetDoubleClickInterval(),
++                               this, &TabView::CancelAddressClick);
++  }
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   RecordMousePressedInTab();
+@@ -838,8 +923,27 @@ void TabView::OnMouseReleased(const ui::
+     return;
+   }
++  const bool edit = address_click_timer_.IsRunning() &&
++                    event.IsOnlyLeftMouseButton() && HitTestPoint(event.location());
++  // Keep the mouse-down target through small movements across the icon edge.
++  const bool site_info = site_info_pressed_;
++  ResetAddressPress();
++  if (edit) {
++    if (auto* view = AddressOwner(this)) {
++      shift_pressed_on_mouse_down_ = false;
++      if (site_info)
++        view->ShowFloatingSiteInformation();
++      else if (auto* frame = controller->GetBrowserFrameView())
++        frame->FocusFloatingAddressBar();
++      return;
++    }
++  }
+   shift_pressed_on_mouse_down_ = false;
+ }
+ 
+ void TabView::OnMouseMoved(const ui::MouseEvent& event) {
++  // A native tab drag can consume mouse-up. The next free hover ends it.
++  if (address_preview_suppressed_ && !event.IsAnyButton() &&
++      GetWidget() && !GetWidget()->IsMouseButtonDown())
++    ResetAddressPress();
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
+@@ -857,6 +961,16 @@ void TabView::OnMouseMoved(const ui::Mou
+ 
+ void TabView::OnMouseEntered(const ui::MouseEvent& event) {
++  if (address_preview_suppressed_ && !event.IsAnyButton() &&
++      GetWidget() && !GetWidget()->IsMouseButtonDown())
++    ResetAddressPress();
+   CHECK(collection_node_);
+-  UpdateHoverCard(this, HoverCardUpdateType::kHover);
++  // Only a fresh entry can opt this hover into editing. In particular,
++  // neither selecting the tab nor moving within it should arm a second click.
++  if (address_hover_ != AddressHover::kWaitForExit) {
++    address_hover_ = !(event.flags() & ui::EF_FROM_TOUCH) && AddressOwner(this)
++                         ? AddressHover::kReady : AddressHover::kIdle;
++  }
++  if (address_hover_ == AddressHover::kIdle)
++    UpdateHoverCard(this, HoverCardUpdateType::kHover);
+ 
+   // Hover state is handled by the parent if it is split.
+@@ -875,4 +989,5 @@ void TabView::OnMouseEntered(const ui::M
+ void TabView::OnMouseExited(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
++  address_hover_ = AddressHover::kIdle;
+ 
+   // Hover state is handled by the parent if it is split.
+@@ -893,5 +1008,11 @@ bool TabView::OnMouseDragged(const ui::M
+   auto* controller = collection_node_->GetController();
+   CHECK(controller);
+-  return controller->GetDragHandler().ContinueDrag(*this, event);
++  // ContinueDrag also handles motion below Chromium's drag threshold.
++  // It can enter a nested loop and destroy or detach this tab.
++  auto self = weak_ptr_factory_.GetWeakPtr();
++  const bool handled = controller->GetDragHandler().ContinueDrag(*this, event);
++  if (self && self->address_click_timer_.IsRunning() && self->IsDragging())
++    self->CancelAddressClick();
++  return handled;
+ }
+ 
+@@ -1018,4 +1139,6 @@ void TabView::AddedToWidget() {
+ 
+ void TabView::RemovedFromWidget() {
++  address_hover_ = AddressHover::kIdle;
++  ResetAddressPress();
+   paint_as_active_subscription_ = {};
+   UpdateHovered(false);
+@@ -1308,4 +1431,6 @@ void TabView::OnTabStateChanged() {
+   CHECK(index != TabStripModel::kNoTab);
+ 
++  if (!tab->IsActivated())
++    address_hover_ = AddressHover::kIdle;
+   active_ = tab_strip_model->IsTabInForeground(index);
+   split_ = tab->IsSplit();
+@@ -1435,4 +1560,16 @@ void TabView::UpdateTitle(std::u16string
+     title = WindowMetadataController::FormatTitleForDisplay(title);
+   }
++  if (ShowsAddressPreview()) {
++    if (auto* view = AddressOwner(this)) {
++      if (auto* model = LocationBarModel::From(view->browser())) {
++        auto url = model->GetURLForDisplay(view->GetProfile()->GetPrefs()->GetBoolean(
++            prefs::kHeliumMinimalLocationBar));
++        if (!url.empty()) {
++          auto warning = model->GetSecureDisplayText();
++          title = warning.empty() ? url : warning + u" — " + url;
++        }
++      }
++    }
++  }
+   title_->SetText(title);
+ }
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -13,4 +13,5 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/timer/timer.h"
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+@@ -98,4 +99,5 @@ class TabView : public views::View,
+   void UpdateFocusFreezing();
+ 
++  void SuppressAddressUntilMouseExit();
+   void UpdateHovered(bool hovered);
+   void ShowHover(TabStyle::ShowHoverStyle style);
+@@ -154,4 +156,5 @@ class TabView : public views::View,
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
+   void OnMouseMoved(const ui::MouseEvent& event) override;
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+@@ -268,4 +271,14 @@ class TabView : public views::View,
+   bool selected_ = false;
+   bool hovered_ = false;
++  bool ShowsAddressPreview() const;
++  void CancelAddressClick();
++  void ResetAddressPress();
++  base::OneShotTimer address_click_timer_;
++  // Selection and editor dismissal under a stationary pointer must not
++  // arm an address click. Dismissal can synthesize another enter event.
++  enum class AddressHover { kIdle, kReady, kWaitForExit };
++  AddressHover address_hover_ = AddressHover::kIdle;
++  bool address_preview_suppressed_ = false;
++  bool site_info_pressed_ = false;
+   bool split_ = false;
+   bool collapsed_ = false;
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.cc
+@@ -29,4 +29,7 @@
+ #include "ui/views/view_class_properties.h"
+ 
++#include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
++
+ namespace {
+ 
+@@ -197,4 +200,8 @@ gfx::Size VerticalTabStripHeaderView::Ca
+     const views::SizeBounds& available_size) const {
+   if (HasFloatingControls(browser_view_)) {
++    if (browser_view_->GetProfile()->GetPrefs()->GetBoolean(
++            "helium.browser.sidebar_toolbar")) {
++      return gfx::Size(0, browser_view_->IsVerticalTabStripRightAligned() ? 52 : 48);
++    }
+     // The left header reserves the 52-point controls row including margins.
+     // The right sidebar starts with the standard top inset.
+--- a/chrome/browser/ui/views/toolbar/app_menu.cc
++++ b/chrome/browser/ui/views/toolbar/app_menu.cc
+@@ -78,4 +78,5 @@
+ #include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkPaint.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/accessibility/ax_node_data.h"
+ #include "ui/base/accelerators/menu_label_accelerator_util.h"
+@@ -1072,5 +1073,7 @@ void AppMenu::RunMenu(views::MenuButtonC
+   if (!for_drop() && host->button()->GetClassName() == "BrowserAppMenuButton") {
+     gfx::Rect anchor = host->button()->GetBoundsInScreen();
+-    if (helium::IsFloatingToolbarControl(host->button())) {
++    const int footer = views::FooterPopupDirection(host->button()->GetWidget());
++    root_->SetProperty(&views::kFooterPopupDirection, footer);
++    if (!footer && helium::IsFloatingToolbarControl(host->button())) {
+       const gfx::Rect bar = host->button()->GetWidget()->GetWindowBoundsInScreen();
+       anchor.set_height(std::max(anchor.bottom(), bar.bottom()) - anchor.y());
+--- a/chrome/browser/ui/views/toolbar/app_menu_mac.mm
++++ b/chrome/browser/ui/views/toolbar/app_menu_mac.mm
+@@ -27,4 +27,5 @@
+ #include "content/public/browser/web_contents.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/base/accelerators/platform_accelerator_cocoa.h"
+ #include "ui/base/class_property.h"
+@@ -535,9 +536,36 @@ void SetShortcut(NSMenuItem* item, const
+   if (!_cancelled) {
+     [self menuNeedsUpdate:_root];
+-    const CGFloat x = NSApp.userInterfaceLayoutDirection ==
++    CGFloat x = NSApp.userInterfaceLayoutDirection ==
+                               NSUserInterfaceLayoutDirectionRightToLeft
+                           ? NSMinX(bounds)
+                           : NSMaxX(bounds) - _root.size.width;
+-    const CGFloat menuTop = NSMinY(bounds) - 10;
++    CGFloat menuTop = NSMinY(bounds) - 10;
++    const int footer =
++        _owner->root_menu_item()->GetProperty(&views::kFooterPopupDirection);
++    if (footer) {
++      // Align the native menu's symbol column with the ellipsis. Let the
++      // display edge shift the menu inward only when it cannot fit.
++      constexpr CGFloat kSymbolCenter = 24;
++      x = NSMidX(bounds) - (NSApp.userInterfaceLayoutDirection ==
++                                    NSUserInterfaceLayoutDirectionRightToLeft
++                                ? _root.size.width - kSymbolCenter
++                                : kSymbolCenter);
++      for (NSScreen* screen in NSScreen.screens) {
++        if (!NSPointInRect(NSMakePoint(NSMidX(bounds), NSMidY(bounds)), screen.frame))
++          continue;
++        const NSRect visible = screen.visibleFrame;
++        x = std::max(NSMinX(visible), std::min(x, NSMaxX(visible) - _root.size.width));
++        const CGFloat above = NSMaxY(visible) - NSMaxY(bounds);
++        const CGFloat below = NSMinY(bounds) - NSMinY(visible);
++        // AppKit adds five points between the requested and visible edge.
++        constexpr CGFloat kMenuInset = 5;
++        constexpr CGFloat kGap = 2;
++        if (above >= _root.size.height + kGap || above >= below) {
++          menuTop = std::min(NSMaxY(visible), NSMaxY(bounds) + kGap -
++                                                 kMenuInset + _root.size.height);
++        }
++        break;
++      }
++    }
+     [_root popUpMenuPositioningItem:nil
+                          atLocation:NSMakePoint(x, menuTop)
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_SIDEBAR_TOOLBAR_GRID_H_
++#define CHROME_BROWSER_UI_VIEWS_TOOLBAR_SIDEBAR_TOOLBAR_GRID_H_
++
++#include <algorithm>
++#include "ui/base/class_property.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace sidebar_toolbar {
++inline constexpr char kEnabled[] = "helium.browser.sidebar_toolbar";
++extern const ui::ClassProperty<int>* const kHeaderMinWidth;
++extern const ui::ClassProperty<int>* const kGridOffset;
++extern const ui::ClassProperty<int>* const kGridWidth;
++
++extern const ui::ClassProperty<bool>* const kGridWraps;
++
++inline constexpr int kButtonSize = 32;
++// Match the painted tab background, including its one-point outer inset.
++inline constexpr int kEdgeInset = 9;
++
++struct Grid {
++  explicit Grid(int span) : width(span), columns(std::max(1, span / kButtonSize)) {}
++  int width;
++  int columns;
++  bool wraps = false;
++  gfx::Rect Slot(int index) const {
++    const int col = index % columns;
++    const int x = !wraps || columns == 1 ? col * kButtonSize :
++        (col * (width - kButtonSize) + (columns - 1) / 2) / (columns - 1);
++    return gfx::Rect(x, index / columns * kButtonSize, kButtonSize, kButtonSize);
++  }
++};
++}  // namespace sidebar_toolbar
++#endif
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -33,4 +33,7 @@
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkRRect.h"
++#include "base/i18n/rtl.h"
++#include "ui/views/bubble/footer_popup_direction.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/accessibility/ax_node_data.h"
+@@ -166,5 +169,7 @@ gfx::Size ToolbarButton::CalculatePrefer
+     const views::SizeBounds& available_size) const {
+   if (helium::IsFloatingToolbarControl(this) && GetText().empty()) {
+-    const int size = helium::FloatingToolbarButtonSize();
++    const int size = views::FooterPopupDirection(GetWidget())
++                         ? sidebar_toolbar::kButtonSize
++                         : helium::FloatingToolbarButtonSize();
+     return gfx::Size(size, size);
+   }
+@@ -477,5 +482,9 @@ const gfx::Insets ToolbarButton::GetTarg
+     // width. Reparenting and shrinking an app-menu chip can otherwise cache
+     // oversized insets and clip its image after the target becomes compact.
+-    const gfx::Size target = CalculatePreferredSize({});
++    // Pinned actions (notably Downloads) override preferred size for
++    // the glass toolbar. The flat footer always lays out a square cell.
++    const gfx::Size target = views::FooterPopupDirection(GetWidget())
++        ? gfx::Size(sidebar_toolbar::kButtonSize, sidebar_toolbar::kButtonSize)
++        : CalculatePreferredSize({});
+     return gfx::Insets::VH(
+         std::max(0, (target.height() - GetIconSize()) / 2),
+@@ -720,4 +729,5 @@ void ToolbarButton::ShowMenuForModel(ui:
+                                      ui::MenuModel* menu_model) {
+   const bool has_native_anchor = next_menu_anchor_bounds_.has_value();
++  const int footer = views::FooterPopupDirection(GetWidget());
+   const bool use_native_context_menu =
+       BUILDFLAG(IS_MAC) &&
+@@ -727,5 +737,5 @@ void ToolbarButton::ShowMenuForModel(ui:
+       next_menu_anchor_bounds_.value_or(GetAnchorBoundsInScreen());
+   next_menu_anchor_bounds_.reset();
+-  if (use_native_context_menu && !has_native_anchor) {
++  if (use_native_context_menu && !has_native_anchor && !footer) {
+     menu_anchor_bounds = gfx::Rect(menu_anchor_bounds.bottom_left(), gfx::Size());
+   }
+@@ -780,6 +790,12 @@ void ToolbarButton::ShowMenuForModel(ui:
+   }
+   HoldChromeRevealForMenu();
++  auto placement = views::MenuAnchorPosition::kTopLeft;
++  if (footer) {
++    placement = (footer == views::kAboveLeft) != base::i18n::IsRTL()
++                    ? views::MenuAnchorPosition::kBubbleTopLeft
++                    : views::MenuAnchorPosition::kBubbleTopRight;
++  }
+   menu_runner_->RunMenuAt(GetWidget(), nullptr, menu_anchor_bounds,
+-                          views::MenuAnchorPosition::kTopLeft, source_type);
++                          placement, source_type);
+ }
+ 
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -38,4 +38,13 @@
+ #include "ui/views/widget/widget.h"
+ 
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
++
++namespace sidebar_toolbar {
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kHeaderMinWidth, 0)
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridOffset, 0)
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridWidth, 0)
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kGridWraps, false)
++}  // namespace sidebar_toolbar
++
+ namespace {
+ 
+@@ -68,4 +77,9 @@ views::ProposedLayout ToolbarIconContain
+   const int height = helium::kNativeToolbarControlHeight;
+   int x = 0;
++  const int span = host.GetProperty(sidebar_toolbar::kGridWidth);
++  const int start = host.GetProperty(sidebar_toolbar::kGridOffset);
++  sidebar_toolbar::Grid grid(span);
++  grid.wraps = host.GetProperty(sidebar_toolbar::kGridWraps);
++  int index = start;
+   for (views::View* child : host.children()) {
+     if (child->GetProperty(views::kViewIgnoredByLayoutKey)) {
+@@ -75,4 +89,11 @@ views::ProposedLayout ToolbarIconContain
+                          ? FloatingButtonWidth(*child)
+                          : 0;
++    if (span && slot) {
++      gfx::Rect cell = grid.Slot(index++);
++      cell.Offset(0, -grid.Slot(start).y());
++      layout.child_layouts.emplace_back(child, true, cell);
++      layout.host_size = gfx::Size(span, grid.Slot(index-1).bottom() - grid.Slot(start).y());
++      continue;
++    }
+     if (slot == 0 || available_width < x + slot) {
+       layout.child_layouts.emplace_back(child, false);
+@@ -89,5 +110,6 @@ views::ProposedLayout ToolbarIconContain
+     x += slot;
+   }
+-  layout.host_size = gfx::Size(x, height);
++  if (!span)
++    layout.host_size = gfx::Size(x, height);
+   return layout;
+ }
+--- a/ui/views/bubble/bubble_dialog_delegate_view.cc
++++ b/ui/views/bubble/bubble_dialog_delegate_view.cc
+@@ -3,4 +3,5 @@
+ // found in the LICENSE file.
+ 
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ 
+@@ -564,4 +565,12 @@ Widget* BubbleDialogDelegate::CreateBubb
+   }
+ 
++  const int footer = FooterPopupDirection(delegate->anchor_widget());
++  if (footer && BubbleBorder::has_arrow(delegate->arrow())) {
++    // The anchor widget may only cover a single row of buttons.
++    delegate->SetUseAnchorWindowBounds(false);
++    delegate->SetArrowWithoutResizing(
++        (footer == kAboveLeft) != base::i18n::IsRTL()
++            ? BubbleBorder::BOTTOM_RIGHT : BubbleBorder::BOTTOM_LEFT);
++  }
+   Widget* const bubble_widget = CreateBubbleWidget(delegate, ownership);
+ 
+--- /dev/null
++++ b/ui/views/bubble/footer_popup_direction.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_VIEWS_BUBBLE_FOOTER_POPUP_DIRECTION_H_
++#define UI_VIEWS_BUBBLE_FOOTER_POPUP_DIRECTION_H_
++
++#include "ui/base/class_property.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace views {
++// Physical direction of expansion from a bottom toolbar button.
++inline constexpr int kAboveLeft = -1;
++inline constexpr int kAboveRight = 1;
++inline constexpr ui::ClassProperty<int> kFooterPopupDirection = {
++    0, "footer_popup_direction", false, nullptr};
++inline int FooterPopupDirection(const Widget* widget) {
++  return widget && widget->GetContentsView()
++      ? widget->GetContentsView()->GetProperty(&kFooterPopupDirection) : 0;
++}
++}  // namespace views
++
++#endif  // UI_VIEWS_BUBBLE_FOOTER_POPUP_DIRECTION_H_
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -34,4 +34,5 @@
+ #include "chrome/browser/ui/views/helium/native_download_progress.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_separator.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+@@ -1396,10 +1397,8 @@ std::optional<SkColor> NativeGlassColor(
+         break;
+       case NativeGlassColorRole::kToolbarHover:
+-        semantic = [NSColor.secondaryLabelColor
+-            colorWithSystemEffect:NSColorSystemEffectRollover];
++        semantic = toolbar_button::Tint(NO, 1);
+         break;
+       case NativeGlassColorRole::kToolbarPressed:
+-        semantic = [NSColor.secondaryLabelColor
+-            colorWithSystemEffect:NSColorSystemEffectPressed];
++        semantic = toolbar_button::Tint(YES, 0);
+         break;
+       case NativeGlassColorRole::kDisabledLabel:
+--- /dev/null
++++ b/chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h
+@@ -0,0 +1,52 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_TOOLBAR_BUTTON_STYLE_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_TOOLBAR_BUTTON_STYLE_MAC_H_
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++
++namespace helium::toolbar_button {
++
++inline constexpr int kHighlightSize = 32;
++
++// The hit target remains the entire slot. Center the same visual feedback
++// in a compact header slot and in a full-size footer cell.
++inline NSRect HighlightRect(NSRect slot) {
++  const CGFloat width = std::min<CGFloat>(kHighlightSize, NSWidth(slot));
++  return NSMakeRect(NSMidX(slot) - width / 2,
++                    NSMidY(slot) - kHighlightSize / 2,
++                    width, kHighlightSize);
++}
++
++inline NSColor* Tint(BOOL pressed, CGFloat hover) {
++  NSColor* tint = NSColor.secondaryLabelColor;
++  if (pressed)
++    return [tint colorWithSystemEffect:NSColorSystemEffectPressed];
++  if (hover <= 0)
++    return tint;
++  NSColor* rollover = [tint colorWithSystemEffect:NSColorSystemEffectRollover];
++  return hover >= 1 ? rollover
++                    : [tint blendedColorWithFraction:hover ofColor:rollover];
++}
++
++inline void DrawHighlight(NSRect bounds, BOOL pressed, bool flat) {
++  const BOOL dark = [[NSAppearance.currentDrawingAppearance
++      bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
++                                          NSAppearanceNameDarkAqua]]
++      isEqualToString:NSAppearanceNameDarkAqua];
++  const CGFloat opacity = dark ? (pressed ? .16 : .105)
++                               : (pressed ? .08 : .04);
++  NSColor* color = dark ? NSColor.whiteColor : NSColor.blackColor;
++  [[color colorWithAlphaComponent:opacity] setFill];
++  const CGFloat radius = flat ? 6 : std::min(NSWidth(bounds), NSHeight(bounds)) / 2;
++  [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:radius
++                                  yRadius:radius] fill];
++}
++
++}  // namespace helium::toolbar_button
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_TOOLBAR_BUTTON_STYLE_MAC_H_
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.cc
+@@ -265,5 +265,14 @@ void TabIcon::OnDiscardRingTreatmentEnab
+ }
+ 
++void TabIcon::SetShowingAddressPreview(bool showing) {
++  if (showing_address_preview_ != showing) {
++    showing_address_preview_ = showing;
++    SchedulePaint();
++  }
++}
++
+ void TabIcon::OnPaint(gfx::Canvas* canvas) {
++  if (showing_address_preview_)
++    return;
+   // Compute the bounds adjusted for the hiding fraction.
+   gfx::Rect contents_bounds = GetContentsBounds();
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.h
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.h
+@@ -71,4 +71,5 @@ class TabIcon : public views::View, publ
+   // Website favicons retain their original artwork.
+   void SetNativeIconColor(SkColor color);
++  void SetShowingAddressPreview(bool showing);
+ 
+   // Enables or disables the given attention type. The attention indicator
+@@ -216,4 +217,5 @@ class TabIcon : public views::View, publ
+ 
+   bool can_paint_to_layer_ = false;
++  bool showing_address_preview_ = false;
+ 
+   std::optional<SkColor> native_icon_color_;
+--- a/ui/views/controls/menu/menu_runner_impl_cocoa.mm
++++ b/ui/views/controls/menu/menu_runner_impl_cocoa.mm
+@@ -27,4 +27,5 @@
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/strings/grit/ui_strings.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/views/controls/menu/menu_config.h"
+ #include "ui/views/controls/menu/menu_controller_cocoa_delegate_params.h"
+@@ -92,6 +93,21 @@ void MenuRunnerImplCocoa::RunMenuAt(
+   NSView* view = parent->GetNativeView().GetNativeNSView();
+ 
++  gfx::Point origin = bounds.CenterPoint();
++  if (const int direction = FooterPopupDirection(parent);
++      direction && (run_types & MenuRunner::FIXED_ANCHOR)) {
++    // Use the native menu's measured size. AppKit still fits it to the screen.
++    const NSSize size = menu_controller_.menu.size;
++    // AppKit offsets a context menu from the simulated pointer. Match the
++    // two-point gap above the footer used by the application menu.
++    constexpr int kContextMenuOffset = 21;
++    constexpr int kGap = 2;
++    origin = gfx::Point(direction == kAboveLeft
++                            ? bounds.right() - base::ClampCeil(size.width)
++                            : bounds.x(),
++                        bounds.y() - base::ClampCeil(size.height) +
++                            kContextMenuOffset - kGap);
++  }
+   NSEvent* event = ui::EventForPositioningContextMenu(
+-      bounds.CenterPoint(), window,
++      origin, window,
+       /*prefer_current_mouse_event=*/!(run_types & MenuRunner::FIXED_ANCHOR));
+   ui::ShowContextMenu(menu_controller_.menu, event, view,
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -45,4 +45,5 @@
+ #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+ #include "chrome/browser/ui/views/frame/sidebar_footer_view.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+@@ -93,4 +94,10 @@
+ 
+ namespace {
++
++int MinimumExpandedWidth(const VerticalTabStripRegionView& strip) {
++  return std::max(tabs::kVerticalTabStripUncollapsedMinWidth,
++                  strip.GetProperty(sidebar_toolbar::kHeaderMinWidth));
++}
++
+ class FloatingSidebarHighlight : public views::Border {
+  public:
+@@ -685,5 +692,5 @@ gfx::Size VerticalTabStripRegionView::Ge
+   min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                          ? CollapsedWidth()
+-                         : tabs::kVerticalTabStripUncollapsedMinWidth);
++                         : MinimumExpandedWidth(*this));
+   return min_size;
+ }
+@@ -708,5 +715,5 @@ gfx::Size VerticalTabStripRegionView::Ca
+   const int target_uncollapsed_width =
+       std::max(target_collapse_state_.uncollapsed_width,
+-               tabs::kVerticalTabStripUncollapsedMinWidth);
++               MinimumExpandedWidth(*this));
+   const int expand_amount =
+       std::max(0, target_uncollapsed_width - CollapsedWidth());
+@@ -913,5 +920,6 @@ void VerticalTabStripRegionView::OnResiz
+     // stored logical width so repeated drags never accumulate that difference.
+     starting_width_on_resize_ = floating_style_ == FloatingStyle::kDetached
+-                                    ? target_collapse_state_.uncollapsed_width
++                                    ? std::max(target_collapse_state_.uncollapsed_width,
++                                               MinimumExpandedWidth(*this))
+                                     : width();
+     state_controller_->SetIsResizing(true);
+@@ -927,5 +935,5 @@ void VerticalTabStripRegionView::OnResiz
+   }
+ 
+-  const int min_uncollapsed = tabs::kVerticalTabStripUncollapsedMinWidth;
++  const int min_uncollapsed = MinimumExpandedWidth(*this);
+   const int collapse_snap_width = CollapseSnapWidth();
+ 
+@@ -939,5 +947,5 @@ void VerticalTabStripRegionView::OnResiz
+         std::clamp(proposed_width, min_uncollapsed, tabs::kVerticalTabStripUncollapsedMaxWidth);
+     const int default_uncollapsed_width =
+-        GetVerticalTabStripDefaultUncollapsedWidth();
++        std::max(min_uncollapsed, GetVerticalTabStripDefaultUncollapsedWidth());
+     if (std::abs(new_state.uncollapsed_width - default_uncollapsed_width) <
+         kSnapDistance) {
