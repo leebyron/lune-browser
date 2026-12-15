@@ -1,0 +1,121 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -371,6 +371,9 @@
+       Pinned tabs show up in every window and stay pinned when closed. When disabled, each window keeps its own pinned tabs.
+     </message>
+     <if expr="is_macosx">
++      <message name="IDS_SETTINGS_NEW_TAB_ON_SECOND_COMMAND_T" desc="When enabled, pressing Command-T again opens a new tab instead of dismissing the command bar.">
++        Open a new tab when pressing ⌘T twice
++      </message>
+       <message name="IDS_SETTINGS_CYCLE_TABS_IN_MRU_ORDER_WITH_BRACKETS" desc="Label for the toggle that uses most recently used order for the Command-Shift-bracket tab switching shortcuts.">
+         Cycle through tabs in most recently used order with ⌘⇧[ and ⌘⇧]
+       </message>
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -249,6 +249,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kHeliumZenModeTopChromePinned] =
+       settings_api::PrefType::kBoolean;
+ #if BUILDFLAG(IS_MAC)
++  (*s_allowlist)[tabs::kNewTabOnSecondCommandT] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[tabs::kBracketTabCyclingMRU] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumPageTopWindowDrag] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
+@@ -6,6 +6,13 @@
+       label="$i18n{openNewTabNextToActive}">
+   </settings-toggle-button>
+ 
++  <if expr="is_macosx">
++    <settings-toggle-button class="hr" id="newTabOnSecondCommandT"
++        pref-key="helium.browser.new_tab_on_second_command_t"
++        label="$i18n{newTabOnSecondCommandT}">
++    </settings-toggle-button>
++  </if>
++
+   <settings-toggle-button class="hr" id="tabCyclingMRU"
+       pref-key="helium.browser.mru_tab_cycling"
+       label="$i18n{cycleTabsInMRUOrder}">
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -20,11 +20,14 @@
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_controller.h"
+ #include "chrome/browser/ui/helium/native_result_row_mac.h"
++#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ #include "chrome/browser/ui/views/helium/native_text_field_mac.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/prefs/pref_service.h"
+ #include "ui/base/l10n/l10n_util.h"
++#include "ui/events/keycodes/keyboard_code_conversion_mac.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/native_theme/native_theme.h"
+@@ -426,11 +429,28 @@ HeliumCommandBarView* HeliumCommandBarVi
+                                      NSEventModifierFlagShift |
+                                      NSEventModifierFlagControl |
+                                      NSEventModifierFlagOption);
+-          if (command_modifiers == NSEventModifierFlagCommand &&
+-              [event.charactersIgnoringModifiers.lowercaseString
+-                  isEqualToString:@"l"] &&
++          const bool palette_command =
++              command_modifiers == NSEventModifierFlagCommand &&
+               (event.window == pane.window ||
+-               event.window == pane.window.parentWindow)) {
++               event.window == pane.window.parentWindow);
++          if (palette_command && !pane.tabSearch && weak_browser &&
++              ui::KeyboardCodeFromNSEvent(event) == ui::VKEY_T) {
++            // Holding the opening shortcut should leave the palette open.
++            if (event.isARepeat) {
++              return nil;
++            }
++            if (!weak_browser->GetProfile()->GetPrefs()->GetBoolean(
++                    tabs::kNewTabOnSecondCommandT)) {
++              [pane.input cancelFocusRestoration];
++              weak_widget->Close();
++              return nil;
++            }
++            // Let the normal New Tab command handle the opt-in behavior.
++            return event;
++          }
++          if (palette_command &&
++              [event.charactersIgnoringModifiers.lowercaseString
++                  isEqualToString:@"l"]) {
+             [pane.input cancelFocusRestoration];
+             // Leave input dispatch before destroying the popup, then focus
+             // the owning browser after its native window regains key status.
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -31,6 +31,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+                                 kDefaultOlderTabsMoveHours);
+   registry->RegisterIntegerPref(kOlderTabsCloseHours,
+                                 kDefaultOlderTabsCloseHours);
++  registry->RegisterBooleanPref(kNewTabOnSecondCommandT, false);
+   registry->RegisterBooleanPref(kBracketTabCyclingMRU, false);
+   registry->RegisterBooleanPref(kOlderTabsCollapsed, false);
+   registry->RegisterBooleanPref(kOlderTabsMoveGrouped, false);
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.h
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.h
+@@ -14,6 +14,9 @@ class BrowserWindowInterface;
+ 
+ namespace tabs {
+ 
++inline constexpr char kNewTabOnSecondCommandT[] =
++    "helium.browser.new_tab_on_second_command_t";
++
+ inline constexpr char kBracketTabCyclingMRU[] =
+     "helium.browser.bracket_tab_cycling_mru";
+ 
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -627,6 +627,7 @@ void AddAppearanceStrings(content::WebUI
+       {"openNewTabNextToActive", IDS_SETTINGS_NEW_TAB_NEXT_TO_ACTIVE_BUTTON},
+       {"cycleTabsInMRUOrder", IDS_SETTINGS_CYCLE_TABS_IN_MRU_ORDER},
+ #if BUILDFLAG(IS_MAC)
++      {"newTabOnSecondCommandT", IDS_SETTINGS_NEW_TAB_ON_SECOND_COMMAND_T},
+       {"cycleTabsInMRUOrderWithBrackets",
+        IDS_SETTINGS_CYCLE_TABS_IN_MRU_ORDER_WITH_BRACKETS},
+ #endif
