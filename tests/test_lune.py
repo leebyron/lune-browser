@@ -37,7 +37,7 @@ class LockTests(unittest.TestCase):
         lune.validate_lock(self.lock)
 
     def forward_port(self, update_archives=True):
-        previous = self.lock['chromium_version']
+        previous = lune.archive_version(self.lock)
         major = max(int(previous.split('.')[0]),
                     int(self.lock['ungoogled']['tag'].split('.')[0])) + 1
         target = f'{major}.0.9999.1'
@@ -58,6 +58,12 @@ class LockTests(unittest.TestCase):
                 path = self.root / name
                 path.write_text(path.read_text().replace(previous, target))
                 self.update_hash(name)
+
+    def test_archive_reconstruction_requires_reviewed_platform(self):
+        self.forward_port(update_archives=False)
+        self.lock['chromium_forward_port']['archive_version'] = '159.0.8154.58'
+        with self.assertRaisesRegex(ValueError, 'Unreviewed Chromium archive reconstruction'):
+            lune.validate_lock(self.lock)
 
     def test_reviewed_forward_port_is_valid(self):
         self.forward_port()

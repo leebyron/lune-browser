@@ -218,6 +218,20 @@ def validate_chromium_port(lock, git_objects=False):
             raise ValueError('Forward-port base version differs from the recorded ungoogled release.')
 
 
+def archive_version(lock):
+    port = lock.get('chromium_forward_port') or {}
+    if 'archive_version' not in port:
+        return lock['chromium_version']
+    # Only this reviewed platform tree verifies and applies the complete Git delta.
+    if (lock['chromium_version'] != '159.0.8154.59'
+            or port['archive_version'] != '159.0.8154.58'
+            or port['chromium_commit'] != 'feb46ee808abee961e9321277b70b55697d3f8ad'
+            or lock['components']['macos']['tree'] != '9745884acac4c017f0cbc337047b0e4f389c72e4'
+            or lock['components']['helium']['commit'] != port['base_core_commit']):
+        raise ValueError('Unreviewed Chromium archive reconstruction')
+    return port['archive_version']
+
+
 def validate_lock(lock):
     if lock.get('schema_version') != 1 or lock.get('stage') != 'development':
         raise ValueError('Unsupported lock schema or build stage.')
@@ -255,7 +269,7 @@ def validate_lock(lock):
                                       'search_engines_data', 'onboarding', 'ublock_origin'}:
             raise ValueError(f'{name} is missing required downloads or adds unreviewed inputs.')
         # A bumped version string must not silently download the old source tree.
-        version = lock['chromium_version']
+        version = archive_version(lock)
         host = 'arm64' if name.endswith('downloads-arm64.ini') else 'x64'
         for section, suffix in [('chromium', 'base'), ('chromium-mac', 'mac-' + host)]:
             record = parser[section]
@@ -289,7 +303,7 @@ def validate(args):
         macos = lock['components']['macos']['commit']
         if not ancestors(lock['ungoogled']['commit'], core):
             raise ValueError('Selected ungoogled release is not in Helium ancestry.')
-        if git('show', core + ':chromium_version.txt') != lock['chromium_version']:
+        if git('show', core + ':chromium_version.txt') != archive_version(lock):
             raise ValueError('Core Chromium version differs from lock.')
         if git('rev-parse', macos + ':helium-chromium') != core:
             raise ValueError('Platform gitlink differs from locked core.')
