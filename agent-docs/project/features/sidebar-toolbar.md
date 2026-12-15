@@ -58,7 +58,17 @@ place results above with the first result nearest the input and arrow keys
 moving in screen directions. Outside clicks dismiss editing in either layout
 and reach their intended targets.
 
+If suggestions arrive during the 180 ms expansion, keep the selected URL
+visible and the input edge anchored as the list grows or shrinks. Continue
+from the outline at the current animation time and finish on the original
+schedule. Sampling the last displayed frame can briefly reverse the motion.
+
 ## Verification
+
+Run `scripts/check-native-address-morph.py <source> --arch <arch>` after
+generating the build files. It changes two results to five and then three
+with the list above and below the input. For visual review, click the
+active tab’s URL and watch for the underlying tab flashing through.
 
 Run `scripts/smoke-browser.py` with `--ui --settings` on both architectures.
 The settings check verifies the default, enables the control and switches
