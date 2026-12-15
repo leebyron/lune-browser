@@ -317,6 +317,18 @@ def check_settings(request, path):
     wait(f'return {minimal}?.checked === true;')
     result['minimal_location_bar'] = {'default_on': True, 'opt_out': True}
 
+    sidebar = 'find("#sidebarToolbar")'
+    key = 'helium.browser.sidebar_toolbar'
+    wait(f'return {sidebar}?.pref?.key === "{key}" && {sidebar}.getClientRects().length > 0;')
+    assert pref(key) is False and js(f'return {sidebar}.checked;') is False
+    js(f'{sidebar}.click();')
+    wait(f'return {sidebar}?.checked === true;')
+    assert pref(key) is True
+    js(f'{sidebar}.click();')
+    wait(f'return {sidebar}?.checked === false;')
+    assert pref(key) is False
+    result['sidebar_toolbar'] = {'default_off': True, 'opt_in': True, 'restored': True}
+
     hover = """find('settings-toggle-button[pref-key="helium.link_peek.hover_enabled"]')"""
     wait(f'return {hover}?.checked === true;')
     assert js("""return !find('[pref-key="helium.link_peek.enabled"]');""")

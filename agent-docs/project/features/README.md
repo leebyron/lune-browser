@@ -22,6 +22,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 
 ## Toolbar and window frame
 
+- [Optional sidebar toolbar and in-tab address editing](sidebar-toolbar.md)
 - [Initial browser window size](initial-window-size.md)
 - [Trailing toolbar controls](trailing-toolbar-controls.md)
 - [Toolbar hover modes](toolbar-visibility.md)

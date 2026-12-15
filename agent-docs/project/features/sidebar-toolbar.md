@@ -1,0 +1,62 @@
+# Optional sidebar toolbar
+
+**Use sidebar toolbar** in Settings → Appearance moves navigation and tools
+into the native macOS vertical sidebar. The profile preference
+`helium.browser.sidebar_toolbar` defaults to false. Turning it off restores
+the previous toolbar preference. The macOS patch is
+`patches/helium/ui/sidebar-toolbar.patch`.
+
+## Header and footer
+
+Keep one header row on either side. From the left, place the window controls,
+sidebar toggle, Tab Search, flexible space, Back, Forward and Reload or Stop.
+Respect hidden controls. Raise the minimum sidebar width to fit the visible
+controls and restore the saved width when it fits. Hide the Back and Forward
+divider if either button is absent or an enabled arrow is hovered or focused.
+
+Both rows share flat 32 × 32 pt buttons with 6 pt corners. Match the active
+tab’s 9 pt inset at the sides and below the footer. Pack footer actions from
+the left and keep the main menu at the right. When wrapping, spread columns
+evenly and keep the menu in the final column of the last row. Show the
+separator only while tab content extends below the viewport. During unpinned
+reveal, clip both rows to the window and move the window controls with them.
+
+Open footer menus and popovers upward toward the page. Keep native context
+menus and align the main menu’s icon column with the ellipsis. For Downloads,
+Extensions and media, use a pointerless panel 4 pt above the button when
+its center is less than 37 pt from either horizontal edge of the display’s
+visible frame. Otherwise center the pointer on the button. Animate new
+downloads into the footer from above and toward the page. Reveal and retain
+the sidebar for programmatic popovers without changing its saved pin state.
+
+## Editing the active tab
+
+New tabs start with the editor closed. ⌘L reveals the sidebar, scrolls the
+active tab into view and opens the editor. Entering an already active tab
+shows Site Settings and the URL using the same Minimal URL preference as
+the top toolbar. Selecting an inactive tab or dismissing the editor with
+Escape keeps the favicon and title until the pointer leaves and reenters.
+Escape that only clears a search scope keeps the editor open.
+
+Use the press location to choose between Site Settings and editing on
+release. Defer drag detection to Chromium. A long hold or a drag restores
+the title and favicon and cancels the click. Preserve multi-selection.
+
+Start the editor at the tab, retain its favicon and select the full URL.
+On a labeled left tab keep the icon and text fixed, allowing the panel
+to cross the window edge. If the display edge intervenes, animate the
+whole panel inward with its padding intact. Align result icons and text
+with the editor. Keep the shadow outside the sidebar clip. Respect Reduce
+Motion. When space below is insufficient and there is more room above,
+place results above with the first result nearest the input and arrow keys
+moving in screen directions. Outside clicks dismiss editing in either layout
+and reach their intended targets.
+
+## Verification
+
+Run `scripts/smoke-browser.py` with `--ui --settings` on both architectures.
+The settings check verifies the default, enables the control and switches
+it off again. For native review, exercise both mounting sides, pinned and
+unpinned reveal, the fullscreen display edge, and a footer that wraps.
+Check small pointer movements on both click targets, double-click selection,
+Escape over and away from the tab, and immediate keyboard focus with ⌘L.

@@ -76,6 +76,7 @@ ADDRESS_FIELD
 @end
 @interface AddressOwner : NSObject <NSTextFieldDelegate> {
 @public HeliumNativeTextField* _address; BOOL _editing;
+  NSWindow* _tabPanel;
 }
 @property NSInteger finishes;
 - (void)finishEditing;
@@ -254,7 +255,8 @@ void CheckDismissalWithoutEditor() {
 bool HeaderHidden(bool has_address, bool pinned, bool editing,
                   bool widget_active, bool app_active, bool command_bar_open,
                   bool bubble_open, bool dragging=false, bool resizing=false,
-                  bool window_menu_open=false, bool customize_open=false) {
+                  bool window_menu_open=false, bool customize_open=false,
+                  bool in_sidebar=false) {
 HEADER_GUARD { return true; }
   return false;
 }
@@ -336,6 +338,16 @@ TRANSFER_CALLBACK
   assert(NSEqualRects(field.focusRingMaskBounds,NSZeroRect));
   assert(field.maskChanges>maskChanges);
   assert(owner->_editing && field.preservingFocus);
+  // The sidebar editor lives in a child panel. Its parent can regain key
+  // status first while the field is still restoring focus.
+  TestWindow* parent=Window();
+  [parent addChildWindow:window ordered:NSWindowAbove];
+  owner->_tabPanel=window;
+  parent.testKey=YES;
+  field.onFocusTransferred();
+  assert(owner->_editing && field.preservingFocus && owner.finishes==0);
+  [parent removeChildWindow:window];
+  owner->_tabPanel=nil;
   app.testActive=YES; window.testKey=YES;
   Notify(NSApplicationDidBecomeActiveNotification,app);
   Notify(NSWindowDidBecomeKeyNotification,window); Drain();
@@ -369,6 +381,8 @@ int main() { @autoreleasepool {
                         command_open,bubble_open));
   }
   assert(HeaderHidden(true,false,false,false,false,false,false));
+  assert(!HeaderHidden(true,false,false,false,false,false,false,
+                       false,false,false,false,true));
   assert(!HeaderHidden(true,false,false,true,true,false,false));
   // Preserve the existing explicit gesture/menu/customization holds.
   for (int hold=0; hold<4; ++hold)
