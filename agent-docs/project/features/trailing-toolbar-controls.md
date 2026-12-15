@@ -20,6 +20,10 @@ Draw numeric badges, including abbreviated counts, in 11 pt high capsules. Cente
 
 Reorder pinned browser actions and extensions within their groups. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use the sidebar’s drop highlight color. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Skip the landing motion with Reduce Motion.
 
+In the sidebar, keep the entire footer available to the group being dragged, including the outer padding, other groups, empty cells and the gap through the main menu. Use the same rows and columns as layout. Clamp to the group's first or last slot when the pointer passes its ends. Only leaving the footer cancels the target.
+
+To check, drag the first of three pinned actions across the other two and release in the gap before the menu. The marker should stay in the third slot throughout the gap and the saved order should put the action last. Repeat with pinned extensions, with the sidebar on the right, and across rows in a narrow sidebar. Release above the footer to verify cancellation.
+
 Use the [shared Drag haptics preference](sidebar-tab-drag-haptics.md) to tick once when the marker changes slots, including when it returns on exit. Holding the same slot stays silent. Advertise the move operation for floating toolbar reorders and filter the page’s provisional drag response against the source’s allowed operations.
 
 [Paired build and native validation](../builds/2026-12-09-floating-toolbar-actions.json)

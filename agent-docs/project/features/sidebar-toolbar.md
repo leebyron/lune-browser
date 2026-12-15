@@ -62,6 +62,12 @@ place results above with the first result nearest the input and arrow keys
 moving in screen directions. Outside clicks dismiss editing in either layout
 and reach their intended targets.
 
+For a pinned tab on either side, expand the editor from the tile’s actual
+bounds. Keep its favicon at full size and slide it into the result icon
+column with the URL alongside. Hand off painting on the editor’s first
+draw so the tile neither disappears early nor shows behind the rounded
+corners. Restore the tile on dismissal without moving neighboring pins.
+
 If suggestions arrive during the 180 ms expansion, keep the selected URL
 visible and the input edge anchored as the list grows or shrinks. Continue
 from the outline at the current animation time and finish on the original

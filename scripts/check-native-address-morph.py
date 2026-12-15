@@ -13,7 +13,8 @@ src = args.source.resolve()
 frame = (src / 'chrome/browser/ui/views/frame/browser_frame_view_mac.mm').read_text()
 start = frame.index('- (void)animateSidebarMask {')
 end = frame.index('- (void)morphFromTab {', start)
-methods = frame[start:end].replace('CACurrentMediaTime()', 'nowForTest')
+methods = frame[start:end].split('- (void)hideSourcePin {', 1)[0]
+methods = methods.replace('CACurrentMediaTime()', 'nowForTest')
 fixture = r'''
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -23,12 +24,13 @@ fixture = r'''
 #include <cassert>
 
 static CFTimeInterval nowForTest;
-@interface Editor : NSView
+@interface Editor : NSView <CAAnimationDelegate>
 @property BOOL resultsAbove;
 @end
 @implementation Editor {
   NSView* _material;
   NSTextField* _address;
+  BOOL _pendingPinMorph;
   NSRect _sidebarMorphSource;
   CGFloat _sidebarMorphRadius;
   CFTimeInterval _sidebarMorphStart;
@@ -36,18 +38,34 @@ static CFTimeInterval nowForTest;
 }
 PRODUCTION_METHODS
 
-- (void)checkResize {
+- (void)checkResizeFrom:(NSRect)tile {
   _material = [[NSView alloc] initWithFrame:self.bounds];
   _material.wantsLayer = YES;
   _material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   [self addSubview:_material];
   _address = [[NSTextField alloc] init];
-  _sidebarMorphSource = NSMakeRect(0, self.resultsAbove ? 0 : 120, 200, 32);
+  _sidebarMorphSource = tile;
   _sidebarMorphRadius = 9;
   nowForTest = _sidebarMorphStart = CACurrentMediaTime();
-  const double deadline = _sidebarMorphEnd = nowForTest + .180;
+  _sidebarMorphEnd = nowForTest + .180;
+  _pendingPinMorph = HAS_PIN_HANDOFF && NSMinX(tile) > 0;
   [self animateSidebarMask];
-  CGFloat previousWidth = 200;
+  if (_pendingPinMorph) {
+    // A resize before the first commit must still start at the pin.
+    nowForTest += .04;
+    [self setFrameSize:NSMakeSize(416, 204)];
+    CABasicAnimation* initial =
+        (CABasicAnimation*)[_material.layer.mask animationForKey:@"sidebarMorph"];
+    assert(initial.delegate == self && initial.beginTime == 0);
+    NSRect first = CGPathGetBoundingBox((__bridge CGPathRef)initial.fromValue);
+    assert(NSMinX(first) == NSMinX(tile) && NSWidth(first) == NSWidth(tile));
+    _pendingPinMorph = NO;
+    _sidebarMorphStart = nowForTest;
+    _sidebarMorphEnd = nowForTest + .180;
+  }
+  const double deadline = _sidebarMorphEnd;
+  CGFloat previousWidth = NSWidth(tile);
+  CGFloat previousX = NSMinX(tile);
   for (int height : {308, 204}) {
     CAShapeLayer* old = (CAShapeLayer*)_material.layer.mask;
     nowForTest += .045;
@@ -59,6 +77,9 @@ PRODUCTION_METHODS
     NSRect from = CGPathGetBoundingBox((__bridge CGPathRef)motion.fromValue);
     assert(self.resultsAbove ? NSMinY(from) == 0 : fabs(NSMaxY(from) - height) < .001);
     assert(NSWidth(from) > previousWidth && NSWidth(from) < 416);
+    assert(previousX == 0 ? NSMinX(from) == 0 :
+                            NSMinX(from) > 0 && NSMinX(from) < previousX);
+    previousX = NSMinX(from);
     assert(NSEqualRects(CGPathGetBoundingBox(mask.path), self.bounds));
     previousWidth = NSWidth(from);
   }
@@ -68,13 +89,20 @@ PRODUCTION_METHODS
 int main() { @autoreleasepool {
   [NSApplication sharedApplication];
   for (bool above : {false, true}) {
-    Editor* editor = [[Editor alloc] initWithFrame:NSMakeRect(0, 0, 416, 152)];
-    editor.resultsAbove = above;
-    [editor checkResize];
+    for (NSRect tile : {NSMakeRect(0, 0, 200, 32),
+                        NSMakeRect(8, 0, 52, 36),
+                        NSMakeRect(356, 0, 52, 36)}) {
+      Editor* editor = [[Editor alloc] initWithFrame:NSMakeRect(0, 0, 416, 152)];
+      editor.resultsAbove = above;
+      if (!above)
+        tile.origin.y = NSHeight(editor.bounds) - NSHeight(tile);
+      [editor checkResizeFrom:tile];
+    }
   }
   puts("PASS: sidebar mask tracks 2 to 5 to 3 results above and below, retaining input edge and deadline");
 } }
 '''.replace('PRODUCTION_METHODS', methods)
+fixture = fixture.replace('HAS_PIN_HANDOFF', 'YES' if '_pendingPinMorph' in methods else 'NO')
 
 with tempfile.TemporaryDirectory(prefix='lune-address-morph-') as tmp:
     out = Path(tmp)

@@ -60,8 +60,9 @@ start = frame.index('  NSRect address_frame = _addressContainer.frame;')
 end = frame.index('\n', frame.index('editing ? HeliumAddressEditingFrame(field_bounds)', start))
 address_layout = address_editing_frame + (
     'void ApplyAddressLayout(NSView* _controls, NSView* _addressContainer, '
-    'NSTextField* _address, bool show_reload, bool editing, CGFloat outset = 0) {\n' +
-    '  NSWindow* _tabPanel = nil; CGFloat reduction = 0; LayoutHost* self = nil;\n' +
+    'NSTextField* _address, bool show_reload, bool editing, CGFloat outset = 0, '
+    'LayoutHost* self = nil, NSRect site_frame = NSZeroRect) {\n' +
+    '  bool _tabPanel = self != nil; CGFloat reduction = self.pinnedSource ? 4 : 0;\n' +
     frame[start:end] + '\n}\n')
 avatar_source = (args.source / 'chrome/browser/ui/views/profiles/avatar_toolbar_button.cc').read_text()
 start = avatar_source.index('void AvatarToolbarButton::AnimationProgressed(')
@@ -97,8 +98,11 @@ bool IsNativeToolbarWindowActive(NSWindow*) { return true; }
 @end
 @interface LayoutHost : NSView
 @property BOOL resultsAbove;
+@property BOOL pinnedSource;
 @property NSRect tabLabelSource;
 @property CGFloat tabContentShift;
+@end
+@implementation LayoutHost
 @end
 using SkColor = unsigned;
 unsigned SkColorGetA(SkColor color) { return color >> 24; }
@@ -218,6 +222,14 @@ int main() {
   ApplyAddressLayout(controls, container, address, false, true, 12);
   const NSRect expanded = [controls convertRect:address.frame fromView:container];
   assert(NSMinX(expanded) == 52 && NSMaxX(expanded) == 494);
+  if (HAS_PIN_LAYOUT) {
+    LayoutHost* pin = [[LayoutHost alloc] init];
+    pin.pinnedSource = YES;
+    const NSRect icon = NSMakeRect(8, 2, 32, 32);
+    ApplyAddressLayout(controls, container, address, false, true, 8, pin, icon);
+    const NSRect url = [controls convertRect:address.frame fromView:container];
+    assert(NSMinX(url) == NSMidX(icon) + 15 && NSMinX(address.frame) == 2);
+  }
   puts("PASS: aligned editing column, fixed scroll inset, idle centering and expanded trailing inset");
   HeliumHeaderSymbolButton* button = [HeliumHeaderSymbolButton
       buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.clockwise"
@@ -539,6 +551,7 @@ if args.centered_media_transport:
    }
   }
 ''')
+tests = tests.replace('HAS_PIN_LAYOUT', 'true' if 'self.pinnedSource' in address_layout else 'false')
 with tempfile.TemporaryDirectory(prefix='lune-toolbar-') as directory:
     path = Path(directory) / 'test.mm'
     press_source = ('' if args.symbols_only else header_button + address_layout +
