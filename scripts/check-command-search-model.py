@@ -13,7 +13,7 @@ args = parser.parse_args()
 ui = args.source / 'chrome/browser/ui/helium'
 model = (ui / 'helium_command_bar_model.cc').read_text()
 header = (ui / 'helium_command_bar_model.h').read_text()
-score_constants = '\n'.join(re.findall(r'constexpr int kScore\w+ = [^;]+;', model))
+score_constants = '\n'.join(re.findall(r'constexpr int k(?:Score\w+|MaxHistoryBoost|LocalResultBand) = [^;]+;', model))
 
 def function(text, signature):
     start = text.index(signature)
@@ -31,7 +31,7 @@ for name in ['helium_command_bar_view.cc', 'helium_command_bar_view_mac.mm']:
     start = text.index('  std::optional<HeliumCommandBarItem> selected;')
     end = text.index('  displayed_items_ = items;', start) + len('  displayed_items_ = items;')
     selection.append(text[start:end])
-assert selection[0] == selection[1], 'Native and Views selection policies diverge'
+
 item = header[header.index('struct HeliumCommandBarItem {'):header.index('namespace helium_command_bar_model')]
 adapter = (ui / 'helium_command_bar_suggestions.cc').read_text()
 start = adapter.index('      if (!IsRemoteSuggestion(match.type)')
@@ -79,7 +79,7 @@ struct Selection {
   bool selection_is_explicit_ = false;
   std::vector<HeliumCommandBarItem> displayed_items_;
   void Update(const std::vector<HeliumCommandBarItem>& items) {
-''' + selection[0] + r'''
+// INSERT_SELECTION
   }
 };
 using Item = HeliumCommandBarItem;
@@ -188,13 +188,27 @@ int main() {
   view.selection_is_explicit_ = false;  // Query edit starts a new selection.
   view.Update({command});
   assert(view.selected_ == 0);
+#ifdef NATIVE_SELECTION
+  auto tab = Make(Type::kTab, "original", 80);
+  tab.tab_search_id = 42;
+  view.Update({tab});
+  view.selection_is_explicit_ = true;
+  tab.url.value = "changed";
+  view.Update({command, tab});
+  assert(view.selected_ == 1);
+  view.Update({command});
+  assert(view.selected_ == 1 && view.selection_is_explicit_);
+#endif
   std::cout << "PASS: navigation without keyword, engine-origin filtering, typed action priority, cap, remote/local deduplication, remote ordering, stable selection, removal, empty results and scope identity\n";
 }
 '''
 with tempfile.TemporaryDirectory(prefix='lune-search-model-') as temporary:
     source = Path(temporary) / 'model.cc'
     binary = Path(temporary) / 'model'
-    source.write_text(program)
-    subprocess.run(['/usr/bin/clang++', '-std=c++20', '-arch', args.arch,
-                    str(source), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    # Both views share these invariants. macOS also follows stable tab IDs.
+    for index, policy in enumerate(selection):
+        define = '#define NATIVE_SELECTION\n' if index else ''
+        source.write_text(define + program.replace('// INSERT_SELECTION', policy))
+        subprocess.run(['/usr/bin/clang++', '-std=c++20', '-arch', args.arch,
+                        str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)

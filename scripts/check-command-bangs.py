@@ -39,13 +39,13 @@ def selection_body(text):
     begin = text.index('  std::optional<HeliumCommandBarItem> selected;')
     end = text.index('  displayed_items_ = items;', begin)
     return text[begin:end] + '  displayed_items_ = items;'
-selection = selection_body(views[1])
 
 hover_start = views[1].index('    row.onHover = ^(NSInteger index) {')
 hover_end = views[1].index('    };', hover_start) + len('    };')
 hover = views[1][hover_start:hover_end].replace('row.onHover = ^(NSInteger index)', 'auto hover = [&](size_t index)').replace('NSEvent.mouseLocation', 'current_mouse')
 
-assert selection == selection_body(views[0])
+# The native presentation call is covered by check-command-inline.py.
+hover = re.sub(r' *\[native_->pane updateCompletion:.*?\];', '', hover)
 reset_selection = function('void HeliumCommandBarView::ResetSelection()', views[1]).replace('HeliumCommandBarView::', 'ResultSelection::')
 set_selected = function('void HeliumCommandBarView::SetSelected(', views[1]).replace('HeliumCommandBarView::', 'ResultSelection::').replace('native_->pane.rows.count', 'displayed_items_.size()')
 
@@ -176,7 +176,7 @@ struct TemplateURLService {
   int search_terms_data() { return 0; }
 };
 ''' + item + '\nconstexpr size_t kMaxResults = 9;\n' + '\n'.join(
-    re.findall(r'constexpr int kScore\w+ = [^;]+;', model)) + '\n' + '\n'.join(
+    re.findall(r'constexpr int k(?:Score\w+|MaxHistoryBoost|LocalResultBand) = [^;]+;', model)) + '\n' + '\n'.join(
     function(f) for f in [
         'bool IsWordBoundary(', 'int ScoreText(', 'const TemplateURL* EngineForKeyword(',
         'std::optional<HeliumCommandBarItem> SiteSearchHintForQuery(',
@@ -245,7 +245,7 @@ struct ResultSelection {
   void ResetSelection();
   void SetSelected(size_t index);
   void Apply(const std::vector<HeliumCommandBarItem>& items) {
-''' + selection + r'''
+// INSERT_SELECTION
   }
 };
 ''' + reset_selection + set_selected + r'''
@@ -477,7 +477,8 @@ int main() {
 with tempfile.TemporaryDirectory(prefix='lune-command-bangs-') as temporary:
     source = Path(temporary) / 'bangs.cc'
     binary = Path(temporary) / 'bangs'
-    source.write_text(program)
-    subprocess.run(['/usr/bin/clang++', '-std=c++20', '-O2', '-arch', args.arch,
-                    str(source), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    for view in views:
+        source.write_text(program.replace('// INSERT_SELECTION', selection_body(view)))
+        subprocess.run(['/usr/bin/clang++', '-std=c++20', '-O2', '-arch', args.arch,
+                        str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)

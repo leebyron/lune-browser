@@ -30,10 +30,48 @@ including in the shared Cmd+/ view. The surrounding translucent widget leaves
 
 URL-looking input uses Chromium's omnibox classification, including local hosts,
 IP addresses and internal browser pages. The direct URL action is first, even
-when an existing tab matches. For other text, the direct default-engine search
-is first when it is the only result and otherwise no lower than second. Promotion
-happens before the nine-row cap, so matching tabs/history cannot remove that
-action. Existing new-tab-page reuse is preserved.
+when an existing tab matches. Ordinary text keeps the direct search first,
+as described in [search suggestions](search-suggestions.md). Existing
+new-tab-page reuse is preserved.
+
+### Inline completion
+
+In both ⌘T and ⌘L, Up and Down put the highlighted result in the editor.
+A prefix match keeps the typed characters and selects the rest. Otherwise
+the whole result appears with the caret at the end. Moving back to the
+typed search restores the original query. Pointer hover in ⌘T can suggest
+a suffix but never replaces the whole query.
+
+⌘T prefers matching URLs, allowing an omitted HTTP(S) scheme and www.,
+then matching titles. Search suggestions use their query, bangs their
+trigger, and commands their title. ⌘L uses Chromium's editable match text
+so a page title match previews the destination address.
+
+Only edits change the query sent to providers. Typing replaces the suffix,
+Backspace removes it, and Right accepts it for editing. Enter keeps the
+highlighted row's action, including switching to an existing tab. Result
+refreshes respect manual selections, moved carets and marked text. Tab Search
+keeps its own editing behavior.
+
+The accepted December 15 preview exercised “ze” and “cross” against
+“Zebra crossing” in ⌘T. Up restored the query, typing replaced the suffix
+or appended after the title, and Enter switched tabs. In ⌘L “local”
+selected the suffix of a loopback history URL and “cross” showed the full
+address. Up restored both queries and Enter opened the page.
+
+The development input `inputs/inline-completion-1/macos` adds
+`helium/ui/command-inline.patch`. A context refresh retained the pinned-tab
+cleanup added since the preview. All added and removed lines matched the
+accepted edits. Strict preparation changed only the four expected files
+relative to `0d1de82ed` and matched the focused replay byte for byte.
+
+The arm64 and x86_64 builds passed browser and driver smoke tests for
+navigation, persistence, UI and settings. The shared editor, address scopes,
+command bangs, search selection and native focus fixtures passed on both.
+Intel execution used Rosetta. Detailed logs and parity hashes are in
+`.work/inline-completion-adoption/`.
+
+### Tabs and scopes
 
 Same-profile windows participate in open-tab results. Closed sessions appear as
 **Reopen Tab**, between open-tab actions and browsing history. See

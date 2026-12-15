@@ -4,6 +4,11 @@ Issue: [#12](https://github.com/leebyron/lune-browser/issues/12).
 
 ## Behavior
 
+The [shared inline completion behavior](command-bar.md#inline-completion)
+keeps the original query while Up and Down preview editable result text.
+The selected range covers the suffix for a prefix match. Other matches
+place the caret at the end. Above-field results retain reversed arrow order.
+
 The selected native address-bar suggestion has a rounded background, using
 `selectedContentBackgroundColor` at 25% opacity, a 10 pt corner radius, and a
 1 pt vertical inset. The title uses semantic label color in every row.

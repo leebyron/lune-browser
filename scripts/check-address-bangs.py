@@ -23,14 +23,19 @@ source = source[source.index('@implementation HeliumFloatingAddressBar'):]
 def method(signature):
     start = source.index(signature)
     end = source.find('\n- (', start + len(signature))
-    return source[start:end]
+    body = source[start:end]
+    # Closing the editor also suppresses hover on the underlying sidebar tab.
+    # This fixture has no Views tab strip.
+    if signature.startswith('- (BOOL)control:'):
+        body = body[:body.index('    // Closing the native editor')] + body[body.index('    [self.window makeFirstResponder:nil]'):]
+    return body
 
 
 pill = (args.source / 'chrome/browser/ui/helium/native_result_row_mac.mm').read_text()
 pill = pill[pill.index('@implementation HeliumNativeScopePill'):]
 pill = pill[:pill.index('\n@end') + len('\n@end')]
 program = r'''
-#import <AppKit/AppKit.h>
+#import "chrome/browser/ui/views/helium/native_text_field_mac.h"
 #include <algorithm>
 #include <cassert>
 #include <memory>
@@ -44,6 +49,7 @@ namespace helium {
 bool HandleNativeWordNavigation(NSControl*, NSTextView*, SEL) { return false; }
 }
 namespace base {
+NSString* SysUTF8ToNSString(const std::string& text) { return @(text.c_str()); }
 NSString* SysUTF16ToNSString(const std::u16string& s) {
   return [[NSString alloc] initWithCharacters:(const unichar*)s.data() length:s.size()];
 }
@@ -107,7 +113,19 @@ struct AutocompleteController {
   void Stop(AutocompleteStopReason) { ++stops; }
   void Start(const AutocompleteInput&) { ++starts; }
 };
-struct HeliumAddressResult { std::optional<int> bang; };
+struct AutocompleteMatch {
+  int type = 0;
+  std::u16string fill_into_edit, contents;
+  static bool IsSearchType(int type) { return type == 1; }
+};
+struct Bang { std::string site_keyword; };
+struct HeliumAddressResult {
+  std::optional<Bang> bang;
+  AutocompleteMatch match;
+};
+@interface HeliumNativeResultRow : NSButton
+@property BOOL selected;
+@end
 @interface HeliumNativeScopePill : NSBox
 @property(nonatomic, readonly) NSTextField* label;
 @end
@@ -115,7 +133,8 @@ struct HeliumAddressResult { std::optional<int> bang; };
 @interface Address : NSView {
  @public
   BrowserView* _browserView;
-  NSTextField* _address;
+  HeliumNativeTextField* _address;
+  NSArray<HeliumNativeResultRow*>* _suggestions;
   NSView* _addressContainer;
   HeliumNativeScopePill* _scopePill;
   std::string _scopeKeyword;
@@ -126,6 +145,7 @@ struct HeliumAddressResult { std::optional<int> bang; };
   std::unique_ptr<AutocompleteController> _autocomplete;
   int _updates, _accepted, _finished;
 }
+@property BOOL resultsAbove;
 - (void)layoutScope;
 - (void)enterBang:(const std::string&)keyword query:(const std::u16string&)query typed:(BOOL)typed;
 - (void)leaveBangRestoringTrigger:(BOOL)restore;
@@ -141,6 +161,7 @@ struct HeliumAddressResult { std::optional<int> bang; };
 ''' + '\n'.join(method(s) for s in [
     '- (void)layoutScope {', '- (void)enterBang:',
     '- (void)leaveBangRestoringTrigger:', '- (void)controlTextDidChange:',
+    '- (void)startAddressQuery {', '- (void)previewAddressResult:',
     '- (BOOL)control:(NSControl*)control']) + r'''
 @end
 int main() {
@@ -155,7 +176,7 @@ int main() {
   owner->_autocomplete = std::make_unique<AutocompleteController>();
   owner->_addressContainer = [[NSView alloc] initWithFrame:NSMakeRect(40,8,400,20)];
   [owner addSubview:owner->_addressContainer];
-  owner->_address = [[NSTextField alloc] initWithFrame:owner->_addressContainer.bounds];
+  owner->_address = [[HeliumNativeTextField alloc] initWithFrame:owner->_addressContainer.bounds];
   [owner->_addressContainer addSubview:owner->_address];
   owner->_scopePill = [[HeliumNativeScopePill alloc] init];
   [owner addSubview:owner->_scopePill];
@@ -197,7 +218,7 @@ int main() {
   assert(key(@selector(cancelOperation:)) && owner->_finished == 1);
   [owner enterBang:std::string("!missing") query:u"lost" typed:NO];
   assert(owner->_scopeKeyword.empty());  // Stale completion cannot enter.
-  owner->_results = {{1}};
+  owner->_results = {{Bang{"!w"}}};
   assert(key(@selector(insertTab:)) && owner->_accepted == 1);
   assert(key(@selector(insertNewline:)) && owner->_accepted == 2);
   [owner enterBang:std::string("!w") query:u"" typed:YES];
@@ -224,6 +245,30 @@ int main() {
   assert(owner->_scopeKeyword.empty());
   assert(owner->_autocomplete->starts == starts + 2);
   assert(owner->_updates >= 10);
+  owner->_address.stringValue = @"ex";
+  [owner controlTextDidChange:nil];
+  owner->_results = {{std::nullopt, {1, u"ex"}},
+                     {std::nullopt, {0, u"https://www.example.org/path"}},
+                     {std::nullopt, {1, u"an example"}}};
+  starts = owner->_autocomplete->starts;
+  auto check = [&](NSString* text, NSUInteger start, NSUInteger length) {
+    NSText* editor = owner->_address.currentEditor;
+    assert([editor.string isEqualToString:text]);
+    assert(NSEqualRanges(editor.selectedRange, NSMakeRange(start, length)));
+    assert([owner->_address.completionQuery isEqualToString:@"ex"]);
+    assert(owner->_autocomplete->starts == starts);
+  };
+  assert(key(@selector(moveDown:)));
+  check(@"example.org/path", 2, 14);
+  assert(key(@selector(moveDown:)));
+  check(@"an example", 10, 0);
+  assert(key(@selector(moveDown:)));
+  check(@"ex", 2, 0);
+  owner.resultsAbove = YES;
+  assert(key(@selector(moveDown:)));
+  check(@"an example", 10, 0);
+  assert(key(@selector(moveUp:)));
+  check(@"ex", 2, 0);
   puts("PASS: production native scope entry, retained Unicode terms, provider pill, placeholder, narrow layout, typed/completed Backspace and caret, selection deletion, Escape, stale provider, Tab and Enter dispatch, exact-Space scope, scoped provider cancellation and zero suggestion starts, unknown-trigger fallback");
  }
 }
@@ -233,5 +278,6 @@ with tempfile.TemporaryDirectory(prefix='lune-address-bangs-') as temporary:
     binary = Path(temporary) / 'address'
     cpp.write_text(program)
     subprocess.run(['/usr/bin/clang++', '-std=c++20', '-fobjc-arc', '-arch', args.arch,
-                    '-framework', 'AppKit', str(cpp), '-o', str(binary)], check=True)
+                    '-framework', 'AppKit', '-I', str(args.source),
+                    str(args.source / 'chrome/browser/ui/views/helium/native_text_field_mac.mm'), str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
