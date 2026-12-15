@@ -1,0 +1,89 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -162,4 +162,5 @@
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "ui/base/cocoa/cursor_utils.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #include "ui/base/hit_test.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -194,4 +195,5 @@
+ #include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/gfx/text_utils.h"
++#import "ui/menus/cocoa/menu_controller.h"
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/native_theme/native_theme.h"
+@@ -2724,5 +2726,7 @@ ToolbarButton* NativeToolbarMenuButton(b
+ - (void)rightMouseDown:(NSEvent*)event {
+   if (self.onContextMenu) {
+-    if (self.enabled) {
++    // A disabled sidebar arrow still offers toolbar customization.
++    if (self.enabled ||
++        [self.superview isKindOfClass:HeliumFlatHeaderControls.class]) {
+       self.onContextMenu(self);
+     }
+@@ -2743,4 +2747,36 @@ ToolbarButton* NativeToolbarMenuButton(b
+ 
+ namespace {
++void ShowSidebarNavigationMenu(NSButton* sender,
++                               BrowserView* browser,
++                               ToolbarButton* button,
++                               int view_id) {
++  auto hold = BrowserView::HoldChromeRevealForMenu(browser->GetWidget());
++  // NSMenu only weakly references its delegate. Keep the controller for the
++  // toolbar's history or reload model alive until AppKit finishes tracking.
++  __attribute__((objc_precise_lifetime)) MenuControllerCocoa* controller = nil;
++  if (sender.enabled && button && button->CanShowContextMenu()) {
++    controller = [[MenuControllerCocoa alloc] initWithModel:button->menu_model()
++                                             isContextMenu:YES
++                                                  delegate:nil];
++  }
++  NSMenu* menu = controller.menu ?: [[NSMenu alloc] initWithTitle:@""];
++  // History menus already separate Show full history from the page list.
++  // Private windows omit that command and need their own separator.
++  if (menu.numberOfItems && (view_id == VIEW_ID_RELOAD_BUTTON ||
++                             browser->GetProfile()->IsOffTheRecord())) {
++    [menu addItem:NSMenuItem.separatorItem];
++  }
++  NSMenuItem* customize = [menu
++      addItemWithTitle:base::SysUTF16ToNSString(l10n_util::GetStringUTF16(
++                           IDS_SHOW_CUSTOMIZE_CHROME_TOOLBAR))
++                action:@selector(customizeToolbar:)
++         keyEquivalent:@""];
++  customize.target = sender.target;
++  NSEvent* event = ui::EventForPositioningContextMenu(
++      gfx::ScreenPointFromNSPoint(NSEvent.mouseLocation), sender.window,
++      /*prefer_current_mouse_event=*/false);
++  ui::ShowContextMenu(menu, event, sender, /*allow_nested_tasks=*/false);
++}
++
+ void ConfigureNativeToolbarMenu(HeliumHeaderSymbolButton* native_button,
+                                 base::WeakPtr<BrowserView> browser,
+@@ -2752,5 +2788,11 @@ void ConfigureNativeToolbarMenu(HeliumHe
+   native_button.onContextMenu = ^(NSView* sender) {
+     auto* button = NativeToolbarMenuButton(browser, view_id);
+-    if (!sender.window || !button || !button->CanShowContextMenu()) {
++    if (!sender.window || !browser)
++      return;
++    if ([sender.superview isKindOfClass:HeliumFlatHeaderControls.class]) {
++      ShowSidebarNavigationMenu((NSButton*)sender, browser.get(), button, view_id);
++      return;
++    }
++    if (!button || !button->CanShowContextMenu()) {
+       return;
+     }
+@@ -2797,4 +2839,5 @@ void ConfigureNativeToolbarMenu(HeliumHe
+   ConfigureNativeToolbarMenu(_back, _browserView, VIEW_ID_BACK_BUTTON);
+   ConfigureNativeToolbarMenu(_forward, _browserView, VIEW_ID_FORWARD_BUTTON);
++  ConfigureNativeToolbarMenu(_refreshPage, _browserView, VIEW_ID_RELOAD_BUTTON);
+   _back.frame = NSMakeRect(0, 0, 36, 36);
+   _forward.frame = NSMakeRect(36, 0, 36, 36);
+@@ -2869,4 +2912,9 @@ void ConfigureNativeToolbarMenu(HeliumHe
+   [self updateSeparator];
+ }
++- (void)customizeToolbar:(id)sender {
++  if (_browserView)
++    chrome::ExecuteCommand(_browserView->browser(),
++                           IDC_SHOW_CUSTOMIZE_CHROME_TOOLBAR);
++}
+ - (void)reloadPage:(id)sender {
+   if (!_browserView)
