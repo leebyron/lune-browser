@@ -15,7 +15,7 @@ parser.add_argument('--arch', choices=('arm64', 'x86_64'), required=True)
 args = parser.parse_args()
 src = args.source.resolve()
 frame = (src/'chrome/browser/ui/views/frame/browser_frame_view_mac.mm').read_text()
-start = frame.index('- (void)controlTextDidEndEditing:')
+start = frame.index('- (void)controlTextDidEndEditing:', frame.index('@implementation HeliumFloatingAddressBar {'))
 end = frame.index('\n- (void)reloadSuggestions', start)
 address_end = frame[start:end].replace('HeliumFloatingAddressBar', 'AddressOwner')
 command = (src/'chrome/browser/ui/helium/helium_command_bar_view_mac.mm').read_text()
@@ -34,7 +34,7 @@ guard = guard.replace('HasFloatingAddressBar()', 'has_address').replace(
     'browser_view->IsZenModeTopChromePinned()', 'pinned').replace(
     'GetWidget()->IsActive()', 'widget_active').replace('NSApp.active', 'app_active')
 field_start = frame.index('@interface HeliumGlassAddressField :')
-field_end = frame.index('// Preserve AppKit', field_start)
+field_end = frame.index('@end', frame.index('@implementation HeliumGlassAddressField', field_start)) + 4
 address_field = frame[field_start:field_end]
 transfer_start = frame.index('  _address.onFocusTransferred = ^{')
 transfer_end = frame.index('\n  };', transfer_start) + len('\n  };')
@@ -66,6 +66,7 @@ fixture = r'''
       NSWindowDidBecomeKeyNotification object:self];
 }
 @end
+namespace helium { bool IsNativeToolbarWindowActive(NSWindow* w) { return w.isKeyWindow; } }
 ADDRESS_FIELD
 @interface RingField : HeliumGlassAddressField
 @property NSInteger maskChanges;
@@ -119,12 +120,28 @@ COMMAND_END
 }
 
 @interface HeliumCommandPane : NSView
+@property(nonatomic) BOOL tabSearch;
 @property(nonatomic,strong) HeliumNativeTextField* input;
 @property(nonatomic,copy) BOOL (^onCommand)(SEL);
 @end
 @implementation HeliumCommandPane
 @end
+struct HeliumCommandBarController {
+  static constexpr char kTabSearchButtonIdentifier[] = "LuneTabSearchButton";
+};
+namespace ui {
+constexpr int VKEY_T = 17;
+int KeyboardCodeFromNSEvent(NSEvent* event) { return event.keyCode; }
+}
+namespace tabs { constexpr int kNewTabOnSecondCommandT = 1; }
 struct Browser {
+  bool new_tab = false;
+  Browser* GetProfile() { return this; }
+  Browser* GetPrefs() { return this; }
+  bool GetBoolean(int key) {
+    assert(key == tabs::kNewTabOnSecondCommandT);
+    return new_tab;
+  }
   Widget parent;
   int focus_calls=0;
   int focus_order=0;
@@ -194,6 +211,27 @@ void CheckDismissalWithoutEditor() {
   widget.reset(); assert(handler(escape)==escape);
   auto transfer_widget=std::make_shared<Widget>();
   auto browser=std::make_shared<Browser>();
+  for (NSWindow* destination in @[popup, parent]) {
+    auto palette=std::make_shared<Widget>();
+    EventHandler handle=MakeDismissalHandler({palette},pane,{browser});
+    auto command_t = [&](NSEventModifierFlags extra, BOOL repeat) {
+      return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+          modifierFlags:(NSEventModifierFlagCommand | extra) timestamp:0
+          windowNumber:destination.windowNumber context:nil
+          characters:@"t" charactersIgnoringModifiers:@"t" isARepeat:repeat keyCode:17];
+    };
+    NSEvent* t=command_t(0, NO);
+    NSEvent* restore=command_t(NSEventModifierFlagShift, NO);
+    assert(handle(restore)==restore);
+    assert(handle(command_t(0, YES))==nil);
+    pane.tabSearch=YES;
+    assert(handle(t)==t);
+    pane.tabSearch=NO;
+    browser->new_tab=true;
+    assert(handle(t)==t && palette->closes==0);
+    browser->new_tab=false;
+    assert(handle(t)==nil && palette->closes==1);
+  }
   EventHandler transfer_handler=MakeDismissalHandler({transfer_widget},pane,{browser});
   NSEvent* cmdl=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
       modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:popup.windowNumber context:nil

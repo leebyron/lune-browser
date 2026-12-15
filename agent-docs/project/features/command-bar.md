@@ -6,6 +6,13 @@ explicitly rejected explanatory UI such as “Esc to exit”; the provider name 
 
 ## Behavior
 
+On macOS, ⌘T opens the palette. A second press dismisses it without opening
+a tab, even with a query or search scope active. In Settings → Appearance and
+behavior → Behavior, **Open a new tab when pressing ⌘T twice** restores the
+usual New Tab command on the second press. The profile preference
+`helium.browser.new_tab_on_second_command_t` defaults to false. Holding ⌘T
+does not count as a second press. Tab Search keeps its own keyboard handling.
+
 On macOS 26+, the palette uses AppKit `NSGlassEffectView` with a native
 `NSTextField` and native result buttons. Earlier macOS versions use
 `NSVisualEffectView` with the popover material. Native semantic text and selection
