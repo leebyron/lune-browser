@@ -14,6 +14,10 @@ Respect hidden controls. Raise the minimum sidebar width to fit the visible
 controls and restore the saved width when it fits. Hide the Back and Forward
 divider if either button is absent or an enabled arrow is hovered or focused.
 
+On either side, keep the pinned sidebar’s drag target below the 52-point
+header so clicks reach Close, Minimize and Full Screen. The 10-point top
+inset applies only to a right sidebar with the toolbar outside it.
+
 Right-click or Control-click Back, Forward or Reload to open the same native
 commands as the top toolbar, followed by **Customize Toolbar**. Group it with
 **Show full history** below the page list. Keep a separator after the reload

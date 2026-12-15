@@ -19,21 +19,30 @@ implementation = "\n".join(
 frame = (source / "chrome/browser/ui/views/frame/browser_frame_view_mac.mm").read_text()
 start = frame.index("static void ConfigureWindowControlsCloseHandler(")
 configure = frame[start:frame.index("// Reuse Helium's native traffic-light group", start)]
+start = frame.index("@interface HeliumWindowControls :")
+floating = frame[start:frame.index("@end", frame.index("@implementation HeliumWindowControls", start)) + 4]
 # Verify both host creation paths use the same tested callback wiring.
 assert "ConfigureWindowControlsCloseHandler(helium_fullscreen_controls_, GetWidget());" in frame
 assert "ConfigureWindowControlsCloseHandler(floating_window_controls_, GetWidget());" in frame
 
 prefix = r'''
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <cassert>
 #include <memory>
 @interface BrowserNativeWidgetWindow : NSWindow
+@property(nonatomic) int minimizeRequests;
 - (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed;
 @end
 @implementation BrowserNativeWidgetWindow
+- (void)miniaturize:(id)sender { ++_minimizeRequests; }
 - (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed {}
 @end
+namespace helium {
+CGFloat NativeWindowControlsWidth(NSWindow*) { return 82; }
+CGFloat NativeWindowControlOffset(NSWindow*, NSUInteger index) { return 23 * index; }
+}
 namespace base::apple {
 template<typename T> T* ObjCCast(id object) {
  return [object isKindOfClass:[T class]] ? (T*)object : nil;
@@ -68,7 +77,8 @@ class Widget {
 '''
 tests = r'''
 BrowserNativeWidgetWindow* Window(bool closable = true) {
- auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable;
+ auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
+              NSWindowStyleMaskMiniaturizable;
  if (closable) style |= NSWindowStyleMaskClosable;
  auto* w = [[BrowserNativeWidgetWindow alloc]
   initWithContentRect:NSMakeRect(0,0,700,450) styleMask:style
@@ -127,14 +137,27 @@ int main() { @autoreleasepool {
   if (b.action == @selector(toggleFullScreen:)) assert(b.target == window && b.enabled);
  }
  puts("PASS: nonclosable window and unchanged minimize/zoom targets");
+ auto* host = Window();
+ auto* originalMinimize = [host standardWindowButton:NSWindowMiniaturizeButton];
+ originalMinimize.enabled = NO;
+ auto* group = [[HeliumWindowControls alloc] initWithWindow:host];
+ [host.contentView addSubview:group];
+ [group refresh];
+ [group setTopPresented:NO sideReveal:1];
+ NSButton* minimize = (NSButton*)group.subviews[1];
+ assert(minimize.enabled && minimize.target == group);
+ assert(!minimize.hidden);
+ [minimize performClick:nil];
+ assert(host.minimizeRequests == 1 && !originalMinimize.enabled);
+ puts("PASS: floating minimize reaches its window with the original button disabled");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix="lune-window-close-") as temp:
     path = Path(temp) / "close-test.mm"
-    path.write_text("\n".join((prefix, header, implementation, configure, tests)))
+    path.write_text("\n".join((prefix, header, implementation, configure, floating, tests)))
     binary = path.with_suffix("")
     subprocess.run([
         "xcrun", "clang++", "-arch", args.arch, "-std=c++20", "-fobjc-arc",
-        "-framework", "AppKit", str(path), "-o", str(binary),
+        "-framework", "AppKit", "-framework", "QuartzCore", str(path), "-o", str(binary),
     ], check=True)
     subprocess.run([str(binary)], check=True)
