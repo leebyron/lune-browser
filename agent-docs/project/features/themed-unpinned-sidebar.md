@@ -41,6 +41,14 @@ November 9, 2026, then authorized focused commits, pushing and main adoption.
   registration uses the same density-specific default. Stored widths take
   precedence, and both densities use the existing resize range and snap tolerance.
 
+## Resizing the unpinned sidebar
+
+Drag the inner edge of the revealed tab list to change its width on either
+side. The page keeps its full width and the browser window stays in place.
+Hiding, revealing and pinning the sidebar preserve the new width. The existing
+five-point resize handle moves with the tab list into the floating controls
+window so it receives the drag before the window background.
+
 ## Source inputs and validation
 
 Three signed, single-thesis platform commits follow
