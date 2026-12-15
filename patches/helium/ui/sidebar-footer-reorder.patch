@@ -1,0 +1,247 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -46,4 +46,5 @@
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_action_hover_card_controller.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/user_education/user_education_service.h"
+@@ -1056,23 +1057,23 @@ int ExtensionsToolbarDesktop::OnDragUpda
+   }
+ 
+-  size_t before_icon = 0;
+-  // Figure out where to display the icon during dragging transition.
+-
+-  // First, since we want to update the dragged extension's position from before
+-  // an icon to after it when the event passes the midpoint between two icons.
+-  // This will convert the event coordinate into the index of the icon we want
+-  // to display the dragged extension before. We also mirror the event.x() so
+-  // that our calculations are consistent with left-to-right.
+-  const int offset_into_icon_area = GetMirroredXInView(event.x());
+-  const size_t before_icon_unclamped = WidthToIconCount(offset_into_icon_area);
+-
+   const size_t visible_icons = toolbar_view_model_->GetPinnedActionIds().size();
+-
+-  // Because the user can drag outside the container bounds, we need to clamp
+-  // to the valid range. Note that the maximum allowable value is
+-  // |visible_icons|, not (|visible_icons| - 1), because we represent the
+-  // dragged extension being past the last icon as being "before the (last + 1)
+-  // icon".
+-  before_icon = std::min(before_icon_unclamped, visible_icons);
++  size_t before_icon;
++  if (GetProperty(sidebar_toolbar::kGridWidth)) {
++    // The sidebar puts the menu and permission controls before the pins.
++    int slot = sidebar_toolbar::DropSlot(*this, event.location());
++    for (const views::View* child : children()) {
++      if (child != main_item() && child != request_access_button_)
++        break;
++      if (child->GetVisible())
++        --slot;
++    }
++    // All trailing space represents the same final slot.
++    before_icon = std::min<size_t>(std::max(0, slot),
++                                   visible_icons ? visible_icons - 1 : 0);
++  } else {
++    // The horizontal toolbar also accepts a position past the final icon.
++    const int offset = GetMirroredXInView(event.x());
++    before_icon = std::min(WidthToIconCount(offset), visible_icons);
++  }
+ 
+   if (!drop_info_ || drop_info_->index != before_icon) {
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -268,4 +268,19 @@ class FooterTargeter final : public view
+   FooterTargeter() : views::ViewTargeter(this) {}
+ 
++  views::View* TargetForRect(views::View* root, const gfx::Rect& rect) override {
++    // During an internal reorder, route the entire footer to the originating
++    // group. Animated children, empty slots and the menu must not split the
++    // drag into a series of exits and reentries.
++    if (root->GetProperty(&views::kFooterPopupDirection) && root->GetWidget()) {
++      auto* source = root->GetWidget()->dragged_view();
++      auto* group = source ? source->parent() : nullptr;
++      if (group && group->parent() == root && group->GetVisible() &&
++          group->GetProperty(sidebar_toolbar::kGridWidth)) {
++        return group;
++      }
++    }
++    return views::ViewTargeterDelegate::TargetForRect(root, rect);
++  }
++
+   bool DoesIntersectRect(const views::View* target,
+                          const gfx::Rect& rect) const override {
+@@ -283,7 +298,8 @@ class FooterTargeter final : public view
+ class FloatingToolbarLayout : public views::LayoutManagerBase {
+  public:
+-  void SetGridWidth(int width) {
+-    if (grid_width_ != width) {
++  void SetGridWidth(int width, int inset) {
++    if (grid_width_ != width || grid_inset_ != inset) {
+       grid_width_ = width;
++      grid_inset_ = inset;
+       InvalidateHost(true);
+     }
+@@ -345,8 +361,11 @@ class FloatingToolbarLayout : public vie
+           }
+         }
++        bounds.Offset(grid_inset_, grid_inset_);
+         layout.child_layouts.emplace_back(child, !bounds.IsEmpty(), bounds,
+              views::SizeBounds(bounds.width(), bounds.height()));
+       }
+-      layout.host_size = gfx::Size(grid.width, count ? grid.Slot(count-1).bottom() : 0);
++      layout.host_size = gfx::Size(
++          grid.width + 2 * grid_inset_,
++          count ? grid.Slot(count - 1).bottom() + 2 * grid_inset_ : 0);
+       return layout;
+     }
+@@ -411,6 +430,7 @@ class FloatingToolbarLayout : public vie
+ 
+   void BeforeApplyLayout(const views::ProposedLayout& layout) override {
+-    const bool wraps = grid_width_ &&
+-                       layout.host_size.height() > sidebar_toolbar::kButtonSize;
++    const bool wraps =
++        grid_width_ && layout.host_size.height() - 2 * grid_inset_ >
++                           sidebar_toolbar::kButtonSize;
+     int start = 0;
+     for (const auto& entry : layout.child_layouts) {
+@@ -442,4 +462,5 @@ class FloatingToolbarLayout : public vie
+ 
+   int grid_width_ = 0;
++  int grid_inset_ = 0;
+   int optional_width_ = 0;
+   bool show_menu_ = false;
+@@ -7067,7 +7088,15 @@ void BrowserFrameViewMac::UpdateFloating
+                  browser_view->GetSidebarView()->width() - 2 * sidebar_toolbar::kEdgeInset)
+       : 0;
+-  toolbar_layout->SetGridWidth(grid_width);
++  // Include the footer padding in the native drag destination without
++  // stealing resize gestures at the window edges outside a drag.
++  const bool dragging_action = FloatingToolbarWidget::IsDraggingOrLanding(
++      floating_toolbar_widget_.get());
++  const int drag_inset =
++      in_sidebar && dragging_action ? sidebar_toolbar::kEdgeInset : 0;
++  toolbar_layout->SetGridWidth(grid_width, drag_inset);
+   if (auto* strip = static_cast<VerticalTabStripRegionView*>(browser_view->GetSidebarView())) {
+-    strip->footer()->SetToolbarHeight(in_sidebar ? toolbar_contents->GetPreferredSize().height() : 0);
++    strip->footer()->SetToolbarHeight(
++        in_sidebar ? std::max(0, toolbar_contents->GetPreferredSize().height() -
++                                    2 * drag_inset) : 0);
+   }
+   const int menu_width = toolbar_layout->MenuWidth();
+@@ -7081,6 +7110,4 @@ void BrowserFrameViewMac::UpdateFloating
+     navigation_width = 0;
+   }
+-  const bool dragging_action = FloatingToolbarWidget::IsDraggingOrLanding(
+-      floating_toolbar_widget_.get());
+   if (!in_sidebar && !dragging_action) {
+     // Without an ellipsis, only spend the inter-pill gap when an action fits.
+@@ -7453,4 +7480,5 @@ void BrowserFrameViewMac::EnsureFloating
+     auto root = std::make_unique<views::View>();
+     root->SetLayoutManager(std::make_unique<FloatingToolbarLayout>());
++    root->SetEventTargeter(std::make_unique<FooterTargeter>());
+     helium::TrackNativeToolbarArtworkActivation(*root);
+     widget->SetContentsView(std::move(root));
+@@ -7741,6 +7769,7 @@ void BrowserFrameViewMac::UpdateFloating
+       auto rect = views::View::ConvertRectToTarget(strip, view, strip->GetLocalBounds());
+       const int rows_height = floating_toolbar_widget_->GetContentsView()->GetPreferredSize().height();
+-      bounds = gfx::Rect(rect.x() + sidebar_toolbar::kEdgeInset,
+-                         rect.bottom() - sidebar_toolbar::kEdgeInset - rows_height,
++      const int inset = (rect.width() - width) / 2;
++      bounds = gfx::Rect(rect.x() + inset,
++                         rect.bottom() - inset - rows_height,
+                          width, rows_height);
+     }
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -34,4 +34,5 @@
+ #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container_layout.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_divider.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+@@ -349,5 +350,5 @@ int PinnedToolbarActionsContainer::OnDra
+   }
+ 
+-  const auto index = GetDropIndex(event.x(), *action_id);
++  const auto index = GetDropIndex(event.location(), *action_id);
+   if (!index) {
+     return ui::DragDropTypes::DRAG_NONE;
+@@ -394,5 +395,5 @@ views::View::DropCallback PinnedToolbarA
+   auto action_id = drop_info_->action_id;
+   const size_t index = helium::IsFloatingToolbarControl(this)
+-      ? GetDropIndex(event.x(), action_id).value_or(drop_info_->index)
++      ? GetDropIndex(event.location(), action_id).value_or(drop_info_->index)
+       : drop_info_->index;
+   drop_info_.reset();
+@@ -876,7 +877,9 @@ size_t PinnedToolbarActionsContainer::Wi
+ 
+ std::optional<size_t> PinnedToolbarActionsContainer::GetDropIndex(
+-    int event_x,
++    const gfx::Point& point,
+     actions::ActionId dragged_id) {
+-  int offset = GetMirroredXInView(event_x);
++  const bool grid = GetProperty(sidebar_toolbar::kGridWidth) != 0;
++  int offset = grid ? sidebar_toolbar::DropSlot(*this, point)
++                    : GetMirroredXInView(point.x());
+   if (helium::IsFloatingToolbarControl(this)) {
+     const auto* layout = GetAnimatingLayoutManager();
+@@ -890,5 +893,5 @@ std::optional<size_t> PinnedToolbarActio
+       // Read the logical slots. The dragged action keeps its space while
+       // the actual views are animated to temporary positions.
+-      offset -= button->GetPreferredSize().width();
++      offset -= grid ? 1 : button->GetPreferredSize().width();
+       last_slot = i;
+       if (offset < 0) {
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
+@@ -180,5 +180,6 @@ class PinnedToolbarActionsContainer
+   // Utility function for going from width to icon counts.
+   size_t WidthToIconCount(int x_offset);
+-  std::optional<size_t> GetDropIndex(int event_x, actions::ActionId dragged_id);
++  std::optional<size_t> GetDropIndex(const gfx::Point& point,
++                                     actions::ActionId dragged_id);
+ 
+   const std::unique_ptr<BrowserObserver> browser_observer_;
+--- a/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
++++ b/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
+@@ -10,5 +10,11 @@
+ #include "ui/gfx/geometry/rect.h"
+ 
++namespace views {
++class View;
++}
++
+ namespace sidebar_toolbar {
++int DropSlot(const views::View& group, const gfx::Point& point);
++
+ inline constexpr char kEnabled[] = "helium.browser.sidebar_toolbar";
+ extern const ui::ClassProperty<int>* const kHeaderMinWidth;
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -45,4 +45,26 @@ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridO
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridWidth, 0)
+ DEFINE_UI_CLASS_PROPERTY_KEY(bool, kGridWraps, false)
++
++// Use the same fixed slots as layout, never the moving button frames.
++// The group starts at the left edge of its first row, possibly mid-grid.
++int DropSlot(const views::View& group, const gfx::Point& point) {
++  Grid grid(group.GetProperty(kGridWidth));
++  grid.wraps = group.GetProperty(kGridWraps);
++  const int start = group.GetProperty(kGridOffset);
++  const int x = group.GetMirroredXInView(point.x());
++  int column = 0;
++  while (column + 1 < grid.columns &&
++         x >= (grid.Slot(column).CenterPoint().x() +
++               grid.Slot(column + 1).CenterPoint().x()) / 2) {
++    ++column;
++  }
++  // Clamp the outer padding to its nearest row, including when the group
++  // starts partway through the grid.
++  const int first_y = start / grid.columns * kButtonSize;
++  const int inset = group.y() - first_y;
++  const int last_y = std::max(0, group.parent()->height() - 2 * inset - 1);
++  const int row = std::clamp(first_y + point.y(), 0, last_y) / kButtonSize;
++  return std::max(0, row * grid.columns + column - start);
++}
+ }  // namespace sidebar_toolbar
+ 
