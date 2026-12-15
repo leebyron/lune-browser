@@ -14,6 +14,12 @@ Respect hidden controls. Raise the minimum sidebar width to fit the visible
 controls and restore the saved width when it fits. Hide the Back and Forward
 divider if either button is absent or an enabled arrow is hovered or focused.
 
+Right-click or Control-click Back, Forward or Reload to open the same native
+commands as the top toolbar, followed by **Customize Toolbar**. Group it with
+**Show full history** below the page list. Keep a separator after the reload
+commands and after private history entries when **Show full history** is
+absent. Disabled arrows offer **Customize Toolbar** alone.
+
 Both rows share flat 32 × 32 pt buttons with 6 pt corners. Match the active
 tab’s 9 pt inset at the sides and below the footer. Pack footer actions from
 the left and keep the main menu at the right. When wrapping, spread columns

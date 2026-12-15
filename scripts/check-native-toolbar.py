@@ -57,11 +57,12 @@ start = frame.index('static NSRect HeliumAddressEditingFrame(')
 end = frame.index('\n}', start) + 2
 address_editing_frame = frame[start:end] + '\n'
 start = frame.index('  NSRect address_frame = _addressContainer.frame;')
-end = frame.index('  self.contentAware =', start)
+end = frame.index('\n', frame.index('editing ? HeliumAddressEditingFrame(field_bounds)', start))
 address_layout = address_editing_frame + (
     'void ApplyAddressLayout(NSView* _controls, NSView* _addressContainer, '
     'NSTextField* _address, bool show_reload, bool editing, CGFloat outset = 0) {\n' +
-    frame[start:end].replace('  [self layoutScope];\n', '') + '}\n')
+    '  NSWindow* _tabPanel = nil; CGFloat reduction = 0; LayoutHost* self = nil;\n' +
+    frame[start:end] + '\n}\n')
 avatar_source = (args.source / 'chrome/browser/ui/views/profiles/avatar_toolbar_button.cc').read_text()
 start = avatar_source.index('void AvatarToolbarButton::AnimationProgressed(')
 avatar_callbacks = avatar_source[start:avatar_source.index('\nstd::optional<SkColor>', start)]
@@ -76,6 +77,29 @@ prefix = r'''
 #include <initializer_list>
 #include <optional>
 #include <string>
+#import "native_toolbar_button_style_mac.h"
+namespace toolbar_button = helium::toolbar_button;
+namespace helium {
+bool IsNativeToolbarWindowActive(NSWindow*) { return true; }
+}
+@interface HeliumToolbarWindowActivation : NSObject
+@end
+@implementation HeliumToolbarWindowActivation
+- (instancetype)initWithChangeHandler:(void (^)(void))handler { return [super init]; }
+@end
+@interface HeliumGlassContent : NSView
+@end
+@implementation HeliumGlassContent
+@end
+@interface HeliumFlatHeaderControls : NSView
+@end
+@implementation HeliumFlatHeaderControls
+@end
+@interface LayoutHost : NSView
+@property BOOL resultsAbove;
+@property NSRect tabLabelSource;
+@property CGFloat tabContentShift;
+@end
 using SkColor = unsigned;
 unsigned SkColorGetA(SkColor color) { return color >> 24; }
 constexpr int kNativeDownloadProgressKey = 0;
@@ -274,13 +298,23 @@ int main() {
   button.canShowContextMenu = nil;
   [button removeFromSuperview];
   [window close];
+  HeliumFlatHeaderControls* sidebar = [[HeliumFlatHeaderControls alloc] init];
+  [sidebar addSubview:button];
+  button.enabled = NO;
+  [button rightMouseDown:rightClick];
+  assert(contextMenus == 4 && !button.enabled);
+  [button mouseDown:controlClick];
+  assert(contextMenus == 5 && !button.enabled && clicks.clicks == 3);
+  [button removeFromSuperview];
+  button.enabled = YES;
+  puts("PASS: disabled sidebar arrows accept secondary clicks without navigation");
   button.onContextMenu = nil;
   puts("PASS: short click, held menu without click, drag-out, disable, detach, reuse, and unavailable-menu click fallback");
-  const NSRect left = ToolbarHighlightRect(NSMakeRect(0, 0, 36, 36));
-  const NSRect right = ToolbarHighlightRect(NSMakeRect(36, 0, 36, 36));
+  const NSRect left = ToolbarHighlightRect(NSMakeRect(0, 0, 36, 36), false);
+  const NSRect right = ToolbarHighlightRect(NSMakeRect(36, 0, 36, 36), false);
   assert(NSEqualRects(left, NSMakeRect(3, 3, 30, 30)));
   assert(NSEqualRects(right, NSMakeRect(39, 3, 30, 30)));
-  assert(NSEqualRects(ToolbarHighlightRect(NSMakeRect(0, 0, 32, 32)),
+  assert(NSEqualRects(ToolbarHighlightRect(NSMakeRect(0, 0, 32, 32), false),
                       NSMakeRect(1, 1, 30, 30)));
   puts("PASS: grouped highlights stay centered in each toolbar slot");
   NSImage* surface = [[NSImage alloc] initWithSize:button.frame.size];
@@ -513,6 +547,6 @@ with tempfile.TemporaryDirectory(prefix='lune-toolbar-') as directory:
                     press_source + tests)
     binary = path.with_suffix('')
     subprocess.run(['xcrun', 'clang++', *(['-arch', args.arch] if args.arch else []),
-                    '-std=c++20', '-fobjc-arc', '-framework', 'AppKit', str(path),
+                    '-std=c++20', '-fobjc-arc', '-I', str(root), '-framework', 'AppKit', str(path),
                     '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=30)
