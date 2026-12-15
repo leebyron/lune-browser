@@ -1,0 +1,180 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -225,4 +225,5 @@
+ #include "ui/views/view_targeter_delegate.h"
+ #include "ui/views/view_utils.h"
++#include "ui/views/scoped_paint_lock.h"
+ #include "ui/views/widget/native_widget_mac.h"
+ #include "ui/views/widget/widget.h"
+@@ -3255,5 +3256,5 @@ static void ConfigureWindowControlsClose
+ @end
+ 
+-@interface HeliumFloatingAddressBar : HeliumGlassSurface <NSTextFieldDelegate>
++@interface HeliumFloatingAddressBar : HeliumGlassSurface <NSTextFieldDelegate, CAAnimationDelegate>
+ - (void)showTabPanel:(NSWindow*)parent bounds:(NSRect)bounds;
+ - (void)hideTabPanel;
+@@ -3261,4 +3262,5 @@ static void ConfigureWindowControlsClose
+ @property(nonatomic) BOOL resultsAbove;
+ @property(nonatomic) NSInteger resultCapacity;
++@property(nonatomic) BOOL pinnedSource;
+ @property(nonatomic) NSRect tabSource;
+ @property(nonatomic) NSRect tabIconSource;
+@@ -4732,4 +4734,6 @@ CABasicAnimation* AddressFocusAnimation(
+   BOOL _scopeWasTyped;
+   HeliumKeyablePanel* _tabPanel;
++  BOOL _pendingPinMorph;
++  std::unique_ptr<views::ScopedPaintLock> _pinPaintLock;
+   NSRect _sidebarMorphSource;
+   CGFloat _sidebarMorphRadius;
+@@ -4756,4 +4760,5 @@ CABasicAnimation* AddressFocusAnimation(
+ }
+ @synthesize tabContentShift = _tabContentShift;
++@synthesize pinnedSource = _pinnedSource;
+ 
+ - (void)viewDidMoveToWindow {
+@@ -5064,5 +5069,8 @@ CABasicAnimation* AddressFocusAnimation(
+   NSRect site_frame = _siteInfo.frame;
+   site_frame.origin.x = 2 + outset;
+-  if (_tabPanel) {
++  if (_tabPanel && self.pinnedSource) {
++    site_frame.origin.x = kHeliumNativeResultInset + 12 - reduction + 8 -
++                          NSWidth(site_frame) / 2;
++  } else if (_tabPanel) {
+     const NSRect icon = [self convertRect:[self.window convertRectFromScreen:self.tabIconSource]
+                                   fromView:nil];
+@@ -5082,5 +5090,7 @@ CABasicAnimation* AddressFocusAnimation(
+   // the suggestion titles in the wider capsule.
+   address_frame.origin.x = (editing ? 38 : 40) + outset;
+-  if (_tabPanel && !NSIsEmptyRect(self.tabLabelSource)) {
++  if (_tabPanel && self.pinnedSource) {
++    address_frame.origin.x = NSMidX(site_frame) + 15 - 2;
++  } else if (_tabPanel && !NSIsEmptyRect(self.tabLabelSource)) {
+     const NSRect label = [self convertRect:[self.window convertRectFromScreen:self.tabLabelSource]
+                                    fromView:nil];
+@@ -5130,4 +5140,6 @@ CABasicAnimation* AddressFocusAnimation(
+   // Destroy profile-backed providers while their KeyedServices are still alive.
+   // The profile observer also covers incognito's last-window shutdown.
++  _pendingPinMorph = NO;
++  _pinPaintLock.reset();
+   _faviconObserver.reset();
+   _browserView.reset();
+@@ -5233,4 +5245,14 @@ CABasicAnimation* AddressFocusAnimation(
+     const CGFloat startX = NSIsEmptyRect(label) ? NSMaxX(icon) + 7 : NSMinX(label);
+     offset = startX - [self addressTextOriginInWindow];
++    if (self.pinnedSource) {
++      // A pin already has a full-size favicon. Slide it and the emerging
++      // URL together, without the normal site-info-to-favicon pop.
++      CABasicAnimation* slide =
++          AddressFocusAnimation(kAddressTextTranslation, iconDelta.x, 0);
++      // Leave beginTime unset so both layers start at the panel's commit.
++      [_focusedIcon.layer addAnimation:slide forKey:kAddressIconPop];
++      [_addressContainer.layer addAnimation:slide forKey:kAddressTextTranslation];
++      return;
++    }
+     if (_tabPanel) {
+       // The whole surface carries the horizontal motion, including results.
+@@ -5342,5 +5364,9 @@ CABasicAnimation* AddressFocusAnimation(
+   motion.fromValue = (__bridge id)from;
+   motion.toValue = (__bridge id)to;
+-  motion.beginTime = _sidebarMorphStart;
++  if (_pendingPinMorph) {
++    motion.delegate = self;
++  } else {
++    motion.beginTime = _sidebarMorphStart;
++  }
+   motion.duration = _sidebarMorphEnd - _sidebarMorphStart;
+   motion.timingFunction = [CAMediaTimingFunction
+@@ -5373,7 +5399,7 @@ CABasicAnimation* AddressFocusAnimation(
+   // which would briefly reverse the expansion. Keep the original deadline.
+   const CFTimeInterval now = CACurrentMediaTime();
+-  if (now >= _sidebarMorphEnd)
++  if (!_pendingPinMorph && now >= _sidebarMorphEnd)
+     return;
+-  const double t = gfx::CubicBezier(0, 0, 0.58, 1).Solve(
++  const double t = _pendingPinMorph ? 0 : gfx::CubicBezier(0, 0, 0.58, 1).Solve(
+       (now - _sidebarMorphStart) / (_sidebarMorphEnd - _sidebarMorphStart));
+   const NSRect target = clip.frame;
+@@ -5388,9 +5414,34 @@ CABasicAnimation* AddressFocusAnimation(
+   if (!self.resultsAbove)
+     source.origin.y += NSHeight(self.bounds) - NSHeight(target);
+-  _sidebarMorphStart = now;
++  if (!_pendingPinMorph)
++    _sidebarMorphStart = now;
+   [self animateSidebarMask];
+ }
+ 
++- (void)hideSourcePin {
++  // Invalidate before locking to remove the tile behind the rounded
++  // corners, and queue its repaint when the editor releases the lock.
++  if (auto* tab = AddressTab(_browserView.get())) {
++    tab->SchedulePaint();
++    _pinPaintLock = std::make_unique<views::ScopedPaintLock>(tab);
++    tab->SchedulePaint();
++  }
++}
++
++- (void)animationDidStart:(CAAnimation*)animation {
++  if (!_pendingPinMorph || !_editing || !_browserView || !_tabPanel)
++    return;
++  _pendingPinMorph = NO;
++  // The child panel and Chromium's tab are composited independently.
++  // Keep the old icon until the replacement animation is on screen.
++  _sidebarMorphStart = CACurrentMediaTime();
++  _sidebarMorphEnd = _sidebarMorphStart + kAddressFocusDuration;
++  [self hideSourcePin];
++}
++
+ - (void)morphFromTab {
++  const bool pin = self.pinnedSource && _tabPanel;
++  if (pin && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
++    [self hideSourcePin];
+   if (NSIsEmptyRect(self.tabSource) || NSIsEmptyRect(self.bounds) ||
+       NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
+@@ -5404,4 +5455,5 @@ CABasicAnimation* AddressFocusAnimation(
+         kAddressTextTranslation, -self.tabContentShift, 0) forKey:@"sidebarSlide"];
+   }
++  _pendingPinMorph = pin;
+   _sidebarMorphSource = source;
+   _sidebarMorphRadius = 9;
+@@ -5557,4 +5609,6 @@ CABasicAnimation* AddressFocusAnimation(
+   const CGFloat previousTextOrigin = [self presentedAddressTextOriginInWindow];
+   _editing = NO;
++  _pendingPinMorph = NO;
++  _pinPaintLock.reset();
+   _sidebarHold.RunAndReset();
+   _material.layer.mask = nil;
+@@ -7303,4 +7357,7 @@ void BrowserFrameViewMac::UpdateFloating
+     if (in_sidebar) {
+       auto* tab = AddressTab(browser_view);
++      auto* tile = views::AsViewClass<TabView>(tab);
++      const bool pinned = tile && tile->pinned();
++      floating_address_bar_.pinnedSource = pinned;
+       gfx::Rect source = tab && tab->GetWidget() ? tab->GetBoundsInScreen() : gfx::Rect();
+       if (tab && tab->GetWidget()) {
+@@ -7327,6 +7384,7 @@ void BrowserFrameViewMac::UpdateFloating
+       // tighter than in the centered toolbar. Reserve the results inset even
+       // before the first match arrives so typing never shifts either one.
+-      const bool panel_layout = !right_sidebar && tab && tab->GetWidget() &&
+-          !NSIsEmptyRect(floating_address_bar_.tabLabelSource);
++      const bool panel_layout = tab && tab->GetWidget() &&
++          (pinned || (!right_sidebar &&
++                      !NSIsEmptyRect(floating_address_bar_.tabLabelSource)));
+       use_panel = panel_layout && [floating_address_bar_ isEditing];
+       const gfx::Rect display = gfx::ScreenRectFromNSRect(window.screen.visibleFrame);
+@@ -7354,8 +7412,14 @@ void BrowserFrameViewMac::UpdateFloating
+         w = std::min(std::max(1, display.width() - 12),
+             std::max(source.width(), kPreferredMinimumCapsuleWidth) + 2 * kSidebarAddressOutset);
+-        const int ideal_left = icon.CenterPoint().x() - kResultIconCenter;
++        int ideal_left = icon.CenterPoint().x() - kResultIconCenter;
++        if (pinned) {
++          // Expand from the tile's outer edge, not its centered favicon.
++          const auto pin = gfx::ScreenRectFromNSRect(floating_address_bar_.tabSource);
++          ideal_left = right_sidebar ? pin.right() + kSidebarAddressOutset - w
++                                     : pin.x() - kSidebarAddressOutset;
++        }
+         const int left = std::clamp(ideal_left, display.x() + 6,
+             std::max(display.x() + 6, display.right() - w - 6));
+-        floating_address_bar_.tabContentShift = left - ideal_left;
++        floating_address_bar_.tabContentShift = pinned ? 0 : left - ideal_left;
+         x = left - screen_input.x();
+       } else {
