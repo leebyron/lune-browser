@@ -1,0 +1,340 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -274,6 +274,35 @@ NSVisualEffectView* CreateCommandPopover
+ }
+ @end
+ 
++namespace {
++
++NSString* CompletionForItem(const HeliumCommandBarItem& item, NSString* prefix) {
++  using Type = HeliumCommandBarItem::Type;
++  NSString* title = base::SysUTF16ToNSString(item.title);
++  switch (item.type) {
++    case Type::kSearch:
++    case Type::kUrl:
++      return prefix;
++    case Type::kSiteSearch:
++      return item.site_keyword.empty() ? @"tab"
++                                       : base::SysUTF8ToNSString(item.site_keyword);
++    case Type::kSearchSuggestion:
++      return title;
++    case Type::kBang:
++      return base::SysUTF8ToNSString(item.site_keyword);
++    case Type::kCommand:
++      return [prefix hasPrefix:@"/"] ? [@"/" stringByAppendingString:title]
++                                    : title;
++    default:
++      break;
++  }
++
++  return HeliumCompletionURL(base::SysUTF8ToNSString(item.url_spec), prefix,
++                             title);
++}
++
++}  // namespace
++
+ @interface HeliumCommandPane : NSView <NSTextFieldDelegate>
+ @property(nonatomic, strong) HeliumNativeTextField* input;
+ @property(nonatomic, strong) NSTextField* scope;
+@@ -285,6 +314,7 @@ NSVisualEffectView* CreateCommandPopover
+ @property(nonatomic, copy) BOOL (^onCommand)(SEL);
+ @property(nonatomic, copy) void (^onActivate)(NSInteger);
+ @property(nonatomic) BOOL tabSearch;
++- (void)updateCompletion:(const HeliumCommandBarItem*)item navigating:(BOOL)navigating;
+ @end
+ 
+ @implementation HeliumCommandPane
+@@ -297,8 +327,18 @@ NSVisualEffectView* CreateCommandPopover
+   return YES;
+ }
+ - (void)controlTextDidChange:(NSNotification*)notification {
++  NSTextView* editor = (NSTextView*)self.input.currentEditor;
++  NSString* text = [editor.string copy] ?: self.input.stringValue;
++  self.input.completionQuery = text;
+   if (self.onQuery) {
+-    self.onQuery(self.input.stringValue);
++    self.onQuery(text);
++  }
++}
++- (void)updateCompletion:(const HeliumCommandBarItem*)item navigating:(BOOL)navigating {
++  if (!self.tabSearch) {
++    NSString* query = self.input.completionQuery;
++    [self.input previewResult:item ? CompletionForItem(*item, query) : nil
++                   navigating:navigating];
+   }
+ }
+ - (BOOL)control:(NSControl*)control
+@@ -548,6 +588,7 @@ HeliumCommandBarView::HeliumCommandBarVi
+   pane.input.textColor = NSColor.labelColor;
+   pane.input.placeholderString = @"Search or type a URL";
+   pane.input.stringValue = base::SysUTF16ToNSString(initial_query);
++  pane.input.completionQuery = pane.input.stringValue;
+   pane.input.accessibilityLabel = @"Search or type a URL";
+   pane.input.cell.usesSingleLineMode = YES;
+   pane.input.delegate = pane;
+@@ -571,6 +612,10 @@ HeliumCommandBarView::HeliumCommandBarVi
+   [pane addSubview:pane.scroll];
+   pane.onQuery = ^(NSString* text) {
+     on_query_.Run(base::SysNSStringToUTF16(text));
++    // The controller skips SetResults when the rows remain identical.
++    [native_->pane updateCompletion:selected_ < displayed_items_.size()
++                                        ? &displayed_items_[selected_]
++                                        : nullptr navigating:NO];
+   };
+   pane.onActivate = ^(NSInteger index) {
+     on_activate_.Run(index);
+@@ -776,12 +821,16 @@ void HeliumCommandBarView::SetResults(
+       // Only pointer movement may override the highest ranked result.
+       if (!NSEqualPoints(NSEvent.mouseLocation, mouse_at_rebuild)) {
+         SetSelected(index);
++        [native_->pane updateCompletion:&displayed_items_[index] navigating:NO];
+       }
+     };
+     [native_->pane.rows addObject:row];
+     [native_->pane.results addSubview:row];
+   }
+   UpdateRowHighlight();
++  [native_->pane updateCompletion:selected_ < displayed_items_.size()
++                                      ? &displayed_items_[selected_]
++                                      : nullptr navigating:NO];
+   ResizeToContents();
+   [native_->pane layoutSubtreeIfNeeded];
+   if (selected_ < native_->pane.rows.count) {
+@@ -804,6 +853,7 @@ void HeliumCommandBarView::ResizeToConte
+ void HeliumCommandBarView::SetInputText(const std::u16string& text,
+                                         std::optional<size_t> caret) {
+   native_->pane.input.stringValue = base::SysUTF16ToNSString(text);
++  native_->pane.input.completionQuery = native_->pane.input.stringValue;
+   [native_->pane.input selectText:nil];
+   if (caret) {
+     native_->pane.input.currentEditor.selectedRange = NSMakeRange(*caret, 0);
+@@ -863,6 +913,7 @@ void HeliumCommandBarView::MoveSelection
+   if (count) {
+     SetSelected(selected_ >= count ? (delta > 0 ? 0 : count - 1)
+                                    : (selected_ + count + delta) % count);
++    [native_->pane updateCompletion:&displayed_items_[selected_] navigating:YES];
+     [native_->pane layoutSubtreeIfNeeded];
+     HeliumNativeResultRow* row = native_->pane.rows[selected_];
+     [row scrollRectToVisible:row.bounds];
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -5570,9 +5570,14 @@ CABasicAnimation* AddressFocusAnimation(
+ - (void)controlTextDidChange:(NSNotification *)notification {
+   if (!_browserView)
+     return;
++  _address.completionQuery = _address.stringValue;
++  [self startAddressQuery];
++}
++
++- (void)startAddressQuery {
+   _selected = 0;
+   _selectionIsExplicit = NO;
+-  const std::u16string query = base::SysNSStringToUTF16(_address.stringValue);
++  const std::u16string query = base::SysNSStringToUTF16(_address.completionQuery);
+   NSTextView *editor = (NSTextView *)_address.currentEditor;
+   // Keep composition under AppKit's control; Space may commit marked text.
+   if (_scopeKeyword.empty() && !editor.hasMarkedText && !query.empty() &&
+@@ -5617,6 +5622,7 @@ CABasicAnimation* AddressFocusAnimation(
+   }
+   const CGFloat previousTextOrigin = [self presentedAddressTextOriginInWindow];
+   _editing = NO;
++  _address.completionQuery = nil;
+   _pendingPinMorph = NO;
+   _pinPaintLock.reset();
+   _sidebarHold.RunAndReset();
+@@ -5662,8 +5668,7 @@ CABasicAnimation* AddressFocusAnimation(
+   }
+   _autocomplete->Stop(AutocompleteStopReason::kClobbered);
+   _results.clear();
+-  [self controlTextDidChange:[NSNotification
+-      notificationWithName:NSControlTextDidChangeNotification object:_address]];
++  [self startAddressQuery];
+ }
+ 
+ - (void)updateSuggestions {
+@@ -5675,7 +5680,7 @@ CABasicAnimation* AddressFocusAnimation(
+     previous = _results[_selected];
+   _results.clear();
+   if (_scopeKeyword.empty()) {
+-    const std::u16string query = base::SysNSStringToUTF16(_address.stringValue);
++    const std::u16string query = base::SysNSStringToUTF16(_address.completionQuery);
+     auto bangs = helium_command_bar_model::BangsForQuery(
+         TemplateURLServiceFactory::GetForProfile(_browserView->GetProfile()),
+         _browserView->GetProfile()->GetPrefs(), query);
+@@ -5768,9 +5773,29 @@ CABasicAnimation* AddressFocusAnimation(
+     [_suggestions addObject:button];
+     [_controls addSubview:button];
+   }
++  [self previewAddressResult:NO];
+   _browserView->browser_widget()->GetFrameView()->UpdateFloatingAddressBar();
+ }
+ 
++- (void)previewAddressResult:(BOOL)navigating {
++  NSString* text = nil;
++  if (static_cast<size_t>(_selected) < _results.size()) {
++    const auto& result = _results[_selected];
++    if (result.bang) {
++      text = base::SysUTF8ToNSString(result.bang->site_keyword);
++    } else {
++      const auto& match = result.match;
++      text = base::SysUTF16ToNSString(match.fill_into_edit.empty()
++                                          ? match.contents
++                                          : match.fill_into_edit);
++      if (!AutocompleteMatch::IsSearchType(match.type)) {
++        text = HeliumCompletionURL(text, _address.completionQuery, nil);
++      }
++    }
++  }
++  [_address previewResult:text navigating:navigating];
++}
++
+ - (void)acceptSuggestion:(NSButton*)sender {
+   _selected = sender.tag;
+   _selectionIsExplicit = YES;
+@@ -5869,7 +5894,10 @@ CABasicAnimation* AddressFocusAnimation(
+     _selected = (_selected + ((command == @selector(moveDown:)) != self.resultsAbove ? 1 : -1) +
+                  static_cast<NSInteger>(_results.size())) %
+                 static_cast<NSInteger>(_results.size());
+-    [self updateSuggestions];
++    for (HeliumNativeResultRow* row in _suggestions) {
++      row.selected = row.tag == _selected;
++    }
++    [self previewAddressResult:YES];
+     return YES;
+   }
+   return NO;
+--- a/chrome/browser/ui/views/helium/native_text_field_mac.h
++++ b/chrome/browser/ui/views/helium/native_text_field_mac.h
+@@ -7,6 +7,9 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++// Editable destination for matching hosts with an omitted scheme or www.
++NSString* HeliumCompletionURL(NSString* url, NSString* query, NSString* title);
++
+ // Views restores its own focused view when a window becomes key. Embedded
+ // AppKit editors need their focus and selection restored after that step.
+ @interface HeliumNativeTextField : NSTextField
+@@ -18,6 +21,10 @@
+ // A click generated before activation only returns the app to the foreground.
+ - (BOOL)isApplicationActivationClick:(NSEvent*)event;
+ - (void)cancelFocusRestoration;
++
++// Providers always see the last edit, even while arrowing through results.
++@property(nonatomic, copy) NSString* completionQuery;
++- (void)previewResult:(NSString*)candidate navigating:(BOOL)navigating;
+ @end
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_TEXT_FIELD_MAC_H_
+--- a/chrome/browser/ui/views/helium/native_text_field_mac.mm
++++ b/chrome/browser/ui/views/helium/native_text_field_mac.mm
+@@ -4,11 +4,52 @@
+ 
+ #import "chrome/browser/ui/views/helium/native_text_field_mac.h"
+ 
++namespace {
++
++bool MatchesPrefix(NSString* text, NSString* prefix) {
++  return [text rangeOfString:prefix
++                     options:NSAnchoredSearch | NSCaseInsensitiveSearch |
++                             NSLiteralSearch].length == prefix.length;
++}
++
++}  // namespace
++
++NSString* HeliumCompletionURL(NSString* url, NSString* query, NSString* title) {
++  if (!query.length) {
++    return url.length ? url : title;
++  }
++  if ([query containsString:@":"] && MatchesPrefix(url, query)) {
++    return url;
++  }
++  if ([url hasPrefix:@"https://"] || [url hasPrefix:@"http://"]) {
++    NSUInteger start = [url rangeOfString:@"://"].location + 3;
++    NSString* host = [url substringFromIndex:start];
++    if (MatchesPrefix(host, query)) {
++      return host;
++    }
++    if ([host hasPrefix:@"www."] &&
++        MatchesPrefix([host substringFromIndex:4], query)) {
++      return [host substringFromIndex:4];
++    }
++  }
++  if (MatchesPrefix(url, query)) {
++    return url;
++  }
++  if ([title localizedCaseInsensitiveContainsString:query] || !url.length) {
++    return title;
++  }
++  return url;
++}
++
+ @implementation HeliumNativeTextField {
++  NSString* _previewText;
++  NSRange _previewSelection;
++  BOOL _suppressCompletion;
+   BOOL _preservingFocus;
+   NSRange _savedSelection;
+   NSTimeInterval _activationTimestamp;
+ }
++@synthesize completionQuery = _completionQuery;
+ @synthesize restoresPopupKeyWindow = _restoresPopupKeyWindow;
+ @synthesize onFocusTransferred = _onFocusTransferred;
+ 
+@@ -29,6 +70,56 @@
+   [NSNotificationCenter.defaultCenter removeObserver:self];
+ }
+ 
++- (void)setCompletionQuery:(NSString*)query {
++  // Backspace must dismiss a suffix even if results arrive after the edit.
++  _suppressCompletion = query && [_completionQuery hasPrefix:query];
++  _completionQuery = [query copy];
++  _previewText = nil;
++}
++
++- (void)previewResult:(NSString*)candidate navigating:(BOOL)navigating {
++  NSTextView* editor = (NSTextView*)self.currentEditor;
++  NSString* query = _completionQuery;
++  if (!editor || !query || editor.hasMarkedText) {
++    return;
++  }
++  if (navigating) {
++    _suppressCompletion = NO;
++  } else {
++    // Async updates may replace our preview, never the user's own selection.
++    NSRange expected =
++        _previewText ? _previewSelection : NSMakeRange(query.length, 0);
++    if (_suppressCompletion ||
++        ![editor.string isEqualToString:(_previewText ?: query)] ||
++        !NSEqualRanges(editor.selectedRange, expected)) {
++      return;
++    }
++  }
++
++  NSString* display = query;
++  NSRange selection = NSMakeRange(query.length, 0);
++  if (query.length && MatchesPrefix(candidate, query)) {
++    NSString* suffix = [candidate substringFromIndex:query.length];
++    display = [query stringByAppendingString:suffix];
++    selection.length = suffix.length;
++  } else if (candidate.length &&
++             (navigating || [candidate isEqualToString:_previewText])) {
++    display = candidate;
++    selection = NSMakeRange(display.length, 0);
++  }
++  _previewText = [display copy];
++  _previewSelection = selection;
++  // Editing text storage directly avoids a new query and undo step.
++  if (![editor.string isEqualToString:display]) {
++    [editor.textStorage replaceCharactersInRange:NSMakeRange(0, editor.string.length)
++                                     withString:display];
++  }
++  if (!NSEqualRanges(editor.selectedRange, selection)) {
++    editor.selectedRange = selection;
++    [editor scrollRangeToVisible:NSMakeRange(selection.location, 0)];
++  }
++}
++
+ - (BOOL)preservingFocus {
+   return _preservingFocus;
+ }
