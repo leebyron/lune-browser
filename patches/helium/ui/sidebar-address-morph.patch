@@ -1,0 +1,123 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -184,4 +184,5 @@
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/cubic_bezier.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/outsets_f.h"
+@@ -4710,4 +4711,8 @@ CABasicAnimation* AddressFocusAnimation(
+   BOOL _scopeWasTyped;
+   HeliumKeyablePanel* _tabPanel;
++  NSRect _sidebarMorphSource;
++  CGFloat _sidebarMorphRadius;
++  CFTimeInterval _sidebarMorphStart;
++  CFTimeInterval _sidebarMorphEnd;
+   base::ScopedClosureRunner _sidebarHold;
+   BOOL _selectionIsExplicit;
+@@ -5303,29 +5308,25 @@ CABasicAnimation* AddressFocusAnimation(
+     _sidebarHold = BrowserView::HoldChromeRevealForMenu(_browserView->GetWidget(), true);
+ }
+-- (void)morphFromTab {
+-  if (NSIsEmptyRect(self.tabSource) || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
+-    return;
+-  NSRect source = [self convertRect:[self.window convertRectFromScreen:self.tabSource] fromView:nil];
+-  const NSRect target = self.bounds;
+-  if (NSIsEmptyRect(target))
+-    return;
+-  // Reveal the surface without rescaling the favicon or the field editor.
++- (void)animateSidebarMask {
++  CGPathRef from = CGPathCreateWithRoundedRect(
++      _sidebarMorphSource, _sidebarMorphRadius, _sidebarMorphRadius, nullptr);
++  // A fresh mask keeps an interrupted animation's completion from clearing
++  // the replacement. The field and favicon keep their original animations.
+   CAShapeLayer* clip = [CAShapeLayer layer];
+   clip.name = @"SidebarMorph";
+-  clip.frame = target;
+-  // The mask moves with the material. Keep its first frame on the tab.
+-  if (_tabPanel)
+-    source.origin.x += self.tabContentShift;
+-  CGPathRef from = CGPathCreateWithRoundedRect(source, 9, 9, nullptr);
+-  CGPathRef to = CGPathCreateWithRoundedRect(target, 18, 18, nullptr);
++  clip.frame = self.bounds;
++  CGPathRef to = CGPathCreateWithRoundedRect(self.bounds, 18, 18, nullptr);
+   clip.path = to;
+   CABasicAnimation* motion = [CABasicAnimation animationWithKeyPath:@"path"];
+   motion.fromValue = (__bridge id)from;
+   motion.toValue = (__bridge id)to;
+-  motion.duration = kAddressFocusDuration;
+-  motion.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
++  motion.beginTime = _sidebarMorphStart;
++  motion.duration = _sidebarMorphEnd - _sidebarMorphStart;
++  motion.timingFunction = [CAMediaTimingFunction
++      functionWithControlPoints:0:0:0.58:1];
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
+   _material.layer.mask = clip;
+   [_address noteFocusRingMaskChanged];
+-  [CATransaction begin];
+   [CATransaction setCompletionBlock:^{
+     if (self->_material.layer.mask == clip) {
+@@ -5334,8 +5335,4 @@ CABasicAnimation* AddressFocusAnimation(
+     }
+   }];
+-  if (_tabPanel && self.tabContentShift != 0) {
+-    [_material.layer addAnimation:AddressFocusAnimation(
+-        kAddressTextTranslation, -self.tabContentShift, 0) forKey:@"sidebarSlide"];
+-  }
+   [clip addAnimation:motion forKey:@"sidebarMorph"];
+   [CATransaction commit];
+@@ -5343,4 +5340,53 @@ CABasicAnimation* AddressFocusAnimation(
+   CGPathRelease(to);
+ }
++
++- (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
++  [super resizeSubviewsWithOldSize:oldSize];
++  CALayer* clip = _material.layer.mask;
++  if (![clip.name isEqualToString:@"SidebarMorph"] ||
++      NSEqualRects(clip.frame, self.bounds) || NSIsEmptyRect(self.bounds))
++    return;
++
++  // Late matches can resize the panel mid-morph. Sample the same ease-out
++  // curve at the handoff time. The presentation layer can lag by a frame,
++  // which would briefly reverse the expansion. Keep the original deadline.
++  const CFTimeInterval now = CACurrentMediaTime();
++  if (now >= _sidebarMorphEnd)
++    return;
++  const double t = gfx::CubicBezier(0, 0, 0.58, 1).Solve(
++      (now - _sidebarMorphStart) / (_sidebarMorphEnd - _sidebarMorphStart));
++  const NSRect target = clip.frame;
++  NSRect& source = _sidebarMorphSource;
++  source.origin.x += (NSMinX(target) - NSMinX(source)) * t;
++  source.origin.y += (NSMinY(target) - NSMinY(source)) * t;
++  source.size.width += (NSWidth(target) - NSWidth(source)) * t;
++  source.size.height += (NSHeight(target) - NSHeight(source)) * t;
++  _sidebarMorphRadius += (18 - _sidebarMorphRadius) * t;
++  // AppKit measures from the bottom. Keep the input anchored at the top
++  // for downward results and at the bottom for upward results.
++  if (!self.resultsAbove)
++    source.origin.y += NSHeight(self.bounds) - NSHeight(target);
++  _sidebarMorphStart = now;
++  [self animateSidebarMask];
++}
++
++- (void)morphFromTab {
++  if (NSIsEmptyRect(self.tabSource) || NSIsEmptyRect(self.bounds) ||
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
++    return;
++  NSRect source = [self convertRect:[self.window convertRectFromScreen:self.tabSource]
++                          fromView:nil];
++  // The mask moves with the material. Keep its first frame on the tab.
++  if (_tabPanel && self.tabContentShift != 0) {
++    source.origin.x += self.tabContentShift;
++    [_material.layer addAnimation:AddressFocusAnimation(
++        kAddressTextTranslation, -self.tabContentShift, 0) forKey:@"sidebarSlide"];
++  }
++  _sidebarMorphSource = source;
++  _sidebarMorphRadius = 9;
++  _sidebarMorphStart = CACurrentMediaTime();
++  _sidebarMorphEnd = _sidebarMorphStart + kAddressFocusDuration;
++  [self animateSidebarMask];
++}
+ - (void)beginEditing {
+   if (!_browserView) {
