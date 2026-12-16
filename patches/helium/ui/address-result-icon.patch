@@ -1,0 +1,242 @@
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -2028,6 +2028,7 @@ if (is_mac) {
+       "//chrome/app:command_ids",
+       "//chrome/app:generated_resources",
+       "//chrome/browser/autocomplete",
++      "//chrome/browser/favicon",
+       "//chrome/browser/headless",
+       "//chrome/browser/picture_in_picture",
+       "//chrome/browser/profiles:profile",
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -34,6 +34,7 @@
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
+ #include "chrome/browser/net/profile_network_context_service.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+@@ -138,6 +139,7 @@
+ #include "components/omnibox/browser/autocomplete_controller_config.h"
+ #include "components/omnibox/browser/autocomplete_enums.h"
+ #include "components/omnibox/browser/autocomplete_input.h"
++#include "components/omnibox/browser/favicon_cache.h"
+ #include "components/omnibox/browser/location_bar_model.h"
+ #include "components/omnibox/browser/omnibox_pref_names.h"
+ #import "components/remote_cocoa/app_shim/bridged_content_view.h"
+@@ -4739,6 +4741,10 @@ CABasicAnimation* AddressFocusAnimation(
+   std::unique_ptr<AutocompleteController> _autocomplete;
+   std::unique_ptr<HeliumGlassAutocompleteObserver> _observer;
+   std::vector<HeliumAddressResult> _results;
++  std::unique_ptr<FaviconCache> _resultIcons;
++  // Before the first edit, -1 represents the selected page address. Keep
++  // its exact destination separate from both formatted text and suggestions.
++  std::optional<GURL> _initialAddress;
+   std::string _scopeKeyword;
+   BOOL _scopeWasTyped;
+   HeliumKeyablePanel* _tabPanel;
+@@ -4982,6 +4988,10 @@ CABasicAnimation* AddressFocusAnimation(
+   _observer = std::make_unique<HeliumGlassAutocompleteObserver>(
+       self, browserView->GetProfile());
+   _autocomplete->AddObserver(_observer.get());
++  _resultIcons = std::make_unique<FaviconCache>(
++      FaviconServiceFactory::GetForProfile(browserView->GetProfile(),
++                                           ServiceAccessType::EXPLICIT_ACCESS),
++      _autocomplete->autocomplete_provider_client()->GetHistoryService());
+ 
+   _reload = [HeliumHeaderSymbolButton
+       buttonWithImage:[NSImage imageWithSystemSymbolName:@"arrow.clockwise"
+@@ -5001,7 +5011,17 @@ CABasicAnimation* AddressFocusAnimation(
+   if (![self isEditing] || !_browserView) {
+     return;
+   }
+-  NSImage* image = _tabPanel && _tabPageSymbol ? _tabPageSymbol : _defaultPageSymbol;
++  NSImage* globe = _tabPanel && _tabPageSymbol ? _tabPageSymbol : _defaultPageSymbol;
++  if (static_cast<size_t>(_selected) < _results.size() &&
++      static_cast<NSUInteger>(_selected) < _suggestions.count) {
++    const auto& result = _results[_selected];
++    const bool search = result.bang ||
++                        AutocompleteMatch::IsSearchType(result.match.type);
++    _focusedIcon.image = _suggestions[_selected].resultImage ?:
++        (search ? _searchSymbol : globe);
++    return;
++  }
++  NSImage* image = globe;
+   auto* contents = _browserView->GetActiveWebContents();
+   auto* entry =
+       contents ? contents->GetController().GetVisibleEntry() : nullptr;
+@@ -5150,6 +5170,7 @@ CABasicAnimation* AddressFocusAnimation(
+   // The profile observer also covers incognito's last-window shutdown.
+   _pendingPinMorph = NO;
+   _pinPaintLock.reset();
++  _resultIcons.reset();
+   _faviconObserver.reset();
+   _browserView.reset();
+   _editing = NO;
+@@ -5485,14 +5506,13 @@ CABasicAnimation* AddressFocusAnimation(
+   _address.alignment = NSTextAlignmentLeft;
+   // Match the normal omnibox's editing text, including an empty new-tab
+   // field. GetURL() supplies about:blank when the page URL should be hidden.
+-  _address.stringValue = base::SysUTF16ToNSString(
+-      LocationBarModel::From(_browserView->browser())->GetFormattedFullURL());
++  const auto* model = LocationBarModel::From(_browserView->browser());
++  _address.stringValue = base::SysUTF16ToNSString(model->GetFormattedFullURL());
++  _initialAddress = _address.stringValue.length ? model->GetURL() : GURL();
++  _address.completionQuery = _address.stringValue;
+   // Populate before animating so the initial suggestion rows have already
+   // established the editor's top-anchored geometry.
+-  [self controlTextDidChange:
+-            [NSNotification
+-                notificationWithName:NSControlTextDidChangeNotification
+-                              object:_address]];
++  [self startAddressQuery];
+   [_tabPanel makeKeyWindow];
+   [self.window makeFirstResponder:_address];
+   _address.currentEditor.alignment = NSTextAlignmentLeft;
+@@ -5570,12 +5590,13 @@ CABasicAnimation* AddressFocusAnimation(
+ - (void)controlTextDidChange:(NSNotification *)notification {
+   if (!_browserView)
+     return;
++  _initialAddress.reset();
+   _address.completionQuery = _address.stringValue;
+   [self startAddressQuery];
+ }
+ 
+ - (void)startAddressQuery {
+-  _selected = 0;
++  _selected = _initialAddress ? -1 : 0;
+   _selectionIsExplicit = NO;
+   const std::u16string query = base::SysNSStringToUTF16(_address.completionQuery);
+   NSTextView *editor = (NSTextView *)_address.currentEditor;
+@@ -5622,6 +5643,7 @@ CABasicAnimation* AddressFocusAnimation(
+   }
+   const CGFloat previousTextOrigin = [self presentedAddressTextOriginInWindow];
+   _editing = NO;
++  _initialAddress.reset();
+   _address.completionQuery = nil;
+   _pendingPinMorph = NO;
+   _pinPaintLock.reset();
+@@ -5671,6 +5693,39 @@ CABasicAnimation* AddressFocusAnimation(
+   [self startAddressQuery];
+ }
+ 
++- (void)loadIconForRow:(HeliumNativeResultRow*)row
++                result:(const HeliumAddressResult&)result {
++  if (!result.bang && AutocompleteMatch::IsSearchType(result.match.type)) {
++    return;
++  }
++  const GURL& url = result.bang ? result.bang->icon_url
++                                : result.match.destination_url;
++  if (!url.is_valid()) {
++    return;
++  }
++  // Reuse the omnibox's local cache. A late reply belongs to this row,
++  // never to a new result that happens to occupy the same index.
++  __weak HeliumNativeResultRow* weakRow = row;
++  __weak HeliumFloatingAddressBar* weakSelf = self;
++  auto fetched = base::BindOnce(^(const gfx::Image& image) {
++    HeliumNativeResultRow* target = weakRow;
++    if (!target.superview || image.IsEmpty()) {
++      return;
++    }
++    target.resultImage = image.AsNSImage();
++    target.needsDisplay = YES;
++    if (target.selected) {
++      [weakSelf updateLeadingIcon];
++    }
++  });
++  gfx::Image icon = result.bang
++      ? _resultIcons->GetFaviconForIconUrl(url, std::move(fetched), false)
++      : _resultIcons->GetFaviconForPageUrl(url, std::move(fetched));
++  if (!icon.IsEmpty()) {
++    row.resultImage = icon.AsNSImage();
++  }
++}
++
+ - (void)updateSuggestions {
+   if (!_editing || !_browserView) {
+     return;
+@@ -5709,7 +5764,7 @@ CABasicAnimation* AddressFocusAnimation(
+   }
+   if (self.resultCapacity > 0 && _results.size() > static_cast<size_t>(self.resultCapacity))
+     _results.resize(self.resultCapacity);
+-  _selected = 0;
++  _selected = _initialAddress ? -1 : 0;
+   _selectionIsExplicit = NO;
+   if (previous) {
+     for (size_t i = 0; i < _results.size(); ++i) {
+@@ -5770,6 +5825,7 @@ CABasicAnimation* AddressFocusAnimation(
+                    kHeliumNativeResultRowHeight);
+     button.autoresizingMask = NSViewWidthSizable;
+     button.selected = i == static_cast<size_t>(_selected);
++    [self loadIconForRow:button result:result];
+     [_suggestions addObject:button];
+     [_controls addSubview:button];
+   }
+@@ -5794,6 +5850,10 @@ CABasicAnimation* AddressFocusAnimation(
+     }
+   }
+   [_address previewResult:text navigating:navigating];
++  if (navigating && _selected == -1) {
++    [_address selectText:nil];
++  }
++  [self updateLeadingIcon];
+ }
+ 
+ - (void)acceptSuggestion:(NSButton*)sender {
+@@ -5808,7 +5868,13 @@ CABasicAnimation* AddressFocusAnimation(
+   }
+   GURL destination;
+   ui::PageTransition transition = ui::PAGE_TRANSITION_GENERATED;
+-  if (!_scopeKeyword.empty()) {
++  if (_selected == -1 && _initialAddress) {
++    if (!_initialAddress->is_valid()) {
++      return;
++    }
++    destination = *_initialAddress;
++    transition = ui::PAGE_TRANSITION_TYPED;
++  } else if (!_scopeKeyword.empty()) {
+     auto url = helium_command_bar_model::BuildSiteSearchUrl(
+         TemplateURLServiceFactory::GetForProfile(_browserView->GetProfile()),
+         _scopeKeyword, base::SysNSStringToUTF16(_address.stringValue));
+@@ -5820,7 +5886,7 @@ CABasicAnimation* AddressFocusAnimation(
+   } else {
+     if (_results.empty())
+       [self controlTextDidChange:nil];
+-    if (_results.empty())
++    if (static_cast<size_t>(_selected) >= _results.size())
+       return;
+     const auto result = _results[_selected];
+     if (result.bang) {
+@@ -5882,7 +5948,8 @@ CABasicAnimation* AddressFocusAnimation(
+     [self leaveBangRestoringTrigger:YES];
+     return YES;
+   }
+-  if (command == @selector(insertTab:) && !_results.empty() &&
++  if (command == @selector(insertTab:) &&
++      static_cast<size_t>(_selected) < _results.size() &&
+       _results[_selected].bang) {
+     [self acceptAddress];
+     return YES;
+@@ -5890,10 +5957,15 @@ CABasicAnimation* AddressFocusAnimation(
+   if ((command == @selector(moveDown:) || command == @selector(moveUp:)) &&
+       !_results.empty()) {
+     _autocomplete->Stop(AutocompleteStopReason::kInteraction);
+-    _selectionIsExplicit = YES;
+-    _selected = (_selected + ((command == @selector(moveDown:)) != self.resultsAbove ? 1 : -1) +
+-                 static_cast<NSInteger>(_results.size())) %
+-                static_cast<NSInteger>(_results.size());
++    const bool forward = (command == @selector(moveDown:)) != self.resultsAbove;
++    const NSInteger first = _initialAddress ? -1 : 0;
++    const NSInteger last = static_cast<NSInteger>(_results.size()) - 1;
++    if (forward) {
++      _selected = _selected == last ? first : _selected + 1;
++    } else {
++      _selected = _selected == first ? last : _selected - 1;
++    }
++    _selectionIsExplicit = _selected >= 0;
+     for (HeliumNativeResultRow* row in _suggestions) {
+       row.selected = row.tag == _selected;
+     }
