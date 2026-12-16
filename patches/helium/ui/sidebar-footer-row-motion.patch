@@ -1,0 +1,136 @@
+--- a/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
++++ b/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
+@@ -26,6 +26,24 @@ inline constexpr int kButtonSize = 32;
+ // Center the outer slots on the same 26 pt axes as the window controls.
+ inline constexpr int kEdgeInset = 26 - kButtonSize / 2;
+ 
++// Unroll the two rows at the sidebar edge. Change rows only once the
++// whole button is outside, including the padding around the grid. Measure
++// from the current x so reversing a partial transition stays continuous.
++inline gfx::Rect WrapSlot(int width, int x, int y, int end_x, int end_y,
++                          double progress) {
++  const bool forward = end_y > y;
++  const int left = -kEdgeInset - kButtonSize;
++  const int right = width + kEdgeInset;
++  const int exit = forward ? right : left;
++  const int entry = forward ? left : right;
++  const int distance = exit - x + end_x - entry;
++  const int next = x + static_cast<int>(distance * progress +
++                                        (forward ? 0.5 : -0.5));
++  if (forward ? next < exit : next > exit)
++    return gfx::Rect(next, y, kButtonSize, kButtonSize);
++  return gfx::Rect(entry + next - exit, end_y, kButtonSize, kButtonSize);
++}
++
+ // All groups share one row plan, including the trailing menu. Use the
+ // fewest rows possible, giving any extra items to the first rows.
+ struct Grid {
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -28,6 +28,7 @@
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/background.h"
+ #include "ui/views/layout/animating_layout_manager.h"
++#include "ui/views/layout/child_bounds_tween.h"
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/view_class_properties.h"
+ 
+@@ -69,6 +70,29 @@ int DropSlot(const views::View& group, c
+ 
+ namespace {
+ 
++void WrapToolbarRows(double progress,
++                     const views::ProposedLayout& start,
++                     const views::ProposedLayout& target,
++                     views::ProposedLayout& current) {
++  if (start.host_size != target.host_size)
++    return;
++  for (auto& child : current.child_layouts) {
++    auto* button = child.child_view.get();
++    if (!child.visible || !button->parent() ||
++        !button->parent()->GetProperty(sidebar_toolbar::kGridWidth))
++      continue;
++    const auto* from = start.GetLayoutFor(button);
++    const auto* to = target.GetLayoutFor(button);
++    if (!from || !to || from->bounds.y() == to->bounds.y() ||
++        helium::IsFloatingToolbarDragSource(button) ||
++        helium::HasFloatingToolbarDropPlaceholder(*button))
++      continue;
++    child.bounds = sidebar_toolbar::WrapSlot(
++        target.host_size.width(), from->bounds.x(), from->bounds.y(),
++        to->bounds.x(), to->bounds.y(), progress);
++  }
++}
++
+ class ToolbarIconFlexLayout : public views::FlexLayout {
+  protected:
+   views::ProposedLayout CalculateProposedLayout(
+@@ -224,6 +248,7 @@ ToolbarIconContainerView::ToolbarIconCon
+ #endif
+   AddLayerToRegion(border_.layer(), views::LayerRegion::kBelow);
+ 
++  SetProperty(views::kChildBoundsTween, &WrapToolbarRows);
+   views::AnimatingLayoutManager* animating_layout =
+       SetLayoutManager(std::make_unique<views::AnimatingLayoutManager>());
+   animating_layout->SetBoundsAnimationMode(
+--- a/ui/views/layout/animating_layout_manager.cc
++++ b/ui/views/layout/animating_layout_manager.cc
+@@ -22,14 +22,19 @@
+ #include "ui/gfx/animation/multi_animation.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/layout/child_bounds_tween.h"
+ #include "ui/views/layout/normalized_geometry.h"
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/widget/widget.h"
+ 
++DEFINE_EXPORTED_UI_CLASS_PROPERTY_TYPE(VIEWS_EXPORT, views::ChildBoundsTween)
++
+ namespace views {
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(ChildBoundsTween, kChildBoundsTween, nullptr)
++
+ namespace {
+ 
+ // Returns the ChildLayout data for the child view in the proposed layout, or
+@@ -917,6 +922,11 @@ void AnimatingLayoutManager::UpdateCurre
+   // layout. We'll add them back in later.
+   current_layout_ =
+       ProposedLayoutBetween(percent, starting_layout_, target_layout_);
++  if (percent > 0 && percent < 1) {
++    if (auto tween = host_view()->GetProperty(kChildBoundsTween)) {
++      tween(percent, starting_layout_, target_layout_, current_layout_);
++    }
++  }
+ 
+   for (const LayoutFadeInfo& fade_info : fade_infos_) {
+     // This shouldn't happen but we should ensure that with a check.
+--- /dev/null
++++ b/ui/views/layout/child_bounds_tween.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_VIEWS_LAYOUT_CHILD_BOUNDS_TWEEN_H_
++#define UI_VIEWS_LAYOUT_CHILD_BOUNDS_TWEEN_H_
++
++#include "ui/base/class_property.h"
++#include "ui/views/views_export.h"
++
++namespace views {
++struct ProposedLayout;
++
++// Optional adjustment to interpolated child bounds on an animating host.
++// The start and target stay in logical layout coordinates.
++using ChildBoundsTween = void (*)(double, const ProposedLayout&,
++                                  const ProposedLayout&, ProposedLayout&);
++VIEWS_EXPORT extern const ui::ClassProperty<ChildBoundsTween>* const
++    kChildBoundsTween;
++}  // namespace views
++
++DECLARE_EXPORTED_UI_CLASS_PROPERTY_TYPE(VIEWS_EXPORT, views::ChildBoundsTween)
++
++#endif  // UI_VIEWS_LAYOUT_CHILD_BOUNDS_TWEEN_H_

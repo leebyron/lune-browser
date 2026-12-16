@@ -1,0 +1,254 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -1087,7 +1087,13 @@ int ExtensionsToolbarDesktop::OnDragUpda
+     drop_info_ = std::make_unique<DropInfo>(data.id(), before_icon);
+     helium::SetFloatingToolbarDropPlaceholder(action, true);
+     SetExtensionIconVisibility(drop_info_->action_id, false);
+-    ReorderAllChildViews();
++    if (GetProperty(sidebar_toolbar::kGridWidth)) {
++      // Only move the placeholder. The leading controls stay in place,
++      // including a hidden permission button that still has a child index.
++      ReorderChildView(action, before_icon + 1 + (request_access_button_ ? 1 : 0));
++    } else {
++      ReorderAllChildViews();
++    }
+     MaybePlayReorderHaptic(*browser_->GetProfile(), action, previous_slot);
+   }
+ 
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -303,6 +303,8 @@ class FooterTargeter final : public view
+ 
+ class FloatingToolbarLayout : public views::LayoutManagerBase {
+  public:
++  int GridInset() const { return grid_inset_; }
++
+   void SetGridWidth(int width, int inset) {
+     if (grid_width_ != width || grid_inset_ != inset) {
+       grid_width_ = width;
+@@ -335,7 +337,6 @@ class FloatingToolbarLayout : public vie
+     views::ProposedLayout layout;
+     const int height = helium::kNativeToolbarControlHeight;
+     if (grid_width_) {
+-      sidebar_toolbar::Grid grid(grid_width_);
+       int total = 0;
+       for (views::View* child : host_view()->children()) {
+         if (!child->GetProperty(views::kViewIgnoredByLayoutKey) &&
+@@ -343,7 +344,7 @@ class FloatingToolbarLayout : public vie
+           total += ButtonCount(child);
+         }
+       }
+-      grid.wraps = total > grid.columns;
++      const sidebar_toolbar::Grid grid(grid_width_, total);
+       int count = 0;
+       for (views::View* child : host_view()->children()) {
+         if (child->GetProperty(views::kViewIgnoredByLayoutKey))
+@@ -359,8 +360,6 @@ class FloatingToolbarLayout : public vie
+             }
+           } else if (views::Button::AsButton(child)) {
+             const bool menu = IsMenu(*child);
+-            if (menu && grid.wraps)
+-              count += grid.columns - 1 - count % grid.columns;
+             bounds = grid.Slot(count++);
+             if (menu)
+               bounds.set_x(grid.width - bounds.width());
+@@ -435,9 +434,13 @@ class FloatingToolbarLayout : public vie
+   }
+ 
+   void BeforeApplyLayout(const views::ProposedLayout& layout) override {
+-    const bool wraps =
+-        grid_width_ && layout.host_size.height() - 2 * grid_inset_ >
+-                           sidebar_toolbar::kButtonSize;
++    int total = 0;
++    if (grid_width_) {
++      for (const auto& entry : layout.child_layouts) {
++        if (entry.visible)
++          total += ButtonCount(entry.child_view);
++      }
++    }
+     int start = 0;
+     for (const auto& entry : layout.child_layouts) {
+       auto* container = views::AsViewClass<ToolbarIconContainerView>(entry.child_view);
+@@ -448,10 +451,10 @@ class FloatingToolbarLayout : public vie
+       }
+       if (grid_width_ && !container->targeter())
+         container->SetEventTargeter(std::make_unique<FooterTargeter>());
+-      if (container->GetProperty(sidebar_toolbar::kGridWraps) != wraps ||
++      if (container->GetProperty(sidebar_toolbar::kGridCount) != total ||
+           container->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_ ||
+           container->GetProperty(sidebar_toolbar::kGridOffset) != start) {
+-        container->SetProperty(sidebar_toolbar::kGridWraps, wraps);
++        container->SetProperty(sidebar_toolbar::kGridCount, total);
+         container->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
+         container->SetProperty(sidebar_toolbar::kGridOffset, start);
+         container->InvalidateLayout();
+@@ -8696,10 +8699,13 @@ void BrowserFrameViewMac::UpdateFloating
+     // Row padding belongs inside the scrollable content. The native child
+     // window must not clip its scrollbar, edge hairlines or trailing rows.
+     int footer_clearance = 0;
+-    if (SidebarToolbar(view) && floating_toolbar_widget_)
+-      footer_clearance =
+-          floating_toolbar_widget_->GetContentsView()->GetPreferredSize().height() +
+-          sidebar_toolbar::kEdgeInset;
++    if (SidebarToolbar(view) && floating_toolbar_widget_) {
++      auto* contents = floating_toolbar_widget_->GetContentsView();
++      auto* layout = static_cast<FloatingToolbarLayout*>(contents->GetLayoutManager());
++      // A drag expands the drop target, not the occupied footer rows.
++      footer_clearance = contents->GetPreferredSize().height() -
++                         2 * layout->GridInset() + sidebar_toolbar::kEdgeInset;
++    }
+     // AppKit and Views must agree on both insets, or every frame of
+     // the slide resizes the child twice and relays out all tabs.
+     floating_sidebar_material_.controlsInsets =
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -363,7 +363,11 @@ int PinnedToolbarActionsContainer::OnDra
+     drop_info_ = std::make_unique<DropInfo>(*action_id, *index);
+     helium::SetFloatingToolbarDropPlaceholder(button, true);
+     button->SetIconVisibility(false);
+-    ReorderViews();
++    // Avoid briefly restoring model order on every slot change.
++    if (GetProperty(sidebar_toolbar::kGridWidth))
++      ReorderChildView(button, *index);
++    else
++      ReorderViews();
+     MaybePlayReorderHaptic(*browser_view_->browser()->GetProfile(), button,
+                            previous_slot);
+   }
+--- a/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
++++ b/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
+@@ -20,24 +20,68 @@ inline constexpr char kEnabled[] = "heli
+ extern const ui::ClassProperty<int>* const kHeaderMinWidth;
+ extern const ui::ClassProperty<int>* const kGridOffset;
+ extern const ui::ClassProperty<int>* const kGridWidth;
+-
+-extern const ui::ClassProperty<bool>* const kGridWraps;
++extern const ui::ClassProperty<int>* const kGridCount;
+ 
+ inline constexpr int kButtonSize = 32;
+ // Center the outer slots on the same 26 pt axes as the window controls.
+ inline constexpr int kEdgeInset = 26 - kButtonSize / 2;
+ 
++// All groups share one row plan, including the trailing menu. Use the
++// fewest rows possible, giving any extra items to the first rows.
+ struct Grid {
+-  explicit Grid(int span) : width(span), columns(std::max(1, span / kButtonSize)) {}
+-  int width;
+-  int columns;
+-  bool wraps = false;
++  Grid(int span, int count) : width(span) {
++    const int capacity = std::max(1, span / kButtonSize);
++    rows = std::max(1, (count + capacity - 1) / capacity);
++    per_row = std::max(1, count / rows);
++    extra = count % rows;
++  }
++
++  int First(int row) const { return row * per_row + std::min(row, extra); }
++  int Columns(int row) const { return per_row + (row < extra); }
++
++  int Row(int index) const {
++    const int split = First(extra);
++    return index < split ? index / (per_row + 1)
++                         : extra + (index - split) / per_row;
++  }
++
+   gfx::Rect Slot(int index) const {
+-    const int col = index % columns;
+-    const int x = !wraps || columns == 1 ? col * kButtonSize :
+-        (col * (width - kButtonSize) + (columns - 1) / 2) / (columns - 1);
+-    return gfx::Rect(x, index / columns * kButtonSize, kButtonSize, kButtonSize);
++    const int row = Row(index);
++    const int column = index - First(row);
++    // Short rows leave empty cells instead of stretching their spacing.
++    // The menu stays anchored independently at the trailing edge.
++    const int intervals = Columns(0) - 1;
++    const int x = rows == 1 || !intervals
++                      ? column * kButtonSize
++                      : (column * (width - kButtonSize) + intervals / 2) /
++                            intervals;
++    return gfx::Rect(x, row * kButtonSize, kButtonSize, kButtonSize);
++  }
++
++  // Keep the placeholder stable when a drag hovers near a boundary.
++  // Use logical slot positions even while the other buttons are moving.
++  int DropIndex(int x, int y, int current) const {
++    constexpr int kSlop = 3;
++    const int old_row = Row(current);
++    const int top = old_row * kButtonSize;
++    const int row = y >= top - kSlop && y < top + kButtonSize + kSlop
++                        ? old_row
++                        : std::clamp(y / kButtonSize, 0, rows - 1);
++    int slot = First(row);
++    for (; slot + 1 < First(row + 1); ++slot) {
++      const int midpoint =
++          (Slot(slot).CenterPoint().x() + Slot(slot + 1).CenterPoint().x()) / 2;
++      const int bias = row != old_row ? 0 : current <= slot ? kSlop : -kSlop;
++      if (x < midpoint + bias)
++        break;
++    }
++    return slot;
+   }
++
++  int width;
++  int rows;
++  int per_row;
++  int extra;
+ };
+ }  // namespace sidebar_toolbar
+ #endif
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -43,28 +43,27 @@ namespace sidebar_toolbar {
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kHeaderMinWidth, 0)
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridOffset, 0)
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridWidth, 0)
+-DEFINE_UI_CLASS_PROPERTY_KEY(bool, kGridWraps, false)
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridCount, 0)
+ 
+ // Use the same fixed slots as layout, never the moving button frames.
+ // The group starts at the left edge of its first row, possibly mid-grid.
+ int DropSlot(const views::View& group, const gfx::Point& point) {
+-  Grid grid(group.GetProperty(kGridWidth));
+-  grid.wraps = group.GetProperty(kGridWraps);
++  const Grid grid(group.GetProperty(kGridWidth), group.GetProperty(kGridCount));
+   const int start = group.GetProperty(kGridOffset);
+-  const int x = group.GetMirroredXInView(point.x());
+-  int column = 0;
+-  while (column + 1 < grid.columns &&
+-         x >= (grid.Slot(column).CenterPoint().x() +
+-               grid.Slot(column + 1).CenterPoint().x()) / 2) {
+-    ++column;
++  int current = start;
++  auto* source = group.GetWidget()->dragged_view();
++  if (source && source->parent() == &group) {
++    for (views::View* child : group.children()) {
++      if (child == source)
++        break;
++      if (child->GetVisible() && views::Button::AsButton(child) &&
++          !child->GetProperty(views::kViewIgnoredByLayoutKey))
++        ++current;
++    }
+   }
+-  // Clamp the outer padding to its nearest row, including when the group
+-  // starts partway through the grid.
+-  const int first_y = start / grid.columns * kButtonSize;
+-  const int inset = group.y() - first_y;
+-  const int last_y = std::max(0, group.parent()->height() - 2 * inset - 1);
+-  const int row = std::clamp(first_y + point.y(), 0, last_y) / kButtonSize;
+-  return std::max(0, row * grid.columns + column - start);
++  const int x = group.GetMirroredXInView(point.x());
++  const int y = grid.Slot(start).y() + point.y();
++  return std::max(0, grid.DropIndex(x, y, current) - start);
+ }
+ }  // namespace sidebar_toolbar
+ 
+@@ -100,8 +99,7 @@ views::ProposedLayout ToolbarIconContain
+   int x = 0;
+   const int span = host.GetProperty(sidebar_toolbar::kGridWidth);
+   const int start = host.GetProperty(sidebar_toolbar::kGridOffset);
+-  sidebar_toolbar::Grid grid(span);
+-  grid.wraps = host.GetProperty(sidebar_toolbar::kGridWraps);
++  const sidebar_toolbar::Grid grid(span, host.GetProperty(sidebar_toolbar::kGridCount));
+   int index = start;
+   for (views::View* child : host.children()) {
+     if (child->GetProperty(views::kViewIgnoredByLayoutKey)) {
