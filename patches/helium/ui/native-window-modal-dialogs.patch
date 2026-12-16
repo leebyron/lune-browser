@@ -1,6 +1,7 @@
 --- a/chrome/browser/ui/browser_window/public/browser_window_features.h
 +++ b/chrome/browser/ui/browser_window/public/browser_window_features.h
-@@ -300,4 +300,8 @@ class BrowserWindowFeatures {
+@@ -299,6 +299,10 @@ class BrowserWindowFeatures {
+   // hierarchy in BrowserView.
    void InitPostBrowserViewConstruction(BrowserView* browser_view);
  
 +  ScrimViewController* scrim_view_controller() {
@@ -9,36 +10,46 @@
 +
    // Called exactly once to tear down state that depends on the window object.
    void TearDownPreBrowserWindowDestruction();
+ 
 --- a/chrome/browser/ui/views/certificate_selector.cc
 +++ b/chrome/browser/ui/views/certificate_selector.cc
-@@ -241,5 +241,5 @@ void CertificateSelector::Show() {
+@@ -240,7 +240,7 @@ void CertificateSelector::Show() {
+     return;
    }
  
 -  constrained_window::ShowWebModalDialogViews(this, web_contents_);
 +  constrained_window::ShowWebModalDialogViewsAsWindowSheet(this, web_contents_);
  
    // TODO(isandrk): A certificate that was previously provided by *both* the
+   // platform and an extension will get incorrectly filtered out if the
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -189,4 +189,5 @@
+@@ -188,6 +188,7 @@
+ #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/scrim_view.h"
 +#include "chrome/browser/ui/views/frame/scrim_view_controller.h"
  #include "chrome/browser/ui/views/frame/shadow_overlay_view.h"
  #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
-@@ -226,4 +227,5 @@
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+@@ -227,6 +228,7 @@
+ #include "chrome/browser/ui/views/tab_contents/chrome_web_contents_view_focus_helper.h"
  #include "chrome/browser/ui/views/tab_search_bubble_host.h"
  #include "chrome/browser/ui/views/tabs/browser_tab_strip_controller.h"
 +#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
  #include "chrome/browser/ui/views/tabs/new_tab_button.h"
  #include "chrome/browser/ui/views/tabs/organizer/organizer_panel_view.h"
-@@ -234,5 +236,4 @@
+ #include "chrome/browser/ui/views/tabs/organizer/organizer_tray_view.h"
+@@ -235,7 +237,6 @@
+ #include "chrome/browser/ui/views/tabs/tab.h"
  #include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
  #include "chrome/browser/ui/views/tabs/tab_strip.h"
 -#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
  #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_header_view.h"
  #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_top_container.h"
-@@ -4340,7 +4341,10 @@ void BrowserView::OnWidgetShowStateChang
+ #include "chrome/browser/ui/views/tabs/visual_tab_switcher.h"
+@@ -4368,9 +4369,12 @@ void BrowserView::OnWidgetShowStateChang
+ 
  void BrowserView::OnWidgetWindowModalVisibilityChanged(views::Widget* widget,
                                                         bool visible) {
 -#if !BUILDFLAG(IS_MAC)
@@ -52,9 +63,11 @@
 +#else
    window_scrim_view_->SetVisible(visible);
  #endif
+ }
 --- a/chrome/browser/ui/views/frame/scrim_view_controller.cc
 +++ b/chrome/browser/ui/views/frame/scrim_view_controller.cc
-@@ -11,4 +11,11 @@
+@@ -10,6 +10,13 @@
+ #include "chrome/browser/ui/views/frame/scrim_view.h"
  #include "components/tabs/public/tab_interface.h"
  #include "content/public/browser/web_contents.h"
 +#include "ui/base/class_property.h"
@@ -66,7 +79,9 @@
 +}  // namespace
  
  ScrimViewController::ScrimViewController(BrowserView* browser_view)
-@@ -22,4 +29,9 @@ ScrimViewController::~ScrimViewControlle
+     : browser_view_(browser_view),
+@@ -21,6 +28,11 @@ ScrimViewController::~ScrimViewControlle
+   browser_view_->browser()->GetTabStripModel()->RemoveObserver(this);
  }
  
 +void ScrimViewController::SetWindowModalSheetVisible(bool visible) {
@@ -76,32 +91,40 @@
 +
  void ScrimViewController::OnTabStripModelChanged(
      TabStripModel* tab_strip_model,
-@@ -40,4 +52,6 @@ void ScrimViewController::OnSplitTabChan
+     const TabStripModelChange& change,
+@@ -39,6 +51,8 @@ void ScrimViewController::OnSplitTabChan
+ }
  
  void ScrimViewController::UpdateScrimViews() {
 +  const bool window_modal_sheet_visible =
 +      browser_view_->GetProperty(kWindowModalSheetVisibleKey);
    for (ContentsContainerView* contents_container_view :
         browser_view_->GetContentsContainerViews()) {
-@@ -51,5 +65,5 @@ void ScrimViewController::UpdateScrimVie
+     const content::WebContents* web_contents =
+@@ -50,7 +64,7 @@ void ScrimViewController::UpdateScrimVie
+     if (const tabs::TabInterface* tab =
              tabs::TabInterface::GetFromContents(web_contents)) {
        contents_container_view->contents_scrim_view()->SetVisible(
 -          tab->IsBlocked());
 +          tab->IsBlocked() && !window_modal_sheet_visible);
      }
    }
+ }
 --- a/chrome/browser/ui/views/frame/scrim_view_controller.h
 +++ b/chrome/browser/ui/views/frame/scrim_view_controller.h
-@@ -18,4 +18,6 @@ class ScrimViewController : public TabSt
+@@ -17,6 +17,8 @@ class ScrimViewController : public TabSt
+   explicit ScrimViewController(BrowserView* browser_view);
    ~ScrimViewController() override;
  
 +  void SetWindowModalSheetVisible(bool visible);
 +
   private:
    // TabStripModelObserver implementation.
+   void OnTabStripModelChanged(
 --- a/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.cc
 +++ b/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.cc
-@@ -24,4 +24,8 @@
+@@ -23,6 +23,10 @@
+ #include "ui/views/controls/textfield/textfield.h"
  #include "ui/views/layout/fill_layout.h"
  
 +#if BUILDFLAG(IS_MAC)
@@ -110,7 +133,9 @@
 +
  JavaScriptTabModalDialogViewViews::~JavaScriptTabModalDialogViewViews() =
      default;
-@@ -35,4 +39,9 @@ void JavaScriptTabModalDialogViewViews::
+ 
+@@ -34,6 +38,11 @@ void JavaScriptTabModalDialogViewViews::
+ }
  
  std::u16string JavaScriptTabModalDialogViewViews::GetUserInput() {
 +#if BUILDFLAG(IS_MAC)
@@ -120,7 +145,9 @@
 +#endif
    return std::u16string(message_box_view_->GetInputText());
  }
-@@ -47,4 +56,9 @@ bool JavaScriptTabModalDialogViewViews::
+ 
+@@ -46,14 +55,21 @@ bool JavaScriptTabModalDialogViewViews::
+ }
  
  views::View* JavaScriptTabModalDialogViewViews::GetInitiallyFocusedView() {
 +#if BUILDFLAG(IS_MAC)
@@ -130,7 +157,7 @@
 +#endif
    auto* text_box = message_box_view_->GetVisiblePromptField();
    return text_box ? text_box : views::DialogDelegate::GetInitiallyFocusedView();
-@@ -52,7 +66,9 @@ views::View* JavaScriptTabModalDialogVie
+ }
  
  void JavaScriptTabModalDialogViewViews::AddedToWidget() {
 -  auto* bubble_frame_view = static_cast<views::BubbleFrameView*>(
@@ -143,7 +170,9 @@
 +  }
    if (!message_text_.empty()) {
      GetWidget()->GetRootView()->GetViewAccessibility().SetDescription(
-@@ -103,7 +119,5 @@ JavaScriptTabModalDialogViewViews::JavaS
+         message_text_);
+@@ -102,9 +118,7 @@ JavaScriptTabModalDialogViewViews::JavaS
+         // result of user action.
          dialog->dialog_force_closed_callback_ = base::OnceClosure();
          if (dialog->dialog_callback_) {
 -          std::move(dialog->dialog_callback_)
@@ -152,7 +181,9 @@
 +          std::move(dialog->dialog_callback_).Run(true, dialog->GetUserInput());
          }
        },
-@@ -136,4 +150,19 @@ JavaScriptTabModalDialogViewViews::JavaS
+       base::Unretained(this)));
+@@ -135,13 +149,27 @@ JavaScriptTabModalDialogViewViews::JavaS
+           },
            base::Unretained(this)));
  
 +  SetLayoutManager(std::make_unique<views::FillLayout>());
@@ -172,33 +203,66 @@
 +#endif
    message_box_view_ = new views::MessageBoxView(
        message_text, /* detect_directionality = */ true);
-@@ -142,5 +171,4 @@ JavaScriptTabModalDialogViewViews::JavaS
+   if (dialog_type == content::JAVASCRIPT_DIALOG_TYPE_PROMPT) {
+     message_box_view_->SetPromptField(default_prompt_text);
    }
  
 -  SetLayoutManager(std::make_unique<views::FillLayout>());
    AddChildViewRaw(message_box_view_.get());
  
+   constrained_window::ShowWebModalDialogViews(this, parent_web_contents);
 --- a/chrome/browser/ui/views/login_handler_views.cc
 +++ b/chrome/browser/ui/views/login_handler_views.cc
-@@ -177,6 +177,13 @@ LoginHandlerViewsDialog::LoginHandlerVie
+@@ -69,6 +69,7 @@ class LoginHandlerViewsDialog : public v
+   // one of these methods is called, whichever comes first, each object must
+   // release pointers to the other.
+   LoginHandlerViewsDialog(LoginHandlerViews* handler,
++                          bool use_sheet,
+                           const std::u16string& authority,
+                           const std::u16string& explanation,
+                           LoginHandler::LoginModelData* login_model_data);
+@@ -135,8 +136,10 @@ bool LoginHandlerViews::BuildViewImpl(co
+     return false;
+   }
+   base::WeakPtr<LoginHandler> weak_this = GetWeakPtr();
+-  dialog_ = new LoginHandlerViewsDialog(this, authority, explanation,
+-                                        login_model_data);
++  dialog_ = new LoginHandlerViewsDialog(
++      this, constrained_window::CanShowWebModalDialogViewsAsWindowSheet(
++                web_contents()),
++      authority, explanation, login_model_data);
+   dialog_->Show(web_contents());
+   return weak_this && dialog_ != nullptr;
+ }
+@@ -158,6 +161,7 @@ void LoginHandlerViews::CloseDialog() {
+ 
+ LoginHandlerViewsDialog::LoginHandlerViewsDialog(
+     LoginHandlerViews* handler,
++    bool use_sheet,
+     const std::u16string& authority,
+     const std::u16string& explanation,
+     LoginHandler::LoginModelData* login_model_data)
+@@ -188,12 +192,14 @@ LoginHandlerViewsDialog::LoginHandlerVie
+   // manager) is owned by the WebContents, but the view is parented to the
    // browser window, so the view may be destroyed after the password manager.
    // The view listens for model destruction and unobserves accordingly.
 -  login_view_ = new LoginView(authority, explanation, login_model_data);
--  widget_ = constrained_window::ShowWebModalDialogViews(this, web_contents);
-+  if (constrained_window::CanShowWebModalDialogViewsAsWindowSheet(
-+          web_contents)) {
-+    login_view_ = new LoginView(authority, explanation, login_model_data, this);
-+    widget_ = constrained_window::ShowWebModalDialogViewsAsWindowSheet(
-+        this, web_contents);
-+  } else {
-+    login_view_ = new LoginView(authority, explanation, login_model_data);
-+    widget_ = constrained_window::ShowWebModalDialogViews(this, web_contents);
-+  }
++  login_view_ = new LoginView(authority, explanation, login_model_data,
++                              use_sheet ? this : nullptr);
  }
  
+ void LoginHandlerViewsDialog::Show(content::WebContents* web_contents) {
+   views::Widget* widget =
+-      constrained_window::ShowWebModalDialogViews(this, web_contents);
++      constrained_window::ShowWebModalDialogViewsAsWindowSheet(this,
++                                                               web_contents);
+   if (!handler_) {
+     // The dialog was closed or the LoginHandler was destroyed while showing.
+     if (!widget->IsClosed()) {
 --- a/chrome/browser/ui/views/media_picker_utils.cc
 +++ b/chrome/browser/ui/views/media_picker_utils.cc
-@@ -116,6 +116,6 @@ views::Widget* CreateMediaPickerDialogWi
+@@ -115,8 +115,8 @@ views::Widget* CreateMediaPickerDialogWi
+         container->HideActivePopup();
        }
      }
 -    widget =
@@ -207,43 +271,44 @@
 +        delegate, web_contents);
    } else {
      // This becomes a top-level window if it does not have a parent.
+     // Top-level windows should usually be draggable.
 --- a/chrome/browser/ui/views/web_apps/web_app_detailed_install_dialog.cc
 +++ b/chrome/browser/ui/views/web_apps/web_app_detailed_install_dialog.cc
-@@ -152,6 +152,6 @@ void ShowWebAppDetailedInstallDialog(
+@@ -151,7 +151,7 @@ void ShowWebAppDetailedInstallDialog(
+   auto dialog = views::BubbleDialogModelHost::CreateModal(
        std::move(dialog_model), ui::mojom::ModalType::kChild);
    views::Widget* detailed_dialog_widget =
 -      constrained_window::ShowWebModalDialogViews(dialog.release(),
--                                                  web_contents);
 +      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
-+                                                               web_contents);
-   if (IsWidgetCurrentSizeSmallerThanPreferredSize(detailed_dialog_widget,
-                                                   kDetailedMaxShrinkage)) {
+                                                   web_contents);
+   if (!delegate_weak_ptr) {
+     return;
 --- a/chrome/browser/ui/views/web_apps/web_app_install_flow_dialog_delegate.cc
 +++ b/chrome/browser/ui/views/web_apps/web_app_install_flow_dialog_delegate.cc
-@@ -1128,6 +1128,7 @@ WebAppInstallFlowDialogDelegate::Show(
+@@ -1181,7 +1181,7 @@ WebAppInstallFlowDialogDelegate::Show(
+   auto dialog = views::BubbleDialogModelHost::CreateModal(
        std::move(model), ui::mojom::ModalType::kChild);
  
 -  views::Widget* widget = constrained_window::ShowWebModalDialogViews(
--      dialog.release(), web_contents);
-+  views::Widget* widget =
-+      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
-+                                                               web_contents);
-   if (delegate_weak_ptr->use_app_shim_workaround_) {
-     // The app shim can report pre-banner bounds after the final size is set.
++  views::Widget* widget = constrained_window::ShowWebModalDialogViewsAsWindowSheet(
+       dialog.release(), web_contents);
+   if (!delegate_weak_ptr) {
+     return nullptr;
 --- a/chrome/browser/ui/views/web_apps/web_app_simple_install_dialog.cc
 +++ b/chrome/browser/ui/views/web_apps/web_app_simple_install_dialog.cc
-@@ -160,6 +160,6 @@ void ShowSimpleInstallDialogForWebApps(
+@@ -159,7 +159,7 @@ void ShowSimpleInstallDialogForWebApps(
+   }
    dialog_delegate = dialog->AsBubbleDialogDelegate();
    views::Widget* simple_dialog_widget =
 -      constrained_window::ShowWebModalDialogViews(dialog.release(),
--                                                  web_contents);
 +      constrained_window::ShowWebModalDialogViewsAsWindowSheet(dialog.release(),
-+                                                               web_contents);
-   if (IsWidgetCurrentSizeSmallerThanPreferredSize(simple_dialog_widget,
-                                                   kSimpleMaxShrinkage)) {
+                                                   web_contents);
+   if (!delegate_weak_ptr) {
+     return;
 --- a/components/constrained_window/constrained_window_views.cc
 +++ b/components/constrained_window/constrained_window_views.cc
-@@ -194,4 +194,20 @@ void ConfigureDesiredBoundsDelegate(view
+@@ -193,6 +193,22 @@ void ConfigureDesiredBoundsDelegate(view
+       widget, dialog_host));
  }
  
 +#if BUILDFLAG(IS_MAC)
@@ -264,7 +329,9 @@
 +
  }  // namespace
  
-@@ -227,4 +243,10 @@ void UpdateWebContentsModalDialogPositio
+ class BrowserModalHelper {
+@@ -226,6 +242,12 @@ void SetConstrainedWindowViewsClient(
+ void UpdateWebContentsModalDialogPosition(
      views::Widget* widget,
      web_modal::WebContentsModalDialogHost* dialog_host) {
 +#if BUILDFLAG(IS_MAC)
@@ -275,7 +342,9 @@
 +#endif
    gfx::Size size = widget->GetRootView()->GetPreferredSize({});
    gfx::Size max_size = dialog_host->GetMaximumDialogSize();
-@@ -273,4 +295,41 @@ views::Widget* ShowWebModalDialogViews(
+   // Enlarge the max size by the top border, as the dialog will be shifted
+@@ -272,6 +294,43 @@ views::Widget* ShowWebModalDialogViews(
+   return widget;
  }
  
 +bool CanShowWebModalDialogViewsAsWindowSheet(
@@ -317,9 +386,11 @@
 +
  std::unique_ptr<views::Widget> ShowWebModalDialogViewsOwned(
      views::WidgetDelegate* dialog,
+     content::WebContents* initiator_web_contents,
 --- a/components/constrained_window/constrained_window_views.h
 +++ b/components/constrained_window/constrained_window_views.h
-@@ -51,4 +51,13 @@ views::Widget* ShowWebModalDialogViews(
+@@ -50,6 +50,15 @@ views::Widget* ShowWebModalDialogViews(
+     views::WidgetDelegate* dialog,
      content::WebContents* initiator_web_contents);
  
 +bool CanShowWebModalDialogViewsAsWindowSheet(
@@ -333,22 +404,30 @@
 +
  // As above, but with an owned widget.
  // Please use tabs::TabDialogManager on desktop platforms.
+ std::unique_ptr<views::Widget> ShowWebModalDialogViewsOwned(
 --- a/components/constrained_window/native_web_contents_modal_dialog_manager_views.cc
 +++ b/components/constrained_window/native_web_contents_modal_dialog_manager_views.cc
-@@ -7,7 +7,12 @@
+@@ -7,13 +7,17 @@
  #include <memory>
  
+ #include "base/check.h"
 +#include "base/functional/bind.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "build/build_config.h"
  #include "components/constrained_window/constrained_window_views.h"
  #include "components/web_modal/web_contents_modal_dialog_host.h"
- #include "components/web_modal/web_contents_modal_dialog_manager.h"
 +#include "content/public/browser/web_contents.h"
 +#include "ui/base/mojom/ui_base_types.mojom-shared.h"
- #include "ui/gfx/geometry/point.h"
- #include "ui/gfx/geometry/size.h"
-@@ -32,4 +37,17 @@ using web_modal::ModalDialogHostObserver
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_delegate.h"
+ 
+ #if defined(USE_AURA)
+-#include "content/public/browser/web_contents.h"
+ #include "ui/aura/client/aura_constants.h"
+ #include "ui/aura/window.h"
+ #include "ui/wm/core/visibility_controller.h"
+@@ -26,6 +30,19 @@ using web_modal::WebContentsModalDialogH
+ 
  namespace constrained_window {
  
 +namespace {
@@ -366,9 +445,11 @@
 +
  NativeWebContentsModalDialogManagerViews::
      NativeWebContentsModalDialogManagerViews(
-@@ -124,4 +142,13 @@ void NativeWebContentsModalDialogManager
+         gfx::NativeWindow dialog,
+@@ -123,6 +140,15 @@ void NativeWebContentsModalDialogManager
+ 
  void NativeWebContentsModalDialogManagerViews::Hide() {
-   views::Widget* widget = GetWidget(dialog());
+   views::Widget* widget = widget_observation_.GetSource();
 +  if (IsAppKitSheet(*widget)) {
 +    // AppKit owns minimization and visibility of the attached sheet. If its
 +    // initiating tab was hidden independently, dismiss the obsolete request.
@@ -380,28 +461,32 @@
 +  }
  #if defined(USE_AURA)
    auto suspend = std::make_unique<wm::SuspendChildWindowVisibilityAnimations>(
-@@ -188,4 +215,18 @@ void NativeWebContentsModalDialogManager
-     host_->AddObserver(this);
+       widget->GetNativeWindow()->parent());
+@@ -191,6 +217,20 @@ void NativeWebContentsModalDialogManager
+   host_destroying_ = false;
+   host_observation_.Observe(new_host);
  
-+    auto* sheet = GetWidget(dialog());
-+    if (IsAppKitSheet(*sheet)) {
-+      // AppKit keeps a sheet attached to the window that presented it. A tab
-+      // move retires the old sheet instead of reparenting it as a child window.
-+      if (!sheet->parent() ||
-+          native_delegate_->GetWebContents()->GetTopLevelNativeWindow() !=
-+              sheet->parent()->GetNativeWindow()) {
-+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-+            FROM_HERE,
-+            base::BindOnce(&views::Widget::Close, sheet->GetWeakPtr()));
-+      }
-+      return;
++  auto* sheet = widget_observation_.GetSource();
++  if (IsAppKitSheet(*sheet)) {
++    // AppKit keeps a sheet attached to the window that presented it. A tab
++    // move retires the old sheet instead of reparenting it as a child window.
++    if (!sheet->parent() ||
++        native_delegate_->GetWebContents()->GetTopLevelNativeWindow() !=
++            sheet->parent()->GetNativeWindow()) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&views::Widget::Close, sheet->GetWeakPtr()));
 +    }
++    return;
++  }
 +
-     for (views::Widget* widget : observed_widgets_) {
-       views::Widget::ReparentNativeView(widget->GetNativeView(),
+   base::WeakPtr<NativeWebContentsModalDialogManagerViews> weak_this =
+       weak_factory_.GetWeakPtr();
+   views::Widget::ReparentNativeView(
 --- a/chrome/browser/ui/views/BUILD.gn
 +++ b/chrome/browser/ui/views/BUILD.gn
-@@ -604,4 +604,24 @@ source_set("login_view") {
+@@ -603,6 +603,26 @@ source_set("login_view") {
+     "//components/strings:components_strings",
      "//ui/base",
    ]
 +  if (is_mac) {
@@ -426,7 +511,9 @@
 +  }
  }
  
-@@ -1058,4 +1078,7 @@ source_set("javascript_tab_modal_dialog_
+ source_set("message_box_dialog") {
+@@ -1057,6 +1077,9 @@ source_set("javascript_tab_modal_dialog_
+     "//ui/base/mojom:ui_base_types",
      "//ui/strings:ui_strings",
    ]
 +  if (is_mac) {
@@ -434,29 +521,37 @@
 +  }
  }
  
+ source_set("login_handler_views") {
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
-@@ -837,4 +837,5 @@ source_set("browser_view") {
+@@ -836,6 +836,7 @@ source_set("browser_view") {
+     ":multi_contents_view_mini_toolbar",
      ":safe_invoke",
      ":scrim_view",
 +    ":scrim_view_controller_impl",
      ":shadow_overlay_view",
      ":tab_modal_dialog_host",
-@@ -1194,4 +1195,5 @@ source_set("scrim_view_controller_impl")
+     ":themed_background",
+@@ -1194,6 +1195,7 @@ source_set("scrim_view_controller_impl")
+     "//chrome/browser/ui/views/frame:browser_view_header",
      "//components/tabs:public",
      "//content/public/browser",
 +    "//ui/base",
    ]
  }
+ 
 --- a/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.h
 +++ b/chrome/browser/ui/views/javascript_tab_modal_dialog_view_views.h
-@@ -9,4 +9,5 @@
+@@ -8,6 +8,7 @@
+ #include <memory>
  
  #include "base/memory/raw_ptr.h"
 +#include "build/build_config.h"
  #include "components/javascript_dialogs/tab_modal_dialog_view.h"
  #include "components/tabs/public/tab_interface.h"
-@@ -16,4 +17,7 @@
+ #include "content/public/browser/javascript_dialog_manager.h"
+@@ -15,6 +16,9 @@
+ #include "ui/views/window/dialog_delegate.h"
  
  class BrowserWindowInterface;
 +#if BUILDFLAG(IS_MAC)
@@ -464,7 +559,9 @@
 +#endif
  
  namespace views {
-@@ -81,5 +85,8 @@ class JavaScriptTabModalDialogViewViews
+ class MessageBoxView;
+@@ -80,7 +84,10 @@ class JavaScriptTabModalDialogViewViews
+   base::OnceClosure dialog_force_closed_callback_;
  
    // The message box view whose commands we handle.
 -  raw_ptr<views::MessageBoxView> message_box_view_;
@@ -474,9 +571,11 @@
 +#endif
  
    // Prevents other features from showing tab-modal UI. Connected to the
+   // lifetime of this dialog.
 --- a/chrome/browser/ui/views/login_view.cc
 +++ b/chrome/browser/ui/views/login_view.cc
-@@ -24,9 +24,39 @@
+@@ -23,11 +23,41 @@
+ #include "ui/views/layout/table_layout.h"
  #include "ui/views/layout/table_layout_view.h"
  
 +#if BUILDFLAG(IS_MAC)
@@ -517,7 +616,9 @@
 +                           const std::u16string& explanation) {
    ChromeLayoutProvider* provider = ChromeLayoutProvider::Get();
    SetLayoutManager(std::make_unique<views::BoxLayout>(
-@@ -89,9 +119,4 @@ LoginView::LoginView(const std::u16strin
+       views::BoxLayout::Orientation::kVertical,
+@@ -88,11 +118,6 @@ LoginView::LoginView(const std::u16strin
+       fields_container->AddChildView(std::make_unique<views::Textfield>());
    password_field_->GetViewAccessibility().SetName(*password_label);
    password_field_->SetTextInputType(ui::TEXT_INPUT_TYPE_PASSWORD);
 -
@@ -527,7 +628,9 @@
 -  }
  }
  
-@@ -102,13 +127,28 @@ LoginView::~LoginView() {
+ LoginView::~LoginView() {
+@@ -101,20 +126,44 @@ LoginView::~LoginView() {
+   }
  }
  
 -std::u16string_view LoginView::GetUsername() const {
@@ -560,7 +663,7 @@
 +#endif
    return username_field_;
  }
-@@ -116,4 +156,13 @@ views::View* LoginView::GetInitiallyFocu
+ 
  void LoginView::OnAutofillDataAvailable(std::u16string_view username,
                                          std::u16string_view password) {
 +#if BUILDFLAG(IS_MAC)
@@ -574,7 +677,9 @@
 +#endif
    if (username_field_->GetText().empty()) {
      username_field_->SetText(username);
-@@ -128,5 +177,5 @@ void LoginView::OnLoginModelDestroying()
+     password_field_->SetText(password);
+@@ -127,6 +176,6 @@ void LoginView::OnLoginModelDestroying()
+ }
  
  BEGIN_METADATA(LoginView)
 -ADD_READONLY_PROPERTY_METADATA(std::u16string_view, Username)
@@ -584,13 +689,14 @@
  END_METADATA
 --- a/chrome/browser/ui/views/login_view.h
 +++ b/chrome/browser/ui/views/login_view.h
-@@ -10,4 +10,5 @@
+@@ -9,12 +9,18 @@
+ #include <string_view>
  
  #include "base/memory/raw_ptr.h"
 +#include "build/build_config.h"
  #include "chrome/browser/ui/login/login_handler.h"
  #include "components/password_manager/core/browser/http_auth_observer.h"
-@@ -15,5 +16,10 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
  #include "ui/views/view.h"
  
 +#if BUILDFLAG(IS_MAC)
@@ -601,7 +707,9 @@
 +class DialogDelegate;
  class Textfield;
  }
-@@ -35,5 +41,6 @@ class LoginView : public views::View,
+ 
+@@ -34,14 +40,15 @@ class LoginView : public views::View,
+   // before the LoginView object. |login_model_data| may be null.
    LoginView(const std::u16string& authority,
              const std::u16string& explanation,
 -            LoginHandler::LoginModelData* login_model_data);
@@ -609,7 +717,7 @@
 +            views::DialogDelegate* native_sheet = nullptr);
    LoginView(const LoginView&) = delete;
    LoginView& operator=(const LoginView&) = delete;
-@@ -41,6 +48,6 @@ class LoginView : public views::View,
+   ~LoginView() override;
  
    // Access the data in the username/password text fields.
 -  std::u16string_view GetUsername() const;
@@ -618,7 +726,9 @@
 +  std::u16string GetPassword() const;
  
    // password_manager::HttpAuthObserver:
-@@ -53,7 +60,12 @@ class LoginView : public views::View,
+   void OnAutofillDataAvailable(std::u16string_view username,
+@@ -52,9 +59,14 @@ class LoginView : public views::View,
+   views::View* GetInitiallyFocusedView();
  
   private:
 -  // Non-owning refs to the input text fields.
@@ -634,6 +744,7 @@
 +#endif
  
    // If not null, points to a model we need to notify of our own destruction
+   // so it doesn't try and access this when its too late.
 --- /dev/null
 +++ b/chrome/browser/ui/views/native_window_sheet_form_mac.h
 @@ -0,0 +1,53 @@

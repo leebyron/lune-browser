@@ -19,7 +19,7 @@
  #include "ui/color/color_id.h"
  #include "ui/color/color_provider.h"
  #include "ui/color/color_provider_manager.h"
-@@ -920,6 +923,59 @@
+@@ -920,6 +923,59 @@ gfx::ImageSkia NativeToolbarSymbolForIco
    return NativeToolbarSymbolForName(name.UTF8String, size, color);
  }
  
@@ -104,7 +104,7 @@
 +#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_NATIVE_UBLOCK_TOOLBAR_ICON_H_
 --- a/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
 +++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
-@@ -48,6 +48,60 @@
+@@ -50,6 +50,60 @@
  #include "ui/views/controls/menu/menu_runner.h"
  #include "ui/views/mouse_constants.h"
  
@@ -165,31 +165,29 @@
  class ToolbarActionView::ContextMenuObserver
      : public ExtensionContextMenuController::Observer {
   public:
-@@ -205,11 +259,22 @@
- void ToolbarActionView::UpdateState() {
-   content::WebContents* web_contents = delegate_->GetCurrentWebContents();
-   GetViewAccessibility().SetName(view_model_->GetAccessibleName(web_contents));
--  if (!sessions::SessionTabHelper::IdForTab(web_contents).is_valid()) {
+@@ -210,9 +264,19 @@ void ToolbarActionView::UpdateState() {
+   base::WeakPtr<content::WebContents> weak_contents =
+       web_contents ? web_contents->GetWeakPtr() : nullptr;
+   std::u16string accessible_name = view_model_->GetAccessibleName(web_contents);
+-  if (sessions::SessionTabHelper::IdForTab(web_contents).is_valid()) {
+-    ui::ImageModel icon =
+-        view_model_->GetIcon(web_contents, GetPreferredSize());
 +  const auto tab_id = sessions::SessionTabHelper::IdForTab(web_contents);
-+  if (!tab_id.is_valid()) {
-     return;
-   }
- 
--  ui::ImageModel icon = view_model_->GetIcon(web_contents, GetPreferredSize());
-+  ui::ImageModel icon;
++  if (tab_id.is_valid()) {
++    ui::ImageModel icon;
 +#if BUILDFLAG(IS_MAC)
-+  if (extensions::Manifest::IsUBlockComponent(view_model_->GetId())) {
-+    icon = GetUBlockToolbarIcon(weak_factory_.GetWeakPtr(), web_contents,
-+                                tab_id.id(), view_model_->GetId(),
-+                                GetPreferredSize());
-+  }
++    if (extensions::Manifest::IsUBlockComponent(view_model_->GetId())) {
++      icon = GetUBlockToolbarIcon(weak_factory_.GetWeakPtr(), web_contents,
++                                  tab_id.id(), view_model_->GetId(),
++                                  GetPreferredSize());
++    }
 +#endif
-+  if (icon.IsEmpty()) {
-+    icon = view_model_->GetIcon(web_contents, GetPreferredSize());
-+  }
-   if (!icon.IsEmpty()) {
-     SetImageModel(views::Button::STATE_NORMAL, icon);
-     SetImageModel(views::Button::STATE_DISABLED,
++    if (icon.IsEmpty()) {
++      icon = view_model_->GetIcon(web_contents, GetPreferredSize());
++    }
+     if (!icon.IsEmpty()) {
+       SetImageModel(views::Button::STATE_NORMAL, icon);
+       SetImageModel(views::Button::STATE_DISABLED,
 --- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
 +++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
 @@ -4,8 +4,6 @@
@@ -217,7 +215,7 @@
  #include "ui/gfx/paint_vector_icon.h"
  #include "ui/gfx/text_utils.h"
  #include "ui/views/animation/ink_drop.h"
-@@ -275,39 +275,46 @@
+@@ -275,39 +275,46 @@ void ToolbarButton::UpdateColorsAndInset
    SetLabelSideSpacing(highlight_radius / 2);
  }
  
@@ -295,7 +293,7 @@
 +#endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_TOOLBAR_FOREGROUND_COLOR_H_
 --- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
 +++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
-@@ -811,9 +811,9 @@
+@@ -839,9 +839,9 @@ void ExtensionsToolbarDesktop::WriteDrag
    CHECK(it != pinned_action_ids.cend(), base::NotFatalUntil::M162);
    ToolbarActionView* extension_view = GetViewForId(*it);
  
@@ -308,7 +306,7 @@
  
    // Fill in the remaining info.
    size_t index = it - pinned_action_ids.cbegin();
-@@ -1132,12 +1132,6 @@
+@@ -1195,12 +1195,6 @@ size_t ExtensionsToolbarDesktop::WidthTo
                    toolbar_view_model_->GetAllActionIds().size());
  }
  
@@ -321,7 +319,7 @@
  void ExtensionsToolbarDesktop::SetExtensionIconVisibility(
      ToolbarActionsModel::ActionId id,
      bool visible) {
-@@ -1155,9 +1149,11 @@
+@@ -1218,9 +1212,11 @@ void ExtensionsToolbarDesktop::SetExtens
      return;
    }
  
@@ -338,7 +336,7 @@
  void ExtensionsToolbarDesktop::UpdateContainerVisibility() {
 --- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
 +++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
-@@ -296,8 +296,6 @@
+@@ -296,8 +296,6 @@ class ExtensionsToolbarDesktop : public
    // Utility function for going from width to icon counts.
    size_t WidthToIconCount(int x_offset);
  
