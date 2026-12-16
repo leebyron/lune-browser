@@ -1,0 +1,239 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -93,6 +93,7 @@
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/helium/frame_corner_radius.h"
+ #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
++#include "chrome/browser/ui/views/frame/native_proximity_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h"
+ #include "chrome/browser/ui/views/helium/sidebar_button_feedback.h"
+@@ -1311,6 +1312,175 @@ void StyleNativeNoticeGlass(NSView* surf
+ }
+ 
+ }  // namespace helium
++
++namespace {
++
++// Window-local Views events handle the interior. AppKit splits exterior
++// movement between other applications and this application's other windows.
++class NativeProximityMonitor {
++ public:
++  explicit NativeProximityMonitor(BrowserView* view)
++      : view_(view->GetAsWeakPtr()),
++        window_(view->GetWidget()->GetNativeWindow().GetNativeNSWindow()) {
++    auto weak = weak_factory_.GetWeakPtr();
++    global_ = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
++        handler:^(NSEvent*) {
++          if (weak) {
++            weak->Moved();
++          }
++        }];
++    local_ = [NSEvent addLocalMonitorForEventsMatchingMask:
++                          NSEventMaskMouseMoved | NSEventMaskLeftMouseUp
++        handler:^NSEvent*(NSEvent* event) {
++          if (weak) {
++            if (event.type == NSEventTypeLeftMouseUp) {
++              weak->Invalidate();
++            } else if (event.window == weak->window_) {
++              weak->zone_ = 0;
++            } else {
++              weak->Moved();
++            }
++          }
++          return event;
++        }];
++    for (NSNotificationName name in @[
++           NSWindowDidMoveNotification, NSWindowDidResizeNotification,
++           NSWindowDidChangeScreenNotification, NSWindowDidEndLiveResizeNotification,
++           NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification
++         ]) {
++      [observers_ addObject:[NSNotificationCenter.defaultCenter
++          addObserverForName:name object:window_ queue:nil
++          usingBlock:^(NSNotification*) {
++            if (weak) {
++              weak->Invalidate();
++            }
++          }]];
++    }
++    Invalidate();
++  }
++
++  ~NativeProximityMonitor() {
++    weak_factory_.InvalidateWeakPtrs();
++    if (global_) {
++      [NSEvent removeMonitor:global_];
++    }
++    if (local_) {
++      [NSEvent removeMonitor:local_];
++    }
++    for (id token in observers_) {
++      [NSNotificationCenter.defaultCenter removeObserver:token];
++    }
++  }
++
++  bool installed() const { return global_ && local_ && window_; }
++
++ private:
++  void Invalidate() {
++    bounds_dirty_ = true;
++    Schedule();
++  }
++
++  void Moved() {
++    if (bounds_dirty_) {
++      return;
++    }
++    const NSPoint p = NSEvent.mouseLocation;
++    const CGFloat x = p.x - NSMinX(bounds_);
++    const CGFloat y = NSMaxY(bounds_) - p.y;
++    const CGFloat w = NSWidth(bounds_);
++    const CGFloat h = NSHeight(bounds_);
++    constexpr int side = helium::kNativeSideChromeRevealDistance;
++    constexpr int top = helium::kNativeTopChromeRevealDistance;
++    // Only classify potential entries here. The production hit tests still
++    // decide eligibility, retention, display, alignment and fullscreen rules.
++    int zone = 0;
++    if (x >= -side && x <= w + side && y >= -top && y <= h + top) {
++      zone = (x < side ? 1 : 0) | (x >= w - side ? 2 : 0);
++      bool in_top = y < 4;
++      if (view_ && view_->IsFullscreen() &&
++          y <= helium::kNativeFullscreenMenuBarMaxHeight + top) {
++        auto* frame = view_->browser_widget()->GetFrameView();
++        in_top = frame && helium::IsPointerInNativeRevealRail(
++                              view_.get(), true, frame->GetFloatingChromeTopOffset());
++      }
++      if (in_top) {
++        zone |= 4;
++        if (helium::IsInNativeSidebarTopHoverColumn(static_cast<int>(x), static_cast<int>(w), false)) {
++          zone |= 8;
++        }
++        if (helium::IsInNativeSidebarTopHoverColumn(static_cast<int>(x), static_cast<int>(w), true)) {
++          zone |= 16;
++        }
++      }
++    }
++    if (zone != zone_) {
++      zone_ = zone;
++      Schedule();
++    }
++  }
++
++  void Schedule() {
++    if (!pending_) {
++      pending_ = true;
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&NativeProximityMonitor::Refresh,
++                                    weak_factory_.GetWeakPtr()));
++    }
++  }
++
++  void Refresh() {
++    pending_ = false;
++    if (!view_ || !view_->GetWidget() || view_->GetWidget()->IsClosed() ||
++        !view_->GetWidget()->IsActive()) {
++      return;
++    }
++    if (bounds_dirty_) {
++      NSWindow* window = window_;
++      NSView* content = window.contentView;
++      bounds_ = view_->IsFullscreen() ? window.screen.frame :
++          [window convertRectToScreen:[content convertRect:content.bounds toView:nil]];
++      bounds_dirty_ = false;
++      zone_ = 0;
++    }
++    view_->UpdateZenModeRevealFromCursor();
++  }
++
++  base::WeakPtr<BrowserView> view_;
++  NSWindow* __weak window_;
++  id __strong global_ = nil;
++  id __strong local_ = nil;
++  NSMutableArray* __strong observers_ = [NSMutableArray array];
++  NSRect bounds_ = NSZeroRect;
++  int zone_ = 0;
++  bool pending_ = false;
++  bool bounds_dirty_ = true;
++  base::WeakPtrFactory<NativeProximityMonitor> weak_factory_{this};
++};
++
++}  // namespace
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(NativeProximityMonitor*)
++
++namespace helium {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(NativeProximityMonitor, kNativeProximityMonitor)
++
++bool SetNativeProximityMonitoring(BrowserView* view, bool enabled) {
++  if (!enabled) {
++    view->ClearProperty(kNativeProximityMonitor);
++    return false;
++  }
++  if (!view->GetProperty(kNativeProximityMonitor)) {
++    auto monitor = std::make_unique<NativeProximityMonitor>(view);
++    if (!monitor->installed()) {
++      return false;
++    }
++    view->SetProperty(kNativeProximityMonitor, std::move(monitor));
++  }
++  return true;
++}
++
++}  // namespace helium
+ 
+ namespace {
+ constexpr CGFloat kToolbarHoverDiameter = 30;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -90,6 +90,7 @@
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_platform_mac.h"
++#include "chrome/browser/ui/views/frame/native_proximity_mac.h"
+ #endif
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_service_factory.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -2283,16 +2284,20 @@ void BrowserView::UpdateZenModeState() {
+ void BrowserView::UpdateZenModeEventMonitor() {
+   if (!GetWidget() || GetWidget()->IsClosed() || !IsZenModeEnabled()) {
+     zen_mode_event_monitor_.reset();
++#if BUILDFLAG(IS_MAC)
++    helium::SetNativeProximityMonitoring(this, false);
++#endif
+     zen_native_cursor_timer_.Stop();
+     return;
+   }
+ 
+   bool poll_cursor = IsFullscreen();
+ #if BUILDFLAG(IS_MAC)
+-  // Mouse events stop outside the window. Poll the active native window so
+-  // proximity can reveal hidden chrome before the pointer enters its bounds.
+-  poll_cursor |= GetFrameView() && GetFrameView()->HasFloatingAddressBar();
+-  poll_cursor &= GetWidget()->IsActive();
++  const bool active = GetWidget()->IsActive() &&
++                      (poll_cursor || (GetFrameView() &&
++                                       GetFrameView()->HasFloatingAddressBar()));
++  const bool monitoring = helium::SetNativeProximityMonitoring(this, active);
++  poll_cursor = active && !monitoring;
+ #endif
+   if (poll_cursor && !zen_native_cursor_timer_.IsRunning()) {
+     zen_native_cursor_timer_.Start(
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/native_proximity_mac.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_NATIVE_PROXIMITY_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_NATIVE_PROXIMITY_MAC_H_
++
++class BrowserView;
++
++namespace helium {
++// Returns false if AppKit could not install exterior mouse monitoring.
++bool SetNativeProximityMonitoring(BrowserView* view, bool enabled);
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_NATIVE_PROXIMITY_MAC_H_
