@@ -4,6 +4,12 @@ Issue [#20](https://github.com/leebyron/lune-browser/issues/20). The owner accep
 
 ## Lifecycle and ordering
 
+During a [regular tab close](../builds/2026-12-15-closing-sidebar-tabs.md),
+keep surviving rows in model order while the departing row fades. When
+there are no Older rows and moving one extra tab past the header restores
+the exact live order, move it once. Retain full reconciliation for groups,
+date headings and other changes.
+
 Older Tabs remain live WebContents in their original browser window. A browser-owned controller maintains a trailing tab-model segment, so extension indices, keyboard cycling, selection, close buttons and Command-T switching continue to refer to the actual tabs. This feature does not itself discard pages or save memory.
 
 | Action | Regular age baseline | Older close clock | Placement |
