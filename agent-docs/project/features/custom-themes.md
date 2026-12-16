@@ -16,4 +16,6 @@ The picker sends hue and saturation to ThemeService as an opaque sRGB seed encod
 
 The Custom Chroma variant scales the existing Tonal Spot primary, secondary, tertiary, neutral, and neutral-variant chromas by 1.5 times the seed saturation. The tertiary hue rotation, HCT gamut handling, Light and Dark tone selections, and semantic role assignments come from Chromium. The center produces neutral families. The existing error palette, native glass, and semantic browser role mappings still apply.
 
+Standard and segmented button borders use the same neutral outline as dropdowns. Shared dividers use 6% black in Light and 10% white in Dark so the surface color shows through, including in Custom and grayscale themes. [Settings and Customize validation](../builds/2026-12-15-neutral-theme-edges.md)
+
 [Feature request and research](https://github.com/leebyron/lune-browser/issues/56)

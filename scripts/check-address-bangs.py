@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production address-bar scope layout and key handling with AppKit.
+"""Exercise production address-bar scope layout, result icons and key handling with AppKit.
 
 Engine/browser doubles isolate scope transitions. Real catalogue ranking is
 covered by check-command-bangs.py; word movement by check-native-word-navigation.py.
@@ -28,7 +28,7 @@ def method(signature):
     # This fixture has no Views tab strip.
     if signature.startswith('- (BOOL)control:'):
         body = body[:body.index('    // Closing the native editor')] + body[body.index('    [self.window makeFirstResponder:nil]'):]
-    return body
+    return body.replace('HeliumFloatingAddressBar*', 'Address*')
 
 
 pill = (args.source / 'chrome/browser/ui/helium/native_result_row_mac.mm').read_text()
@@ -63,10 +63,42 @@ std::u16string UTF8ToUTF16(const std::string& s) { return {s.begin(), s.end()}; 
 constexpr int IDS_ACCNAME_LOCATION = 1;
 namespace l10n_util { std::u16string GetStringUTF16(int) { return u"Address"; } }
 struct Profile {};
+struct GURL { bool is_valid() const { return true; } };
+namespace gfx {
+struct Image {
+  NSImage* image = nil;
+  bool IsEmpty() const { return image == nil; }
+  NSImage* AsNSImage() const { return image; }
+};
+}
+namespace base {
+template <class T> T BindOnce(T block) { return block; }
+}
+namespace search {
+bool IsWebUINewTabPageOrigin(const GURL&) { return false; }
+bool IsNTPURL(const GURL&) { return false; }
+bool IsSplitViewNewTabPage(const GURL&) { return false; }
+}
+struct FaviconCache {
+  using Callback = void (^)(const gfx::Image&);
+  Callback pending;
+  gfx::Image GetFaviconForPageUrl(const GURL&, Callback callback) {
+    pending = callback;
+    return {};
+  }
+  gfx::Image GetFaviconForIconUrl(const GURL&, Callback callback, bool) {
+    return GetFaviconForPageUrl({}, callback);
+  }
+};
 struct BrowserView {
   BrowserView* browser() { return this; }
   Profile profile;
   int focused = 0;
+  struct { bool valid = true; gfx::Image image; } favicon;
+  BrowserView& GetController() { return *this; }
+  BrowserView* GetVisibleEntry() { return this; }
+  auto& GetFavicon() { return favicon; }
+  GURL GetVirtualURL() { return {}; }
   Profile* GetProfile() { return &profile; }
   BrowserView* GetActiveWebContents() { return this; }
   void Focus() { ++focused; }
@@ -116,15 +148,19 @@ struct AutocompleteController {
 struct AutocompleteMatch {
   int type = 0;
   std::u16string fill_into_edit, contents;
+  GURL destination_url;
   static bool IsSearchType(int type) { return type == 1; }
 };
-struct Bang { std::string site_keyword; };
+struct Bang { std::string site_keyword; GURL icon_url; };
 struct HeliumAddressResult {
   std::optional<Bang> bang;
   AutocompleteMatch match;
 };
 @interface HeliumNativeResultRow : NSButton
 @property BOOL selected;
+@property(strong) NSImage* resultImage;
+@end
+@implementation HeliumNativeResultRow
 @end
 @interface HeliumNativeScopePill : NSBox
 @property(nonatomic, readonly) NSTextField* label;
@@ -140,6 +176,11 @@ struct HeliumAddressResult {
   std::string _scopeKeyword;
   BOOL _scopeWasTyped;
   NSInteger _selected;
+  std::optional<GURL> _initialAddress;
+  std::unique_ptr<FaviconCache> _resultIcons;
+  NSImageView* _focusedIcon;
+  NSImage *_tabPageSymbol, *_defaultPageSymbol, *_searchSymbol;
+  NSPanel* _tabPanel;
   BOOL _selectionIsExplicit;
   std::vector<HeliumAddressResult> _results;
   std::unique_ptr<AutocompleteController> _autocomplete;
@@ -155,12 +196,14 @@ struct HeliumAddressResult {
 - (void)updateSuggestions;
 @end
 @implementation Address
+- (BOOL)isEditing { return YES; }
 - (void)acceptAddress { ++_accepted; }
 - (void)finishEditing { ++_finished; }
 - (void)updateSuggestions { ++_updates; }
 ''' + '\n'.join(method(s) for s in [
     '- (void)layoutScope {', '- (void)enterBang:',
     '- (void)leaveBangRestoringTrigger:', '- (void)controlTextDidChange:',
+    '- (void)updateLeadingIcon {', '- (void)loadIconForRow:',
     '- (void)startAddressQuery {', '- (void)previewAddressResult:',
     '- (BOOL)control:(NSControl*)control']) + r'''
 @end
@@ -269,6 +312,51 @@ int main() {
   check(@"an example", 10, 0);
   assert(key(@selector(moveUp:)));
   check(@"ex", 2, 0);
+  owner.resultsAbove = NO;
+  owner->_initialAddress.emplace();
+  owner->_focusedIcon = [NSImageView new];
+  owner->_searchSymbol = [NSImage new];
+  owner->_defaultPageSymbol = [NSImage new];
+  browser.favicon.image.image = [NSImage new];
+  owner->_resultIcons = std::make_unique<FaviconCache>();
+  owner->_suggestions = @[[HeliumNativeResultRow new], [HeliumNativeResultRow new],
+                          [HeliumNativeResultRow new]];
+  for (NSInteger i = 0; i < 3; ++i) {
+    owner->_suggestions[i].tag = i;
+    [owner addSubview:owner->_suggestions[i]];
+  }
+  [owner startAddressQuery];
+  [owner->_address selectText:nil];
+  [owner updateLeadingIcon];
+  ++starts;
+  assert(owner->_selected == -1 && !key(@selector(insertTab:)));
+  assert(owner->_focusedIcon.image == browser.favicon.image.image);
+  assert(key(@selector(moveDown:)) && owner->_selected == 0);
+  assert(owner->_focusedIcon.image == owner->_searchSymbol);
+  auto row = owner->_suggestions[1];
+  [owner loadIconForRow:row result:owner->_results[1]];
+  assert(key(@selector(moveDown:)) && owner->_selected == 1);
+  assert(owner->_focusedIcon.image == owner->_defaultPageSymbol);
+  assert(key(@selector(moveUp:)));
+  NSImage* icon = [NSImage new];
+  owner->_resultIcons->pending({icon});
+  assert(owner->_focusedIcon.image == owner->_searchSymbol);
+  assert(key(@selector(moveDown:)));
+  assert(owner->_focusedIcon.image == icon);
+  [owner updateLeadingIcon];
+  assert(owner->_focusedIcon.image == icon);
+  assert(key(@selector(moveUp:)) && key(@selector(moveUp:)));
+  assert(owner->_selected == -1);
+  check(@"ex", 0, 2);
+  assert(owner->_focusedIcon.image == browser.favicon.image.image);
+  assert(key(@selector(moveUp:)) && owner->_selected == 2);
+  assert(key(@selector(moveDown:)) && owner->_selected == -1);
+  owner.resultsAbove = YES;
+  assert(key(@selector(moveUp:)) && owner->_selected == 0);
+  assert(key(@selector(moveDown:)) && owner->_selected == -1);
+  [owner controlTextDidChange:nil];
+  assert(!owner->_initialAddress && owner->_selected == 0);
+  puts("PASS: initial address, favicon fallback, late result, selection, restoration, reversed arrows");
   puts("PASS: production native scope entry, retained Unicode terms, provider pill, placeholder, narrow layout, typed/completed Backspace and caret, selection deletion, Escape, stale provider, Tab and Enter dispatch, exact-Space scope, scoped provider cancellation and zero suggestion starts, unknown-trigger fallback");
  }
 }

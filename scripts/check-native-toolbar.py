@@ -22,7 +22,8 @@ start = header.index('enum class NativeGlassColorRole')
 enum = header[start:header.index('};', start) + 2]
 start = source.index('\n    switch (role) {')
 end = source.index('    NSColor* color =', start)
-selector = 'NSColor* SelectColor(NativeGlassColorRole role) {\nNSColor* semantic=NSColor.labelColor;\n' + source[start:end] + 'return semantic;\n}\n'
+color_switch = source[start:end].replace('views::FooterPopupDirection(view->GetWidget())', 'footer')
+selector = 'NSColor* SelectColor(NativeGlassColorRole role, bool footer=false) {\nNSColor* semantic=NSColor.labelColor;\n' + color_switch + 'return semantic;\n}\n'
 start = source.rindex('namespace {', 0, source.index('constexpr int kNativeDownloadToolbarSymbolPointSize'))
 end = source.index('\ngfx::ImageSkia NativeUBlockToolbarIcon(', start)
 artwork_size = header.index('inline constexpr int kNativeToolbarArtworkSize')
@@ -83,6 +84,7 @@ namespace toolbar_button = helium::toolbar_button;
 namespace helium {
 bool IsNativeToolbarWindowActive(NSWindow*) { return true; }
 }
+void DrawSidebarToolbarHighlight(NSWindow*, NSRect, BOOL) {}
 @interface HeliumToolbarWindowActivation : NSObject
 @end
 @implementation HeliumToolbarWindowActivation
@@ -375,6 +377,20 @@ int main() {
       button.cell.highlighted = NO;
     }];
   }
+  [sidebar addSubview:button];
+  for (NSAppearanceName name in @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]) {
+    button.appearance = [NSAppearance appearanceNamed:name];
+    [button.appearance performAsCurrentDrawingAppearance:^{
+      [button setHovered:YES];
+      wait(.13);
+      assert(sameColor(draw(), SelectColor(NativeGlassColorRole::kToolbarHover,true)));
+      assert(sameColor([toolbar_button::SidebarIconTint(YES,0)
+          colorUsingColorSpace:NSColorSpace.sRGBColorSpace],
+          SelectColor(NativeGlassColorRole::kToolbarPressed,true)));
+    }];
+  }
+  [button removeFromSuperview];
+  puts("PASS: sidebar header and footer share hover and pressed symbol colors");
   puts("PASS: native header hover fades, reversal, and semantic pressed/disabled colors");
   assert([NSImage imageWithSystemSymbolName:@"slider.horizontal.below.rectangle"
       accessibilityDescription:nil]);

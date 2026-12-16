@@ -16,16 +16,28 @@ args = parser.parse_args()
 path = args.source/"chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
 source = path.read_text()
 start = source.index("void VerticalTabStripRegionView::SetFloatingStyleForLayout(")
-end = source.index("  UpdateResizeAreaVisibility();", start)
+end = source.index("  resize_area_->SetVisible(", start)
 production = source[start:end] + "}\n"
+paint = path.with_name("custom_corners.cc").read_text()
+start = paint.index("if (std::holds_alternative<NativeSidebarTheme>(color_choice.color)) {")
+start = paint.index("\n", start)
+end = paint.index("color = helium::NativePinnedSidebarBackgroundColor", start)
+opacity = paint[start:end]
 
 prefix = r'''
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <variant>
 #define BUILDFLAG(x) 1
 constexpr int kColorToolbar = 1;
+namespace prefs { constexpr int kPinnedSidebarOpacity = 2; }
 
 struct BrowserView {
+  double saved_opacity = 70;
+  BrowserView* GetProfile() { return this; }
+  BrowserView* GetPrefs() { return this; }
+  double GetDouble(int) const { return saved_opacity; }
   bool fullscreen = false;
   bool pinned = true;
   bool content_fullscreen = false;
@@ -64,6 +76,12 @@ struct VerticalTabStripRegionView {
   BrowserView browser;
   CustomCornersBackground backing;
   BrowserView* browser_view() { return &browser; }
+  float FillOpacity() {
+    auto browser_view = [this]() -> BrowserView& { return browser; };
+    struct { float opacity = 1; } color_choice;
+''' + opacity + r'''
+    return color_choice.opacity;
+  }
   CustomCornersBackground* background() { return &backing; }
   void SetFloatingStyleForLayout(FloatingStyle style, int corner_radius,
                                  bool below_toolbar);
@@ -105,6 +123,19 @@ int main() {
   case_for("materials eligible again", Style::kNone, true, true);
   sidebar.browser.fullscreen = false;
   case_for("exit fullscreen without changed geometry", Style::kNone, true, true);
+  for (double saved : {0.0, 43.7, 70.0, 100.0}) {
+    sidebar.browser.saved_opacity = saved;
+    for (bool full : {false, true, false}) {
+      sidebar.browser.fullscreen = full;
+      ++checks;
+      const float fill = sidebar.FillOpacity();
+      if (std::abs(fill - (full ? 1.0 : saved / 100)) > 0.00001 ||
+          sidebar.browser.saved_opacity != saved) {
+        ++failed;
+        std::printf("Failed fullscreen=%d saved=%g fill=%g\n", full, saved, fill);
+      }
+    }
+  }
   if (!failed) std::printf("PASS: %u pinned sidebar parity policy cases\n", checks);
   return failed != 0;
 }

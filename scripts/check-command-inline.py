@@ -18,7 +18,7 @@ fixture = r'''
 #include <string>
 struct HeliumCommandBarItem {
   enum class Type { kSearch, kUrl, kSiteSearch, kSearchSuggestion, kBang,
-                    kCommand, kTab, kHistory };
+                    kCommand, kTab, kHistory, kBookmark, kNavigationSuggestion };
   Type type;
   NSString* title;
   NSString* url_spec = @"";
@@ -45,6 +45,7 @@ int main() {
       styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
   Pane* pane = [Pane new];
   pane.input = [[HeliumNativeTextField alloc] initWithFrame:window.contentView.bounds];
+  pane.input.font = [NSFont systemFontOfSize:18];
   pane.input.delegate = pane;
   [window.contentView addSubview:pane.input];
   [window makeFirstResponder:pane.input];
@@ -61,6 +62,16 @@ int main() {
     assert([editor.string isEqualToString:text]);
     assert(NSEqualRanges(editor.selectedRange, NSMakeRange(start, length)));
   };
+  // Cmd-T, Down before typing. There is no existing text to inherit a font from.
+  pane.input.completionQuery = @"";
+  [pane updateCompletion:&tab navigating:YES];
+  check(@"https://www.example.org/path", tab.url_spec.length, 0);
+  assert(changes == 0);
+  NSFont* previewFont = [editor.textStorage attribute:NSFontAttributeName
+                                              atIndex:0 effectiveRange:nil];
+  assert([previewFont isEqual:pane.input.font]);
+  [pane updateCompletion:&search navigating:YES];
+  check(@"", 0, 0);
   [editor insertText:@"Ex" replacementRange:editor.selectedRange];
   [pane updateCompletion:&tab navigating:NO];
   check(@"Example.org/path", 2, 14);
@@ -86,20 +97,25 @@ int main() {
   [editor insertText:@"s" replacementRange:editor.selectedRange];
   assert([query isEqualToString:@"Extras"]);
   [editor selectAll:nil];
-  [editor insertText:@"amp" replacementRange:editor.selectedRange];
+  [editor insertText:@"zebra" replacementRange:editor.selectedRange];
+  tab.title = @"Zebra crossing";
   [pane updateCompletion:&tab navigating:NO];
-  check(@"amp", 3, 0);
+  check(@"zebra", 5, 0);
   int edits = changes;
-  [pane updateCompletion:&tab navigating:YES];
-  check(@"Example", 7, 0);
+  for (auto type : {Type::kTab, Type::kHistory, Type::kBookmark,
+                    Type::kNavigationSuggestion, Type::kUrl}) {
+    HeliumCommandBarItem destination{type, tab.title, tab.url_spec};
+    [pane updateCompletion:&destination navigating:YES];
+    check(tab.url_spec, tab.url_spec.length, 0);
+  }
   [pane updateCompletion:&suggestion navigating:YES];
   check(@"extra time", 10, 0);
   [pane updateCompletion:&search navigating:YES];
-  check(@"amp", 3, 0);
-  assert(changes == edits && [pane.input.completionQuery isEqualToString:@"amp"]);
+  check(@"zebra", 5, 0);
+  assert(changes == edits && [pane.input.completionQuery isEqualToString:@"zebra"]);
   [pane updateCompletion:&tab navigating:YES];
   [editor insertText:@"s" replacementRange:editor.selectedRange];
-  assert([query isEqualToString:@"Examples"]);
+  assert([query isEqualToString:@"https://www.example.org/paths"]);
   [editor selectAll:nil];
   [editor insertText:@"Ex" replacementRange:editor.selectedRange];
   [pane.input previewResult:@"another site" navigating:YES];

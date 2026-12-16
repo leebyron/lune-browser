@@ -63,15 +63,63 @@ reduced-motion handling, and webpage fullscreen continues to hide the sidebar.
 
 [Paired build and native checks](../builds/2026-12-02-native-sidebar-pin-animation.json)
 
-## Pinned sidebar backing
+## Sidebar backing
 
 [Issue #65](https://github.com/leebyron/lune-browser/issues/65) showed two flat
 grays in the pinned sidebar while the adjacent page pixel stayed white.
 Using an opaque fill first stabilized app fullscreen, then exposed a difference
 between windowed and fullscreen shades.
 
-Paint the same opaque backing for the pinned sidebar in a window and in macOS
-app fullscreen. The Native palette uses `#EDEDED` in Light and `#252525` in
+Settings → Appearance and Customize Lune share the **Sidebar opacity**
+slider. The profile preference
+`helium.browser.pinned_sidebar_opacity` runs from 0 to 100 and defaults to 70.
+Both sliders omit endpoint labels and row backgrounds. Pointer input within
+five CSS pixels of the 70% default snaps to that value, regardless of
+track width. Dragging supports tenths of a percentage point. Keep that
+precision when syncing and saving. Arrow keys move to the next whole
+percent in the requested direction. From 65.4%, Left selects 65% and
+Right selects 66%.
+Customize Lune uses the current theme primary color for the thumb and
+active track, with translucent versions for the rest of the track and ripple.
+The shared slider and theme hue handles omit drop shadows. Keep keyboard
+focus indicators visible.
+Apply the same theme fill and opacity above the detached sidebar’s
+page-sampling glass. Keep controls and reveal animation independent
+of the fill.
+Use a dedicated behind-window HUD material under the pinned strip. Keep
+the neutral and toolbar overlays on the adjacent frame material. Recalculate
+the split from the sidebar edge when resizing or switching sides, and let the
+frame cover the window again when the sidebar detaches.
+
+Tint Lune’s pinned glass with the current toolbar hue and saturation so
+Light keeps its green and Dark keeps its blue as the fill changes. Custom
+themes retain the shared glass accent. Leave the Native palette neutral.
+At 0%, the tinted glass shows through without any solid fill. At 100%,
+the solid backing completely covers the material. Repaint while dragging
+without fading controls or changing layout.
+
+In macOS app fullscreen, always paint the pinned sidebar with the solid
+theme backing so the darker fullscreen backdrop cannot change its shade.
+Keep the profile preference intact. Leaving fullscreen restores the current
+slider value. The detached sidebar continues to use the slider over the page.
+
+Resolve pinned and detached hover and selection from the owning theme’s hover and active
+tab colors for the current window activation. Amplify the color difference
+from the sidebar base before blending so the glass retains the palette hue.
+Set the mean overlay channel to 136 in Light and 164 in Dark. Use a stronger
+overlay for selection than hover. Keep the hover animation and
+half-strength resting fill for grid tabs. In sidebar toolbar mode the
+flat header, footer and New Tab use the tab hover color. On mouse-down,
+increase its alpha from 38 to 52 out of 255. Keep the background, icon,
+label, hit area and menu anchor at their resting sizes and positions. Show feedback
+while a navigation button waits for long-press recognition.
+Keep enabled toolbar symbols translucent black in Light and
+translucent white in Dark. Start at the system secondary label opacity,
+increasing to 72% on hover and 85% on press without reducing higher
+system contrast. Preserve forced-color and high-contrast overrides. Run
+`scripts/check-native-sidebar-theme.py SOURCE --arch arm64` for the color policy.
+
+At full opacity, the Native palette uses `#EDEDED` in Light and `#252525` in
 Dark, based on blank sidebar samples from Finder and Preview on macOS 27.2.1.
 Browser-defined palettes use the native frame's tint strength over a fixed
 neutral base. Resolve the color from the owning browser's appearance at paint
@@ -82,6 +130,7 @@ sidebar.
 Run `python3 scripts/check-pinned-fullscreen-sidebar-backing.py SOURCE --arch arm64`
 or `--arch x86_64` for the focused paint-policy fixture.
 
+[Slider checks and backdrop measurements](../builds/2026-12-15-pinned-sidebar-opacity.md) ·
 [Paired build and native color checks](../builds/2026-12-08-pinned-sidebar-color-parity.json) ·
 [Initial fullscreen investigation](../builds/2026-12-07-pinned-fullscreen-sidebar-backing.json)
 

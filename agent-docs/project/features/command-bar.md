@@ -42,10 +42,16 @@ the whole result appears with the caret at the end. Moving back to the
 typed search restores the original query. Pointer hover in ⌘T can suggest
 a suffix but never replaces the whole query.
 
-⌘T prefers matching URLs, allowing an omitted HTTP(S) scheme and www.,
-then matching titles. Search suggestions use their query, bangs their
-trigger, and commands their title. ⌘L uses Chromium's editable match text
-so a page title match previews the destination address.
+Preview text uses the editor's typing attributes. In particular, pressing
+Down immediately after ⌘T shows the URL in the same 18 pt system font as
+typed text. `scripts/check-command-inline.py` checks the font, full URL,
+caret position and unchanged query before the first keystroke.
+
+⌘T can find a page by title, but the editable text for a destination is
+its URL. This includes Switch to Tab, history, bookmarks and navigation
+suggestions. Prefix matching allows an omitted HTTP(S) scheme and www.
+Search suggestions use their query, bangs their trigger, and commands
+their title. ⌘L uses Chromium's editable match text.
 
 Only edits change the query sent to providers. Typing replaces the suffix,
 Backspace removes it, and Right accepts it for editing. Enter keeps the
@@ -53,7 +59,13 @@ highlighted row's action, including switching to an existing tab. Result
 refreshes respect manual selections, moved carets and marked text. Tab Search
 keeps its own editing behavior.
 
-The accepted December 15 preview exercised “ze” and “cross” against
+In the arm64 destination URL preview, typing `verd` matched the Verdant
+tab by title alone. Down showed its full loopback URL ending in `/green`,
+Up restored `verd`, and typing after Down appended to the URL. Enter on
+the unedited preview switched tabs. The inline, address and focus fixtures
+passed on arm64 and x86_64 under Rosetta.
+
+The original December 15 preview exercised “ze” and “cross” against
 “Zebra crossing” in ⌘T. Up restored the query, typing replaced the suffix
 or appended after the title, and Enter switched tabs. In ⌘L “local”
 selected the suffix of a loopback history URL and “cross” showed the full

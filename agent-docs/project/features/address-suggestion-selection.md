@@ -4,6 +4,33 @@ Issue: [#12](https://github.com/leebyron/lune-browser/issues/12).
 
 ## Behavior
 
+### Address and result favicon preview
+
+Opening ⌘L or clicking the idle bar selects the full address and leaves
+every result unhighlighted. Enter revisits the original URL, even if a
+provider suggests a different destination. An empty New Tab stays empty.
+Before the first edit, the address participates in arrow navigation.
+Returning to it restores the text selection and the page icon. Typing
+resumes ordinary autocomplete ranking and selection.
+
+The leading icon follows the highlighted row. Destination rows and the
+editor share the site's locally cached favicon, with a globe as fallback.
+Search rows use the magnifying glass. A bang can supply a cached provider
+icon. A late icon belongs to the row that requested it, so moving to a
+different row or starting another query cannot put it on the wrong result.
+
+The arm64 preview used macOS input `36cfbc150e46` plus
+`helium/ui/address-result-icon.patch` (patch SHA-256
+`9d35ee3bbba5cdbdf78e10c1087625c2080b69ecd03e14c069afca59897ff8ee`).
+Native testing verified the initial selection, Down and Up restoring the
+address, Enter requesting the same URL with both query parameters, and
+switching between a search icon and another page's favicon. Address bangs,
+inline completion, address suggestions and focus fixtures passed on arm64
+and x86_64 under Rosetta. The supplemental GN frame check reported six
+existing include errors on both the base and preview.
+
+### Shared editing behavior
+
 The [shared inline completion behavior](command-bar.md#inline-completion)
 keeps the original query while Up and Down preview editable result text.
 The selected range covers the suffix for a prefix match. Other matches
