@@ -1,0 +1,1124 @@
+--- a/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.html.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.html.ts
+@@ -53,6 +53,23 @@ export function getHtml(this: ToolbarEle
+ <if expr="not is_macosx">
+   <hr class="sp-hr">
+ </if>
++<if expr="is_macosx">
++  ${this.extensions_.length ? html`
++    <hr class="sp-hr">
++    <div id="extensionActions">
++      ${this.extensions_.map(item => html`
++        <div class="toggle-container choose-icons-row-container choose-icons-row sp-inset-settings-row"
++            @click="${this.getExtensionToggleHandler_(item)}">
++          <img class="toggle-icon" src="${item.iconUrl}" aria-hidden="true">
++          <div class="toggle-title">${item.name}</div>
++          <cr-toggle ?checked="${item.pinned}" ?disabled="${item.managed}"
++              aria-label="${item.name}" @click="${this.stopToggleClick_}"
++              @change="${this.getExtensionToggleHandler_(item)}"></cr-toggle>
++        </div>
++      `)}
++    </div>
++  ` : ''}
++</if>
+   <cr-button id="resetToDefaultButton" class="sp-centered-button sp-settings-button"
+       @click="${this.onResetToDefaultClick_}"
+       ?disabled="${this.resetToDefaultDisabled_}">
+--- a/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/customize_toolbar/toolbar.ts
+@@ -17,7 +17,7 @@ import {WebUiListenerMixinLit} from 'chr
+ import {assert} from 'chrome://resources/js/assert.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
+-import type {Action, BrowserProxy} from '../customize_toolbar.mojom-webui.js';
++import type {Action, BrowserProxy, ExtensionItem} from '../customize_toolbar.mojom-webui.js';
+ import {browserProxyFactory} from '../customize_toolbar.mojom-webui.js';
+ // <if expr="is_macosx">
+ import {ActionId} from '../customize_toolbar.mojom-webui.js';
+@@ -88,6 +88,7 @@ export class ToolbarElement extends Tool
+   static override get properties() {
+     return {
+       actions_: {type: Array},
++      extensions_: {type: Array},
+       // <if expr="not is_macosx">
+       categories_: {type: Array},
+       // </if>
+@@ -98,6 +99,19 @@ export class ToolbarElement extends Tool
+   private apiProxy_: BrowserProxy = browserProxyFactory.getInstance();
+   private listenerIds_: number[] = [];
+ 
++  protected accessor extensions_: ExtensionItem[] = [];
++  protected getExtensionToggleHandler_(item: ExtensionItem) {
++    return () => {
++      if (!item.managed) {
++        this.apiProxy_.handler.pinExtension(item.id, !item.pinned);
++      }
++    };
++  }
++
++  protected stopToggleClick_(event: Event) {
++    event.stopPropagation();
++  }
++
+   private accessor actions_: Action[] = [];
+   // <if expr="not is_macosx">
+   private accessor categories_: Category[] = [];
+@@ -184,6 +198,11 @@ export class ToolbarElement extends Tool
+   }
+ 
+   private populateUi_() {
++    // <if expr="is_macosx">
++    this.apiProxy_.handler.listExtensions().then(({items}) => {
++      this.extensions_ = items.sort((a, b) => a.name.localeCompare(b.name));
++    });
++    // </if>
+     this.apiProxy_.handler.listActions().then(({actions}) => {
+       this.actions_ = actions;
+       assert(this.actions_.every(action => action.iconUrl.startsWith('data:')));
+--- a/chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.cc
++++ b/chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
++#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
+ 
+ #include <iterator>
+ #include <string>
+@@ -227,9 +228,13 @@ void PinnedToolbarActionsModel::ResetToD
+   pref_service_->ClearPref(prefs::kShowForwardButton);
+   pref_service_->ClearPref(prefs::kPinSplitTabButton);
+   pref_service_->ClearPref(prefs::kPinnedActions);
++  pref_service_->ClearPref(toolbar::kOrderCustomized);
++  pref_service_->ClearPref(toolbar::kButtonOrder);
+ }
+ 
+ bool PinnedToolbarActionsModel::IsDefault() const {
++  if (pref_service_->GetBoolean(toolbar::kOrderCustomized))
++    return false;
+   const auto is_default_pref_value = [&](std::string_view pref_path) {
+     const auto* default_value = pref_service_->GetDefaultPrefValue(pref_path);
+     return *default_value == pref_service_->GetValue(pref_path);
+--- a/chrome/browser/ui/toolbar/toolbar_actions_model.cc
++++ b/chrome/browser/ui/toolbar/toolbar_actions_model.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -239,6 +241,9 @@ void ToolbarActionsModel::OnExtensionUni
+     return;
+   }
+ 
++  ScopedListPrefUpdate order(profile_->GetPrefs(), toolbar::kButtonOrder);
++  order->EraseValue(base::Value("extension:" + extension->id()));
++
+   // Remove the extension id from the ordered list, if it exists (the extension
+   // might not be represented in the list because it might not have an icon).
+   RemovePref(extension->id());
+--- a/chrome/browser/ui/toolbar/toolbar_pref_names.cc
++++ b/chrome/browser/ui/toolbar/toolbar_pref_names.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/toolbar/toolbar_pref_names.h"
++#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
+ 
+ #include "chrome/browser/ttc/core/features.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+@@ -13,6 +14,8 @@
+ namespace toolbar {
+ 
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterListPref(kButtonOrder);
++  registry->RegisterBooleanPref(kOrderCustomized, false);
+   base::ListValue default_pinned_actions;
+   const std::optional<std::string>& chrome_labs_action =
+       actions::ActionIdMap::ActionIdToString(kActionShowChromeLabs);
+--- /dev/null
++++ b/chrome/browser/ui/toolbar/unified_toolbar_order.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TOOLBAR_UNIFIED_TOOLBAR_ORDER_H_
++#define CHROME_BROWSER_UI_TOOLBAR_UNIFIED_TOOLBAR_ORDER_H_
++
++#include <algorithm>
++#include <string>
++#include <vector>
++
++namespace toolbar {
++// Position only. Pinning remains owned by the individual models.
++inline constexpr char kButtonOrder[] = "toolbar.button_order";
++inline constexpr char kOrderCustomized[] = "toolbar.order_customized";
++
++// Move relative to a visible neighbor. Hidden slots retain their place, and
++// the menu is never a member of this list. A stale drag cannot add a key.
++inline bool MoveButton(std::vector<std::string>& order,
++                       std::string key,
++                       std::string anchor,
++                       bool after) {
++  auto from = std::ranges::find(order, key);
++  if (from == order.end() || key == anchor ||
++      std::ranges::find(order, anchor) == order.end())
++    return false;
++  order.erase(from);
++  auto pos = std::ranges::find(order, anchor);
++  order.insert(pos + (after ? 1 : 0), key);
++  return true;
++}
++}  // namespace toolbar
++
++#endif  // CHROME_BROWSER_UI_TOOLBAR_UNIFIED_TOOLBAR_ORDER_H_
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/BUILD.gn
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/BUILD.gn
+@@ -16,6 +16,9 @@ source_set("customize_toolbar") {
+   ]
+   deps = [
+     "//chrome/app/vector_icons",
++    "//chrome/browser/ui/toolbar",
++    "//extensions/browser",
++    "//extensions/common",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:browser_actions",
+     "//chrome/browser/ui:ui_features",
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar.mojom
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar.mojom
+@@ -86,7 +86,17 @@ interface CustomizeToolbarHandlerFactory
+ };
+ 
+ // Browser-side handler for requests from WebUI page.
++struct ExtensionItem {
++  string id;
++  string name;
++  string icon_url;
++  bool pinned;
++  bool managed;
++};
++
+ interface CustomizeToolbarHandler {
++  ListExtensions() => (array<ExtensionItem> items);
++  PinExtension(string id, bool pinned);
+   // Returns the list of all actions that can be pinned to the toolbar.
+   ListActions() => (array<Action> actions);
+ 
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
+@@ -3,6 +3,12 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.h"
++#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "extensions/browser/extension_action.h"
++#include "extensions/browser/extension_action_manager.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/common/extension.h"
+ 
+ #include <algorithm>
+ 
+@@ -242,6 +248,62 @@ std::optional<actions::ActionId> ChromeA
+ }
+ }  // namespace
+ 
++class CustomizeToolbarHandler::ExtensionObserver
++    : public ToolbarActionsModel::Observer {
++ public:
++  explicit ExtensionObserver(CustomizeToolbarHandler& handler)
++      : handler_(handler) {
++    auto* profile = Profile::FromBrowserContext(handler.web_contents_->GetBrowserContext());
++    if (!profile->IsOffTheRecord()) {
++      if (auto* model = ToolbarActionsModel::Get(profile))
++        observation_.Observe(model);
++    }
++  }
++  ToolbarActionsModel* model() { return observation_.GetSource(); }
++  void OnToolbarActionAdded(const std::string&) override { Changed(); }
++  void OnToolbarActionRemoved(const std::string&) override { Changed(); }
++  void OnToolbarActionUpdated(const std::string&) override {}
++  void OnToolbarModelInitialized() override { Changed(); }
++  void OnToolbarPinnedActionsChanged() override { Changed(); }
++  void OnToolbarActionsModelShutdown() override { observation_.Reset(); }
++
++ private:
++  void Changed() { handler_->OnActionItemChanged(); }
++  const raw_ref<CustomizeToolbarHandler> handler_;
++  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
++      observation_{this};
++};
++
++void CustomizeToolbarHandler::ListExtensions(ListExtensionsCallback callback) {
++  using Item = side_panel::customize_chrome::mojom::ExtensionItem;
++  std::vector<side_panel::customize_chrome::mojom::ExtensionItemPtr> items;
++  auto* model = extensions_->model();
++  if (model && model->actions_initialized()) {
++    auto* context = web_contents_->GetBrowserContext();
++    auto* registry = extensions::ExtensionRegistry::Get(context);
++    auto* manager = extensions::ExtensionActionManager::Get(context);
++    for (const auto& id : model->action_ids()) {
++      auto* extension = registry->enabled_extensions().GetByID(id);
++      auto* action = extension ? manager->GetExtensionAction(*extension) : nullptr;
++      if (!action)
++        continue;
++      items.push_back(Item::New(
++          id, extension->name(), webui::EncodePNGAndMakeDataURI(
++              action->GetDefaultIconImage().AsImageSkia(), 2.0f),
++          model->IsActionPinned(id), model->IsActionForcePinned(id)));
++    }
++  }
++  std::move(callback).Run(std::move(items));
++}
++
++void CustomizeToolbarHandler::PinExtension(const std::string& id, bool pinned) {
++  auto* model = extensions_->model();
++  if (model && model->HasAction(id) && !model->IsActionForcePinned(id) &&
++      model->IsActionPinned(id) != pinned) {
++    model->SetActionVisibility(id, pinned);
++  }
++}
++
+ CustomizeToolbarHandler::CustomizeToolbarHandler(
+     mojo::PendingReceiver<
+         side_panel::customize_chrome::mojom::CustomizeToolbarHandler> handler,
+@@ -254,7 +316,11 @@ CustomizeToolbarHandler::CustomizeToolba
+       model_(PinnedToolbarActionsModel::Get(
+           Profile::FromBrowserContext(web_contents_->GetBrowserContext()))) {
+   model_observation_.Observe(model_);
++  extensions_ = std::make_unique<ExtensionObserver>(*this);
+   pref_change_registrar_.Init(prefs());
++  pref_change_registrar_.Add(toolbar::kOrderCustomized,
++      base::BindRepeating(&CustomizeToolbarHandler::OnActionItemChanged,
++                          base::Unretained(this)));
+ 
+   pref_change_registrar_.Add(
+       prefs::kShowHomeButton,
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.h
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.h
+@@ -41,6 +41,8 @@ class CustomizeToolbarHandler
+ 
+   // side_panel::customize_chrome::mojom::CustomizeToolbarHandler:
+   void ListActions(ListActionsCallback callback) override;
++  void ListExtensions(ListExtensionsCallback callback) override;
++  void PinExtension(const std::string& id, bool pinned) override;
+   void ListCategories(ListCategoriesCallback callback) override;
+   void PinAction(side_panel::customize_chrome::mojom::ActionId action_id,
+                  bool pin) override;
+@@ -70,6 +72,8 @@ class CustomizeToolbarHandler
+   std::unordered_map<actions::ActionId, base::CallbackListSubscription>
+       action_observations_;
+ 
++  class ExtensionObserver;
++  std::unique_ptr<ExtensionObserver> extensions_;
+   PrefChangeRegistrar pref_change_registrar_;
+ };
+ 
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_button.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_button.cc
+@@ -53,7 +53,7 @@ ExtensionsToolbarButton::ExtensionsToolb
+   menu_button_controller_ = menu_button_controller.get();
+   SetButtonController(std::move(menu_button_controller));
+   button_controller()->set_notify_action(
+-      views::ButtonController::NotifyAction::kOnPress);
++      views::ButtonController::NotifyAction::kOnRelease);
+ 
+   SetVectorIcon(ExtensionsToolbarViewModel::GetToolbarButtonIcon(
+       ExtensionsToolbarViewModel::ExtensionsToolbarButtonState::kDefault));
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -607,7 +607,7 @@ void ExtensionsToolbarDesktop::AnchorAnd
+       prefs::kShowExtensionsButton);
+   const bool hide_cmd = base::CommandLine::ForCurrentProcess()->HasSwitch(
+       "hide-extensions-menu");
+-  if (hide_pref || hide_cmd) {
++  if ((hide_pref || hide_cmd) && !(anchor_view && anchor_view->IsDrawn())) {
+     views::View* app_menu_anchor_view =
+         views::ElementTrackerViews::GetInstance()->GetFirstMatchingView(
+             kToolbarAppMenuButtonElementId,
+@@ -947,6 +947,8 @@ void ExtensionsToolbarDesktop::OnPinnedA
+     UpdateIconVisibility(it.first);
+   }
+   ReorderAllChildViews();
++  // The first pin can reveal a group whose launcher is switched off.
++  UpdateContainerVisibility();
+ 
+   drop_weak_ptr_factory_.InvalidateWeakPtrs();
+ }
+@@ -1194,6 +1196,10 @@ void ExtensionsToolbarDesktop::SetExtens
+ }
+ 
+ void ExtensionsToolbarDesktop::UpdateContainerVisibility() {
++  // The launcher preference is independent of individual extension pins.
++  const bool launcher = browser_->GetProfile()->GetPrefs()->GetBoolean(
++      prefs::kShowExtensionsButton);
++  GetExtensionsButton()->SetVisible(launcher);
+   bool was_visible = GetVisible();
+   SetVisible(ShouldContainerBeVisible());
+ 
+@@ -1210,10 +1216,11 @@ void ExtensionsToolbarDesktop::UpdateCon
+ 
+ bool ExtensionsToolbarDesktop::ShouldContainerBeVisible() const {
+   const PrefService* prefs = browser_->GetProfile()->GetPrefs();
+-  if (!prefs->GetBoolean(prefs::kShowExtensionsButton) ||
+-      base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          "hide-extensions-menu")) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("hide-extensions-menu"))
+     return false;
++  if (!prefs->GetBoolean(prefs::kShowExtensionsButton)) {
++    return !toolbar_view_model_->GetPinnedActionIds().empty() ||
++           popped_out_action_.has_value() || !anchored_widgets_.empty();
+   }
+ 
+   // In the floating toolbar the Customize switch explicitly shows this
+--- a/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
++++ b/chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.cc
+@@ -54,7 +54,7 @@ MediaToolbarButtonView::MediaToolbarButt
+   }
+ #endif
+   button_controller()->set_notify_action(
+-      views::ButtonController::NotifyAction::kOnPress);
++      views::ButtonController::NotifyAction::kOnRelease);
+   SetFlipCanvasOnPaintForRTLUI(false);
+   SetVectorIcons(features::IsRoundedIconsEnabled()
+                      ? kQueueMusicIcon
+--- a/chrome/browser/ui/views/profiles/avatar_toolbar_button.cc
++++ b/chrome/browser/ui/views/profiles/avatar_toolbar_button.cc
+@@ -73,7 +73,7 @@ AvatarToolbarButton::AvatarToolbarButton
+   // Activate on press for left-mouse-button only to mimic other MenuButtons
+   // without drag-drop actions (specifically the adjacent browser menu).
+   button_controller()->set_notify_action(
+-      views::ButtonController::NotifyAction::kOnPress);
++      views::ButtonController::NotifyAction::kOnRelease);
+   SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON);
+ 
+   SetID(VIEW_ID_AVATAR_BUTTON);
+--- a/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
++++ b/chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h
+@@ -21,6 +21,8 @@ extern const ui::ClassProperty<int>* con
+ extern const ui::ClassProperty<int>* const kGridOffset;
+ extern const ui::ClassProperty<int>* const kGridWidth;
+ extern const ui::ClassProperty<int>* const kGridCount;
++extern const ui::ClassProperty<gfx::Rect*>* const kActionSlot;
++extern const ui::ClassProperty<gfx::Rect*>* const kActionArea;
+ 
+ inline constexpr int kButtonSize = 32;
+ // Center the outer slots on the same 26 pt axes as the window controls.
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -45,6 +45,8 @@ DEFINE_UI_CLASS_PROPERTY_KEY(int, kHeade
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridOffset, 0)
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridWidth, 0)
+ DEFINE_UI_CLASS_PROPERTY_KEY(int, kGridCount, 0)
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(gfx::Rect, kActionSlot)
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(gfx::Rect, kActionArea)
+ 
+ // Use the same fixed slots as layout, never the moving button frames.
+ // The group starts at the left edge of its first row, possibly mid-grid.
+@@ -121,6 +123,20 @@ views::ProposedLayout ToolbarIconContain
+   views::ProposedLayout layout;
+   const int height = helium::kNativeToolbarControlHeight;
+   int x = 0;
++  // The floating host plans one sequence across all native groups. Keep
++  // each view with its original owner for popups and accessibility.
++  if (auto* area = host.GetProperty(sidebar_toolbar::kActionArea)) {
++    layout.host_size = area->size();
++    for (views::View* child : host.children()) {
++      if (child->GetProperty(views::kViewIgnoredByLayoutKey))
++        continue;
++      auto* cell = child->GetProperty(sidebar_toolbar::kActionSlot);
++      const bool visible = cell && !cell->IsEmpty() && manager.CanBeVisible(child);
++      layout.child_layouts.emplace_back(child, visible,
++                                        visible ? *cell : gfx::Rect());
++    }
++    return layout;
++  }
+   const int span = host.GetProperty(sidebar_toolbar::kGridWidth);
+   const int start = host.GetProperty(sidebar_toolbar::kGridOffset);
+   const sidebar_toolbar::Grid grid(span, host.GetProperty(sidebar_toolbar::kGridCount));
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -905,7 +905,7 @@ void ToolbarView::Init() {
+         prefs::kShowExtensionsButton, prefs,
+         base::BindRepeating(&ToolbarView::OnShowExtensionsButtonChanged,
+                             base::Unretained(this)));
+-    extensions_container_->SetVisible(show_extensions_button_.GetValue());
++    extensions_container_->UpdateContainerVisibility();
+   }
+ 
+   if (app_menu_button_) {
+@@ -2781,11 +2781,8 @@ void ToolbarView::OnShowAvatarButtonChan
+ }
+ 
+ void ToolbarView::OnShowExtensionsButtonChanged() {
+-  if (helium::IsFloatingToolbarControl(extensions_container_)) {
++  if (extensions_container_)
+     extensions_container_->UpdateContainerVisibility();
+-  } else {
+-    extensions_container_->SetVisible(show_extensions_button_.GetValue());
+-  }
+ }
+ 
+ void ToolbarView::OnShowMenuButtonChanged() {
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,20 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "chrome/browser/ui/views/event_utils.h"
++#include "ui/views/focus/focus_manager.h"
++#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/views/extensions/browser_action_drag_data.h"
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_haptics_mac.h"
++#include "ui/actions/actions.h"
++#include "ui/base/dragdrop/drag_drop_types.h"
++#include "ui/base/dragdrop/drop_target_event.h"
++#include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
++#include "ui/base/dragdrop/os_exchange_data_provider.h"
++#include "ui/compositor/layer_tree_owner.h"
++#include "ui/views/controls/button/label_button.h"
++#include "ui/views/drag_controller.h"
+ 
+ #import <QuartzCore/QuartzCore.h>
+ 
+@@ -274,23 +288,15 @@ class FooterTargeter final : public view
+   FooterTargeter() : views::ViewTargeter(this) {}
+ 
+   views::View* TargetForRect(views::View* root, const gfx::Rect& rect) override {
+-    // During an internal reorder, route the entire footer to the originating
+-    // group. Animated children, empty slots and the menu must not split the
+-    // drag into a series of exits and reentries.
+-    if (root->GetProperty(&views::kFooterPopupDirection) && root->GetWidget()) {
+-      auto* source = root->GetWidget()->dragged_view();
+-      auto* group = source ? source->parent() : nullptr;
+-      if (group && group->parent() == root && group->GetVisible() &&
+-          group->GetProperty(sidebar_toolbar::kGridWidth)) {
+-        return group;
+-      }
+-    }
++    if (root->GetWidget() && root->GetWidget()->dragged_view() &&
++        root == root->GetWidget()->GetContentsView())
++      return root;
+     return views::ViewTargeterDelegate::TargetForRect(root, rect);
+   }
+ 
+   bool DoesIntersectRect(const views::View* target,
+                          const gfx::Rect& rect) const override {
+-    if (!target->GetProperty(sidebar_toolbar::kGridWidth))
++    if (!target->GetProperty(sidebar_toolbar::kActionArea))
+       return views::ViewTargeterDelegate::DoesIntersectRect(target, rect);
+     for (const views::View* child : target->children()) {
+       if (child->GetVisible() && child->bounds().Intersects(rect) &&
+@@ -331,150 +337,418 @@ class FloatingToolbarLayout : public vie
+     InvalidateHost(true);
+   }
+ 
+- protected:
+-  views::ProposedLayout CalculateProposedLayout(
+-      const views::SizeBounds&) const override {
+-    views::ProposedLayout layout;
+-    const int height = helium::kNativeToolbarControlHeight;
++  explicit FloatingToolbarLayout(Profile* profile) : profile_(profile) {
++    registrar_.Init(profile->GetPrefs());
++    registrar_.Add(toolbar::kButtonOrder, base::BindRepeating(
++        &FloatingToolbarLayout::OrderChanged, base::Unretained(this)));
++  }
++
++  static bool IsMenu(const views::View& child) {
++    return child.GetProperty(views::kElementIdentifierKey) ==
++           kToolbarAppMenuButtonElementId;
++  }
++
++  static std::string Key(views::View* button) {
++    if (auto* extension = views::AsViewClass<ToolbarActionView>(button))
++      return "extension:" + extension->view_model()->GetId();
++    if (auto* action = views::AsViewClass<PinnedActionToolbarButton>(button)) {
++      if (auto name = actions::ActionIdMap::ActionIdToString(action->GetActionId()))
++        return *name;
++    }
++    auto id = button->GetProperty(views::kElementIdentifierKey);
++    return id ? id.GetName() : std::string(button->GetClassName());
++  }
++
++  bool Preview(views::View* source, gfx::Point point) {
++    if (!source || IsMenu(*source))
++      return false;
++    auto items = Plan();
++    const int count = items.size();
++    std::erase_if(items, [](const Item& item) {
++      return IsMenu(*item.button) || item.bounds.IsEmpty();
++    });
++    auto it = std::ranges::find(items, source, &Item::button);
++    if (it == items.end())
++      return false;
++    const int current = it - items.begin();
++    const int last = static_cast<int>(items.size()) - 1;
++    int next = 0;
++    const int x = host_view()->GetMirroredXInView(point.x()) - grid_inset_;
+     if (grid_width_) {
+-      int total = 0;
+-      for (views::View* child : host_view()->children()) {
+-        if (!child->GetProperty(views::kViewIgnoredByLayoutKey) &&
+-            IsChildIncludedInLayout(child)) {
+-          total += ButtonCount(child);
+-        }
+-      }
+-      const sidebar_toolbar::Grid grid(grid_width_, total);
+-      int count = 0;
+-      for (views::View* child : host_view()->children()) {
+-        if (child->GetProperty(views::kViewIgnoredByLayoutKey))
+-          continue;
+-        gfx::Rect bounds;
+-        if (IsChildIncludedInLayout(child)) {
+-          if (views::AsViewClass<ToolbarIconContainerView>(child)) {
+-            const int first = count;
+-            count += ButtonCount(child);
+-            if (count > first) {
+-              const int top = grid.Slot(first).y();
+-              bounds = gfx::Rect(0, top, grid.width, grid.Slot(count-1).bottom() - top);
+-            }
+-          } else if (views::Button::AsButton(child)) {
+-            const bool menu = IsMenu(*child);
+-            bounds = grid.Slot(count++);
+-            if (menu)
+-              bounds.set_x(grid.width - bounds.width());
+-          }
+-        }
+-        bounds.Offset(grid_inset_, grid_inset_);
+-        layout.child_layouts.emplace_back(child, !bounds.IsEmpty(), bounds,
+-             views::SizeBounds(bounds.width(), bounds.height()));
++      const sidebar_toolbar::Grid grid(grid_width_, count);
++      next = std::min(last, grid.DropIndex(x, point.y() - grid_inset_, current));
++    } else {
++      while (next < last) {
++        const int middle = (items[next].bounds.CenterPoint().x() +
++                            items[next + 1].bounds.CenterPoint().x()) / 2;
++        if (x < middle + (current <= next ? 3 : -3))
++          break;
++        ++next;
+       }
+-      layout.host_size = gfx::Size(
+-          grid.width + 2 * grid_inset_,
+-          count ? grid.Slot(count - 1).bottom() + 2 * grid_inset_ : 0);
+-      return layout;
+     }
+-    int remaining = optional_width_;
+-    int x = 0;
++    if (next != current) {
++      auto order = preview_.empty() ? CompleteOrder() : preview_;
++      const auto key = Key(source);
++      const auto anchor = Key(items[next].button);
++      if (!toolbar::MoveButton(order, key, anchor, next > current))
++        return false;
++      preview_ = std::move(order);
++      PlaySidebarTabDragHaptic(*profile_);
++      InvalidateHost(true);
++    }
++    return true;
++  }
++
++  bool MoveBy(views::View* button, int delta) {
++    if (!button || !button->drag_controller() || IsMenu(*button) ||
++        profile_->IsOffTheRecord() || !preview_.empty())
++      return false;
++    if (!button->drag_controller()->CanStartDragForView(button, {}, {}))
++      return true;
++    auto items = Plan();
++    std::erase_if(items, [](const Item& item) {
++      return IsMenu(*item.button) || item.bounds.IsEmpty();
++    });
++    auto it = std::ranges::find(items, button, &Item::button);
++    if (it == items.end())
++      return false;
++    const int dest = static_cast<int>(it - items.begin()) + delta;
++    if (dest >= 0 && dest < static_cast<int>(items.size())) {
++      auto order = CompleteOrder();
++      toolbar::MoveButton(order, Key(button), Key(items[dest].button), delta > 0);
++      Save(order, true);
++    }
++    return true;
++  }
++
++  void Cancel() {
++    if (preview_.empty())
++      return;
++    preview_.clear();
++    PlaySidebarTabDragHaptic(*profile_);
++    InvalidateHost(true);
++  }
++
++  void Commit() {
++    if (preview_.empty())
++      return;
++    auto order = std::exchange(preview_, {});
++    Save(order, true);
++    InvalidateHost(true);
++  }
++
++ private:
++  struct Item {
++    raw_ptr<views::View> button;
++    gfx::Rect bounds;
++    size_t rank = 0;
++  };
++
++  std::vector<Item> AllButtons() const {
++    std::vector<Item> items;
+     for (views::View* child : host_view()->children()) {
+-      if (child->GetProperty(views::kViewIgnoredByLayoutKey)) {
++      if (!IsChildIncludedInLayout(child) ||
++          child->GetProperty(views::kViewIgnoredByLayoutKey))
+         continue;
+-      }
+-      int width = 0;
+-      if (IsChildIncludedInLayout(child)) {
+-        if (IsMenu(*child)) {
+-          width = show_menu_
+-                      ? ToolbarIconContainerView::FloatingButtonWidth(*child)
+-                      : 0;
+-        } else if (remaining > 0) {
+-          if (auto* container = views::AsViewClass<ToolbarIconContainerView>(
+-                  child)) {
+-            auto& manager = *container->GetAnimatingLayoutManager();
+-            width = ToolbarIconContainerView::GetFloatingLayout(
+-                        *container, manager, remaining).host_size.width();
+-            const int preferred_width =
+-                ToolbarIconContainerView::GetFloatingLayout(
+-                    *container, manager, {}).host_size.width();
+-            remaining = width < preferred_width ? 0 : remaining - width;
+-          } else if (views::Button::AsButton(child)) {
+-            const int preferred_width =
+-                ToolbarIconContainerView::FloatingButtonWidth(*child);
+-            if (preferred_width <= remaining) {
+-              width = preferred_width;
+-              remaining -= width;
+-            } else {
+-              remaining = 0;
+-            }
++      if (auto* group = views::AsViewClass<ToolbarIconContainerView>(child)) {
++        auto* manager = group->GetAnimatingLayoutManager();
++        for (views::View* button : group->children()) {
++          if (!button->GetProperty(views::kViewIgnoredByLayoutKey) &&
++              manager->CanBeVisible(button) && views::Button::AsButton(button) &&
++              ToolbarIconContainerView::FloatingButtonWidth(*button)) {
++            items.push_back({button, {}});
+           }
+         }
++      } else if (views::Button::AsButton(child) &&
++                 ToolbarIconContainerView::FloatingButtonWidth(*child)) {
++        items.push_back({child, {}});
+       }
+-      layout.child_layouts.emplace_back(
+-          child, width > 0, gfx::Rect(x, 0, width, height),
+-          views::SizeBounds(width, height));
+-      x += width;
+     }
+-    layout.host_size = gfx::Size(x, height);
+-    return layout;
++    return items;
+   }
+ 
+- private:
+-  static int ButtonCount(views::View* child) {
+-    auto* container = views::AsViewClass<ToolbarIconContainerView>(child);
+-    if (!container)
+-      return views::Button::AsButton(child) ? 1 : 0;
+-    auto& manager = *container->GetAnimatingLayoutManager();
+-    int count = 0;
+-    for (views::View* item : container->children()) {
+-      if (!item->GetProperty(views::kViewIgnoredByLayoutKey) &&
+-          manager.CanBeVisible(item) && views::Button::AsButton(item) &&
+-          ToolbarIconContainerView::FloatingButtonWidth(*item))
+-        ++count;
++  std::vector<std::string> CompleteOrder() const {
++    return CompleteOrder(AllButtons());
++  }
++
++  std::vector<std::string> CompleteOrder(const std::vector<Item>& items) const {
++    std::vector<std::string> order;
++    for (const auto& value : profile_->GetPrefs()->GetList(toolbar::kButtonOrder)) {
++      if (value.is_string() && !std::ranges::contains(order, value.GetString()))
++        order.push_back(value.GetString());
+     }
+-    return count;
++    for (const auto& item : items) {
++      if (!IsMenu(*item.button)) {
++        auto key = Key(item.button);
++        if (!std::ranges::contains(order, key))
++          order.push_back(std::move(key));
++      }
++    }
++    return order;
+   }
+ 
+-  void BeforeApplyLayout(const views::ProposedLayout& layout) override {
+-    int total = 0;
+-    if (grid_width_) {
+-      for (const auto& entry : layout.child_layouts) {
+-        if (entry.visible)
+-          total += ButtonCount(entry.child_view);
++  std::vector<Item> Plan() const {
++    auto items = AllButtons();
++    const auto order = preview_.empty() ? CompleteOrder(items) : preview_;
++    for (auto& item : items) {
++      item.rank = IsMenu(*item.button) ? order.size() + 1 :
++          std::ranges::find(order, Key(item.button)) - order.begin();
++    }
++    std::ranges::stable_sort(items, {}, &Item::rank);
++    const sidebar_toolbar::Grid grid(grid_width_, items.size());
++    int x = 0;
++    bool overflow = false;
++    for (size_t i = 0; i < items.size(); ++i) {
++      auto& item = items[i];
++      const bool menu = IsMenu(*item.button);
++      if (grid_width_) {
++        item.bounds = grid.Slot(i);
++        if (menu)
++          item.bounds.set_x(grid_width_ - item.bounds.width());
++      } else {
++        const int width = ToolbarIconContainerView::FloatingButtonWidth(*item.button);
++        if (!menu && x + width > optional_width_)
++          overflow = true;
++        if (menu ? !show_menu_ : overflow)
++          continue;
++        item.bounds = gfx::Rect(x, 0, width, helium::kNativeToolbarControlHeight);
++        x += width;
+       }
+     }
+-    int start = 0;
++    return items;
++  }
++
++  views::ProposedLayout CalculateProposedLayout(const views::SizeBounds&) const override {
++    views::ProposedLayout layout;
++    const auto items = Plan();
++    gfx::Rect area;
++    for (const auto& item : items)
++      area.Union(item.bounds);
++    if (grid_width_ && !area.IsEmpty())
++      area.set_width(grid_width_);
++    layout.host_size = gfx::Size(area.width() + 2 * grid_inset_,
++                                area.height() + 2 * grid_inset_);
++    for (views::View* child : host_view()->children()) {
++      if (child->GetProperty(views::kViewIgnoredByLayoutKey))
++        continue;
++      gfx::Rect bounds;
++      for (const auto& item : items) {
++        if (item.button == child)
++          bounds = item.bounds;
++        if (item.button->parent() == child && !item.bounds.IsEmpty())
++          bounds = area;
++      }
++      bounds.Offset(grid_inset_, grid_inset_);
++      layout.child_layouts.emplace_back(child, !bounds.IsEmpty(), bounds,
++          views::SizeBounds(bounds.width(), bounds.height()));
++    }
++    return layout;
++  }
++
++  void BeforeApplyLayout(const views::ProposedLayout& layout) override {
++    const auto items = Plan();
+     for (const auto& entry : layout.child_layouts) {
+-      auto* container = views::AsViewClass<ToolbarIconContainerView>(entry.child_view);
+-      if (!container) {
+-        if (entry.visible)
+-          ++start;
++      auto* group = views::AsViewClass<ToolbarIconContainerView>(entry.child_view);
++      if (!group)
+         continue;
++      if (!group->targeter())
++        group->SetEventTargeter(std::make_unique<FooterTargeter>());
++      bool changed = group->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_;
++      group->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
++      auto* old = group->GetProperty(sidebar_toolbar::kActionArea);
++      if (!old || *old != entry.bounds) {
++        group->SetProperty(sidebar_toolbar::kActionArea, entry.bounds);
++        changed = true;
++      }
++      for (views::View* button : group->children()) {
++        if (!views::Button::AsButton(button))
++          continue;
++        auto it = std::ranges::find(items, button, &Item::button);
++        gfx::Rect bounds = it == items.end() ? gfx::Rect() : it->bounds;
++        if (!grid_width_ && !bounds.IsEmpty())
++          bounds.ClampToCenteredSize(button->GetPreferredSize());
++        auto* previous = button->GetProperty(sidebar_toolbar::kActionSlot);
++        if (!previous || *previous != bounds) {
++          button->SetProperty(sidebar_toolbar::kActionSlot, bounds);
++          changed = true;
++        }
+       }
+-      if (grid_width_ && !container->targeter())
+-        container->SetEventTargeter(std::make_unique<FooterTargeter>());
+-      if (container->GetProperty(sidebar_toolbar::kGridCount) != total ||
+-          container->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_ ||
+-          container->GetProperty(sidebar_toolbar::kGridOffset) != start) {
+-        container->SetProperty(sidebar_toolbar::kGridCount, total);
+-        container->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
+-        container->SetProperty(sidebar_toolbar::kGridOffset, start);
+-        container->InvalidateLayout();
++      if (changed) {
++        auto* manager = group->GetAnimatingLayoutManager();
++        if (host_view()->GetWidget() && host_view()->GetWidget()->dragged_view() &&
++            manager->animation_duration().is_zero()) {
++          manager->SetAnimationDuration(base::Milliseconds(250));
++          restore_.Start(FROM_HERE, base::Milliseconds(350), this,
++                         &FloatingToolbarLayout::RestoreDuration);
++        }
++        group->InvalidateLayout();
+       }
+-      if (entry.visible && grid_width_)
+-        start += ButtonCount(container);
++    }
++    // Defer preference writes until the native controls have finished attaching.
++    if (!profile_->IsOffTheRecord() && preview_.empty() && !items.empty() &&
++        !remember_.IsRunning() && CompleteOrder(items).size() >
++            profile_->GetPrefs()->GetList(toolbar::kButtonOrder).size()) {
++      remember_.Start(FROM_HERE, base::Milliseconds(350), this,
++                      &FloatingToolbarLayout::Remember);
+     }
+   }
+ 
+-  static bool IsMenu(const views::View& child) {
+-    return child.GetProperty(views::kElementIdentifierKey) ==
+-           kToolbarAppMenuButtonElementId;
++  void Remember() {
++    if (host_view() && preview_.empty())
++      Save(CompleteOrder(), false);
++  }
++
++  void Save(const std::vector<std::string>& order, bool customized) {
++    if (profile_->IsOffTheRecord())
++      return;
++    base::ListValue list;
++    for (const auto& key : order)
++      list.Append(key);
++    auto* prefs = profile_->GetPrefs();
++    if (customized)
++      prefs->SetBoolean(toolbar::kOrderCustomized, true);
++    prefs->SetList(toolbar::kButtonOrder, std::move(list));
+   }
+ 
++  void OrderChanged() {
++    if (host_view()) {
++      preview_.clear();
++      InvalidateHost(true);
++    }
++  }
++
++  raw_ptr<Profile> profile_;
++  PrefChangeRegistrar registrar_;
++  base::OneShotTimer remember_;
++  std::vector<std::string> preview_;
++
++
++  void RestoreDuration() {
++    if (host_view()->GetWidget() && host_view()->GetWidget()->dragged_view()) {
++      restore_.Start(FROM_HERE, base::Milliseconds(350), this,
++                     &FloatingToolbarLayout::RestoreDuration);
++      return;
++    }
++    for (views::View* child : host_view()->children()) {
++      if (child->GetProperty(views::kElementIdentifierKey) ==
++          kToolbarExtensionsContainerElementId) {
++        auto* group = views::AsViewClass<ToolbarIconContainerView>(child);
++        if (group)
++          group->GetAnimatingLayoutManager()->SetAnimationDuration(base::TimeDelta());
++      }
++    }
++  }
++  base::OneShotTimer restore_;
+   int grid_width_ = 0;
+   int grid_inset_ = 0;
+   int optional_width_ = 0;
+   bool show_menu_ = false;
+ };
+ 
++// Existing pinned controls keep their drag data providers. One destination
++// owns the pending permutation so crossing a group never ends a drag.
++class FloatingActionsRoot : public views::View, public views::DragController {
++ public:
++  explicit FloatingActionsRoot(Profile* profile) : profile_(profile) {
++    layout_ = SetLayoutManager(std::make_unique<FloatingToolbarLayout>(profile));
++    AddPreTargetHandler(&keyboard_);
++  }
++
++  ~FloatingActionsRoot() override { RemovePreTargetHandler(&keyboard_); }
++
++  void ViewHierarchyChanged(const views::ViewHierarchyChangedDetails& change) override {
++    views::View::ViewHierarchyChanged(change);
++    if (change.child != this)
++      BindButtons(change.child, change.is_add);
++  }
++
++  void BindButtons(views::View* view, bool attach) {
++    if (views::Button::AsButton(view)) {
++      if (!attach && view->drag_controller() == this)
++        view->set_drag_controller(nullptr);
++      if (attach && !view->drag_controller() &&
++          !FloatingToolbarLayout::IsMenu(*view) &&
++          views::AsViewClass<views::LabelButton>(view)) {
++        view->set_drag_controller(this);
++      }
++      return;
++    }
++    if (!attach)
++      view->ClearProperty(sidebar_toolbar::kActionArea);
++    for (views::View* child : view->children())
++      BindButtons(child, attach);
++  }
++
++  int GetDragOperationsForView(views::View*, const gfx::Point&) override {
++    return profile_->IsOffTheRecord() ? ui::DragDropTypes::DRAG_NONE
++                                      : ui::DragDropTypes::DRAG_MOVE;
++  }
++  bool CanStartDragForView(views::View* sender, const gfx::Point& start,
++                           const gfx::Point&) override {
++    return GetDragOperationsForView(sender, start) != ui::DragDropTypes::DRAG_NONE;
++  }
++  void WriteDragDataForView(views::View* sender, const gfx::Point& press,
++                            ui::OSExchangeData* data) override {
++    auto* label = views::AsViewClass<views::LabelButton>(sender);
++    data->provider().SetDragImage(label->GetImage(views::Button::STATE_NORMAL),
++                                  press.OffsetFromOrigin());
++    BrowserActionDragData(FloatingToolbarLayout::Key(sender), 0).Write(profile_, data);
++  }
++  bool GetDropFormats(int*, std::set<ui::ClipboardFormatType>* types) override {
++    return BrowserActionDragData::GetDropFormats(types);
++  }
++  bool AreDropTypesRequired() override {
++    return BrowserActionDragData::AreDropTypesRequired();
++  }
++  bool CanDrop(const ui::OSExchangeData& data) override {
++    return GetWidget()->dragged_view() && !profile_->IsOffTheRecord() &&
++           BrowserActionDragData::CanDrop(data, profile_);
++  }
++  int OnDragUpdated(const ui::DropTargetEvent& event) override {
++    return layout_->Preview(GetWidget()->dragged_view(), event.location())
++               ? ui::DragDropTypes::DRAG_MOVE : ui::DragDropTypes::DRAG_NONE;
++  }
++  void OnDragExited() override { layout_->Cancel(); }
++  DropCallback GetDropCallback(const ui::DropTargetEvent& event) override {
++    return base::BindOnce(&FloatingActionsRoot::Drop, weak_.GetWeakPtr());
++  }
++
++ private:
++  void Drop(const ui::DropTargetEvent& event, ui::mojom::DragOperation& operation,
++            std::unique_ptr<ui::LayerTreeOwner>) {
++    if (auto* source = GetWidget()->dragged_view()) {
++      if (!layout_->Preview(source, event.location())) {
++        layout_->Cancel();
++        return;
++      }
++    }
++    layout_->Commit();
++    operation = ui::mojom::DragOperation::kMove;
++  }
++
++  raw_ptr<Profile> profile_;
++  raw_ptr<FloatingToolbarLayout> layout_;
++
++  class KeyboardReorder : public ui::EventHandler {
++   public:
++    explicit KeyboardReorder(FloatingActionsRoot& root) : root_(root) {}
++    void OnKeyEvent(ui::KeyEvent* event) override {
++      if (event->type() != ui::EventType::kKeyPressed)
++        return;
++      auto direction = event_utils::GetReorderCommandForKeyboardEvent(*event);
++      if (direction && root_->GetFocusManager() &&
++          root_->layout_->MoveBy(root_->GetFocusManager()->GetFocusedView(),
++              *direction == event_utils::ReorderDirection::kPrevious ? -1 : 1)) {
++        event->StopPropagation();
++      }
++    }
++   private:
++    const raw_ref<FloatingActionsRoot> root_;
++  } keyboard_{*this};
++  base::WeakPtrFactory<FloatingActionsRoot> weak_{this};
++};
++
++
+ bool SidebarToolbar(BrowserView* view) {
+   return view && view->GetProfile()->GetPrefs()->GetBoolean(sidebar_toolbar::kEnabled) &&
+          view->ShouldDrawVerticalTabStrip() && view->IsVerticalAddressBarInSidebar() &&
+@@ -504,6 +778,14 @@ void SetFloatingToolbarSourcePlaceholder
+                  views::AsViewClass<PinnedActionToolbarButton>(source)) {
+     helium::SetFloatingToolbarDropPlaceholder(button, shown);
+     button->SetIconVisibility(!shown);
++  } else if (source) {
++    helium::SetFloatingToolbarDropPlaceholder(source, shown);
++    if (shown && !source->layer()) {
++      source->SetPaintToLayer();
++      source->layer()->SetFillsBoundsOpaquely(false);
++    }
++    if (source->layer())
++      source->layer()->SetOpacity(shown ? 0.f : 1.f);
+   }
+ }
+ 
+@@ -7805,8 +8087,7 @@ void BrowserFrameViewMac::EnsureFloating
+     widget->SetCanAppearInExistingFullscreenSpaces(true);
+     widget->SetNativeWindowProperty(BrowserView::kBrowserViewKey,
+                                     GetBrowserView());
+-    auto root = std::make_unique<views::View>();
+-    root->SetLayoutManager(std::make_unique<FloatingToolbarLayout>());
++    auto root = std::make_unique<FloatingActionsRoot>(GetBrowserView()->GetProfile());
+     root->SetEventTargeter(std::make_unique<FooterTargeter>());
+     helium::TrackNativeToolbarArtworkActivation(*root);
+     widget->SetContentsView(std::move(root));
+--- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
++++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h"
++#include "ui/views/view_utils.h"
+ 
+ #include <algorithm>
+ #include <iterator>
+@@ -437,8 +438,9 @@ void PinnedToolbarActionsContainer::Writ
+   CHECK(data, base::NotFatalUntil::M162);
+ 
+   const auto iter = std::ranges::find(pinned_buttons_, sender);
+-  CHECK(iter != pinned_buttons_.end());
+-  auto* button = (*iter).get();
++  CHECK(iter != pinned_buttons_.end() || helium::IsFloatingToolbarControl(sender));
++  auto* button = views::AsViewClass<PinnedActionToolbarButton>(sender);
++  CHECK(button);
+ 
+   ui::ImageModel icon =
+       ui::ImageModel::FromImageSkia(button->GetImage(button->GetState()));
+@@ -464,9 +466,11 @@ bool PinnedToolbarActionsContainer::CanS
+     View* sender,
+     const gfx::Point& press_pt,
+     const gfx::Point& p) {
+-  // We don't allow dragging buttons that aren't pinned, or if
+-  // the profile is incognito (to avoid changing state from an incognito
+-  // window).
++  // A temporarily shown action can remember its position without pinning.
++  if (helium::IsFloatingToolbarControl(sender))
++    return !browser_view_->GetProfile()->IsOffTheRecord() &&
++           views::AsViewClass<PinnedActionToolbarButton>(sender);
++  // The ordinary toolbar stores positions in its pinned list.
+   const auto iter = std::ranges::find(pinned_buttons_, sender);
+   return iter != pinned_buttons_.end() &&
+          !browser_view_->GetProfile()->IsOffTheRecord();
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -570,7 +570,9 @@ gfx::Rect ToolbarButton::GetAnchorBounds
+ }
+ 
+ bool ToolbarButton::OnMousePressed(const ui::MouseEvent& event) {
+-  if (trigger_menu_on_long_press_ && IsTriggerableEvent(event) &&
++  if (trigger_menu_on_long_press_ &&
++      !(drag_controller() && helium::IsFloatingToolbarControl(this)) &&
++      IsTriggerableEvent(event) &&
+       GetEnabled() && ShouldShowMenu() && HitTestPoint(event.location())) {
+     // Store the y pos of the mouse coordinates so we can use them later to
+     // determine if the user dragged the mouse down (which should pop up the

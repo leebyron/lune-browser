@@ -1,0 +1,206 @@
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -684,13 +684,16 @@ void ExtensionsToolbarDesktop::PopOutAct
+ 
+ void ExtensionsToolbarDesktop::SetFloatingToolbarAnimationMode(bool floating) {
+   auto* layout = GetAnimatingLayoutManager();
+-  reset_reorder_animation_.Cancel();
+   if (floating) {
+     floating_reorder_duration_ = layout->animation_duration();
+-    // Pinning and visibility changes resize the floating toolbar immediately.
+-    layout->SetAnimationDuration(base::TimeDelta());
++    original_tween_ = layout->tween_type();
++    // Host bounds already reserve the final size. Animate the icons inside
++    // those bounds on the same curve as pinned browser actions.
++    layout->SetAnimationDuration(base::Milliseconds(300));
++    layout->SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
+   } else if (floating_reorder_duration_) {
+     layout->SetAnimationDuration(*floating_reorder_duration_);
++    layout->SetTweenType(original_tween_);
+     floating_reorder_duration_.reset();
+   }
+ }
+@@ -1079,11 +1082,6 @@ int ExtensionsToolbarDesktop::OnDragUpda
+   }
+ 
+   if (!drop_info_ || drop_info_->index != before_icon) {
+-    if (!drop_info_ && floating_reorder_duration_) {
+-      reset_reorder_animation_.Cancel();
+-      GetAnimatingLayoutManager()->SetAnimationDuration(
+-          *floating_reorder_duration_);
+-    }
+     auto* action = GetViewForId(data.id());
+     const auto previous_slot = GetIndexOf(action);
+     drop_info_ = std::make_unique<DropInfo>(data.id(), before_icon);
+@@ -1324,20 +1322,6 @@ void ExtensionsToolbarDesktop::MovePinne
+ void ExtensionsToolbarDesktop::DragDropCleanup(
+     const ToolbarActionsModel::ActionId& dragged_extension_id) {
+   ReorderAllChildViews();
+-  if (floating_reorder_duration_) {
+-    // Let the marker and its neighbors reach their final slots before
+-    // switching normal pinning and visibility changes back to immediate layout.
+-    reset_reorder_animation_.Reset(base::BindOnce(
+-        [](base::WeakPtr<ExtensionsToolbarDesktop> container) {
+-          if (container) {
+-            container->GetAnimatingLayoutManager()->SetAnimationDuration(
+-                base::TimeDelta());
+-          }
+-        },
+-        weak_ptr_factory_.GetWeakPtr()));
+-    GetAnimatingLayoutManager()->PostOrQueueAction(
+-        reset_reorder_animation_.callback());
+-  }
+   auto* action = GetViewForId(dragged_extension_id);
+   if (helium::IsFloatingToolbarDragSource(action)) {
+     return;
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
+@@ -12,7 +12,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#include "base/cancelable_callback.h"
++#include "ui/gfx/animation/tween.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -398,7 +398,7 @@ class ExtensionsToolbarDesktop : public
+   // there is none.
+   std::unique_ptr<DropInfo> drop_info_;
+   std::optional<base::TimeDelta> floating_reorder_duration_;
+-  base::CancelableOnceClosure reset_reorder_animation_;
++  gfx::Tween::Type original_tween_ = gfx::Tween::EASE_IN_OUT;
+ 
+   // Observes and listens to side panel alignment changes.
+   PrefChangeRegistrar pref_change_registrar_;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -308,7 +308,8 @@ class FooterTargeter final : public view
+   }
+ };
+ 
+-class FloatingToolbarLayout : public views::LayoutManagerBase {
++class FloatingToolbarLayout : public views::LayoutManagerBase,
++                              public gfx::AnimationDelegate {
+  public:
+   int GridInset() const { return grid_inset_; }
+ 
+@@ -339,6 +340,8 @@ class FloatingToolbarLayout : public vie
+   }
+ 
+   explicit FloatingToolbarLayout(Profile* profile) : profile_(profile) {
++    motion_.SetSlideDuration(base::Milliseconds(300));
++    motion_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
+     registrar_.Init(profile->GetPrefs());
+     registrar_.Add(toolbar::kButtonOrder, base::BindRepeating(
+         &FloatingToolbarLayout::OrderChanged, base::Unretained(this)));
+@@ -591,16 +594,8 @@ class FloatingToolbarLayout : public vie
+           changed = true;
+         }
+       }
+-      if (changed) {
+-        auto* manager = group->GetAnimatingLayoutManager();
+-        if (host_view()->GetWidget() && host_view()->GetWidget()->dragged_view() &&
+-            manager->animation_duration().is_zero()) {
+-          manager->SetAnimationDuration(base::Milliseconds(250));
+-          restore_.Start(FROM_HERE, base::Milliseconds(350), this,
+-                         &FloatingToolbarLayout::RestoreDuration);
+-        }
++      if (changed)
+         group->InvalidateLayout();
+-      }
+     }
+     // Defer preference writes until the native controls have finished attaching.
+     if (!profile_->IsOffTheRecord() && preview_.empty() && !items.empty() &&
+@@ -640,23 +635,77 @@ class FloatingToolbarLayout : public vie
+   base::OneShotTimer remember_;
+   std::vector<std::string> preview_;
+ 
+-
+-  void RestoreDuration() {
+-    if (host_view()->GetWidget() && host_view()->GetWidget()->dragged_view()) {
+-      restore_.Start(FROM_HERE, base::Milliseconds(350), this,
+-                     &FloatingToolbarLayout::RestoreDuration);
+-      return;
+-    }
+-    for (views::View* child : host_view()->children()) {
+-      if (child->GetProperty(views::kElementIdentifierKey) ==
+-          kToolbarExtensionsContainerElementId) {
+-        auto* group = views::AsViewClass<ToolbarIconContainerView>(child);
+-        if (group)
+-          group->GetAnimatingLayoutManager()->SetAnimationDuration(base::TimeDelta());
++  // The pinned and extension groups animate their own children. Move direct
++  // siblings on the same curve, leaving the host size and hit-test plan at
++  // their final values. A reversal starts at the last displayed position.
++  struct Position {
++    base::WeakPtr<views::Button> button;
++    gfx::Rect from;
++    gfx::Rect to;
++  };
++  std::vector<Position> positions_;
++  gfx::SlideAnimation motion_{this};
++  int previous_width_ = -1;
++
++  void LayoutImpl() override {
++    auto layout = GetProposedLayout(host_view()->size());
++    std::vector<Position> next;
++    bool changed = false;
++    bool moving = false;
++    auto* widget = host_view()->GetWidget();
++    for (const auto& entry : layout.child_layouts) {
++      auto* button = views::Button::AsButton(entry.child_view);
++      if (!button || !entry.visible || IsMenu(*button) ||
++          (widget && widget->dragged_view() == button))
++        continue;
++      auto old = std::ranges::find_if(positions_, [button](const Position& pos) {
++        return pos.button.get() == button;
++      });
++      const bool existing = old != positions_.end() &&
++          previous_width_ == grid_width_ && button->GetVisible() &&
++          button->size() == entry.bounds.size();
++      const gfx::Rect from = existing ? button->bounds() : entry.bounds;
++      changed |= !existing || old->to != entry.bounds;
++      moving |= from != entry.bounds;
++      next.push_back({button->GetWeakPtr(), from, entry.bounds});
++    }
++    if (changed || positions_.size() != next.size()) {
++      previous_width_ = grid_width_;
++      positions_ = std::move(next);
++      motion_.Reset();
++      if (moving && widget && widget->IsVisible() &&
++          gfx::Animation::ShouldRenderRichAnimation())
++        motion_.Show();
++    }
++    if (motion_.is_animating()) {
++      const double progress = motion_.GetCurrentValue();
++      for (auto& entry : layout.child_layouts) {
++        for (const auto& pos : positions_) {
++          if (pos.button.get() != entry.child_view || pos.from == pos.to)
++            continue;
++          if (grid_width_ && pos.from.y() != pos.to.y()) {
++            entry.bounds = sidebar_toolbar::WrapSlot(
++                grid_width_, pos.from.x() - grid_inset_, pos.from.y(),
++                pos.to.x() - grid_inset_, pos.to.y(), progress);
++            entry.bounds.Offset(grid_inset_, 0);
++          } else {
++            entry.bounds = gfx::Tween::RectValueBetween(progress, pos.from, pos.to);
++          }
++          break;
++        }
+       }
+     }
++    ApplyLayout(layout);
+   }
+-  base::OneShotTimer restore_;
++
++  void AnimationProgressed(const gfx::Animation*) override {
++    InvalidateHost(false);
++  }
++
++  void AnimationEnded(const gfx::Animation*) override {
++    InvalidateHost(false);
++  }
++
+   int grid_width_ = 0;
+   int grid_inset_ = 0;
+   int optional_width_ = 0;

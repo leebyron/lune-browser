@@ -1,0 +1,159 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -522,6 +522,12 @@ class FloatingToolbarWidget : public vie
+                 ->drag_image_window_);
+   }
+ 
++  // The widget's dragged_view() is cleared at mouse-up. The weak source
++  // survives through landing and presentation of the restored button.
++  const views::View* DropTargetButton() const {
++    return drag_source_ ? drag_source_.get() : dragged_view();
++  }
++
+   void ObserveContentsLayout() {
+     contents_observation_.Observe(GetContentsView());
+   }
+@@ -1400,6 +1406,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+   base::WeakPtr<views::Button> _highlightedButton;
+   __weak NSView* _trackingView;
+   NSTrackingArea* _trackingArea;
++  NSTrackingArea* _footerTrackingArea;
+   BridgedContentView* _viewsContent;
+ }
+ - (void)trackButtonsInView:(NSView*)view {
+@@ -1425,6 +1432,20 @@ void DrawSidebarToolbarHighlight(NSWindo
+   view.frame = _controls.bounds;
+ }
+ - (void)setFlat:(BOOL)flat {
++  // When the transparent padding passes input to the browser, keep tracking
++  // on the parent surface so re-entering the buttons restores input.
++  if (flat && !_footerTrackingArea) {
++    _footerTrackingArea = [[NSTrackingArea alloc]
++        initWithRect:NSZeroRect
++             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved |
++                     NSTrackingActiveAlways | NSTrackingInVisibleRect
++               owner:self
++            userInfo:nil];
++    [self addTrackingArea:_footerTrackingArea];
++  } else if (!flat && _footerTrackingArea) {
++    [self removeTrackingArea:_footerTrackingArea];
++    _footerTrackingArea = nil;
++  }
+   _effect.hidden = flat;
+   if (flat) {
+     _backdrop.hidden = YES;
+@@ -1493,6 +1514,15 @@ void DrawSidebarToolbarHighlight(NSWindo
+   auto* widget =
+       views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(self.controlsWindow));
+   const bool dragging = FloatingToolbarWidget::IsDraggingOrLanding(widget);
++  if (_footerTrackingArea && self.controlsWindow && !self.sliding) {
++    // Preserve native corner and sidebar resize gestures. During a reorder
++    // the full padding remains a valid destination, even outside the grid.
++    const CGFloat inset = sidebar_toolbar::kEdgeInset;
++    const NSRect grid = NSInsetRect(window.frame, inset, inset);
++    const bool pass_through = !dragging && !NSPointInRect(pointer, grid);
++    if (window.ignoresMouseEvents != pass_through)
++      window.ignoresMouseEvents = pass_through;
++  }
+   const bool receives_pointer =
+       !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window) &&
+       WindowReceivesToolbarPointer(window, pointer);
+@@ -1515,7 +1545,12 @@ void DrawSidebarToolbarHighlight(NSWindo
+       action->SetFloatingPillShowsOriginalColor(show_original_color);
+     }
+   }
+-  if (!receives_pointer || dragging) {
++  // Keep the same native highlight under the dragged button, then let
++  // pointer hit testing take over without clearing the fill in between.
++  const auto* drop_target = dragging && _footerTrackingArea
++      ? static_cast<FloatingToolbarWidget*>(widget)->DropTargetButton()
++      : nullptr;
++  if (!drop_target && (!receives_pointer || dragging)) {
+     [self setHighlightedButton:nullptr];
+     return;
+   }
+@@ -1526,7 +1561,8 @@ void DrawSidebarToolbarHighlight(NSWindo
+     }
+     const NSRect screen_bounds =
+         gfx::ScreenRectToNSRect(button->GetBoundsInScreen());
+-    if (!NSPointInRect(pointer, screen_bounds)) {
++    if (drop_target ? button.get() != drop_target
++                    : !NSPointInRect(pointer, screen_bounds)) {
+       continue;
+     }
+     NSView* surface = _effect.hidden ? _material : _controls;
+@@ -1547,8 +1583,9 @@ void DrawSidebarToolbarHighlight(NSWindo
+     _highlight.flat = _effect.hidden;
+     _highlight.needsDisplay = YES;
+     _highlight.frame = frame;
+-    _highlight.pressed = button->GetState() == views::Button::STATE_PRESSED ||
+-                         (_effect.hidden && (NSEvent.pressedMouseButtons & 1));
++    _highlight.pressed =
++        !drop_target && (button->GetState() == views::Button::STATE_PRESSED ||
++                         (_effect.hidden && (NSEvent.pressedMouseButtons & 1)));
+     [self setHighlightedButton:button.get()];
+     return;
+   }
+@@ -7366,17 +7403,16 @@ void BrowserFrameViewMac::UpdateFloating
+       ? std::max(sidebar_toolbar::kButtonSize,
+                  browser_view->GetSidebarView()->width() - 2 * sidebar_toolbar::kEdgeInset)
+       : 0;
+-  // Include the footer padding in the native drag destination without
+-  // stealing resize gestures at the window edges outside a drag.
++  // Keep the drop area in the child window at all times. Resizing it at
++  // mouse-up can present the new origin with the previous compositor frame.
+   const bool dragging_action = FloatingToolbarWidget::IsDraggingOrLanding(
+       floating_toolbar_widget_.get());
+-  const int drag_inset =
+-      in_sidebar && dragging_action ? sidebar_toolbar::kEdgeInset : 0;
+-  toolbar_layout->SetGridWidth(grid_width, drag_inset);
++  const int grid_inset = in_sidebar ? sidebar_toolbar::kEdgeInset : 0;
++  toolbar_layout->SetGridWidth(grid_width, grid_inset);
+   if (auto* strip = static_cast<VerticalTabStripRegionView*>(browser_view->GetSidebarView())) {
+     strip->footer()->SetToolbarHeight(
+         in_sidebar ? std::max(0, toolbar_contents->GetPreferredSize().height() -
+-                                    2 * drag_inset) : 0);
++                                    2 * grid_inset) : 0);
+   }
+   const int menu_width = toolbar_layout->MenuWidth();
+   const int optional_width = bar_region.width() -
+@@ -8064,8 +8100,16 @@ void BrowserFrameViewMac::UpdateFloating
+     }
+     const bool sliding = in_sidebar && view->GetSideChromeRevealRatio() < 1;
+     floating_toolbar_material_.sliding = sliding;
+-    material_host->SetBoundsRect(bounds);
+-    window.ignoresMouseEvents = hosted_content || sliding;
++    // Only the child window includes the drop padding. Keep its parent
++    // input host off the sidebar splitter and window resize perimeter.
++    const int padding = in_sidebar ? sidebar_toolbar::kEdgeInset : 0;
++    floating_toolbar_material_.controlsInsets =
++        NSEdgeInsetsMake(-padding, -padding, -padding, -padding);
++    gfx::Rect button_bounds = bounds;
++    button_bounds.Inset(padding);
++    material_host->SetBoundsRect(button_bounds);
++    if (!in_sidebar || sliding)
++      window.ignoresMouseEvents = hosted_content || sliding;
+     floating_toolbar_material_.controlsWindow = window;
+     if (hosted_content) {
+       floating_drag_region_.toolbarBounds =
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -22,6 +22,7 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/image/image_skia_operations.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/views/controls/button/label_button_border.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
+@@ -111,7 +112,9 @@ void SetFloatingToolbarDropPlaceholder(v
+ 
+ void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+                                          gfx::Canvas& canvas) {
+-  if (!HasFloatingToolbarDropPlaceholder(view)) {
++  // The sidebar uses its native hover view throughout the drag and landing.
++  if (!HasFloatingToolbarDropPlaceholder(view) ||
++      views::FooterPopupDirection(view.GetWidget())) {
+     return;
+   }
+   gfx::Rect bounds = view.GetLocalBounds();

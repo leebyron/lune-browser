@@ -1,0 +1,428 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "ui/views/animation/animation_delegate_views.h"
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
+ #include "ui/accessibility/ax_action_data.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+@@ -310,7 +311,7 @@ class FooterTargeter final : public view
+ };
+ 
+ class FloatingToolbarLayout : public views::LayoutManagerBase,
+-                              public gfx::AnimationDelegate {
++                              public views::AnimationDelegateViews {
+  public:
+   int GridInset() const { return grid_inset_; }
+ 
+@@ -331,6 +332,10 @@ class FloatingToolbarLayout : public vie
+     return 0;
+   }
+ 
++  int GlassViewportWidth() const {
++    return optional_width_ + MenuWidth();
++  }
++
+   void SetWidthBudget(int optional_width, bool show_menu) {
+     if (optional_width_ == optional_width && show_menu_ == show_menu) {
+       return;
+@@ -340,7 +345,10 @@ class FloatingToolbarLayout : public vie
+     InvalidateHost(true);
+   }
+ 
+-  explicit FloatingToolbarLayout(Profile* profile) : profile_(profile) {
++  // Use the action widget's compositor clock, like the nested action and
++  // extension layouts, so all three sample the same frame time.
++  FloatingToolbarLayout(Profile* profile, views::View* root)
++      : views::AnimationDelegateViews(root), profile_(profile) {
+     motion_.SetSlideDuration(base::Milliseconds(300));
+     motion_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
+     registrar_.Init(profile->GetPrefs());
+@@ -378,7 +386,8 @@ class FloatingToolbarLayout : public vie
+     const int current = it - items.begin();
+     const int last = static_cast<int>(items.size()) - 1;
+     int next = 0;
+-    const int x = host_view()->GetMirroredXInView(point.x()) - grid_inset_;
++    const int x = host_view()->GetMirroredXInView(point.x()) -
++                  (grid_width_ ? grid_inset_ : host_view()->width() - target_width_);
+     if (grid_width_) {
+       const sidebar_toolbar::Grid grid(grid_width_, count);
+       next = std::min(last, grid.DropIndex(x, point.y() - grid_inset_, current));
+@@ -613,8 +622,12 @@ class FloatingToolbarLayout : public vie
+           continue;
+         auto it = std::ranges::find(items, button, &Item::button);
+         gfx::Rect bounds = it == items.end() ? gfx::Rect() : it->bounds;
+-        if (!grid_width_ && !bounds.IsEmpty())
++        if (!grid_width_ && !bounds.IsEmpty()) {
++          // Give nested animation managers right-aligned targets too. A
++          // change before an icon must not start two opposing animations.
++          bounds.Offset(area.width() - layout.host_size.width(), 0);
+           bounds.ClampToCenteredSize(button->GetPreferredSize());
++        }
+         auto* previous = button->GetProperty(sidebar_toolbar::kActionSlot);
+         if (!previous || *previous != bounds) {
+           button->SetProperty(sidebar_toolbar::kActionSlot, bounds);
+@@ -662,78 +675,167 @@ class FloatingToolbarLayout : public vie
+   base::OneShotTimer remember_;
+   std::vector<std::string> preview_;
+ 
+-  // The pinned and extension groups animate their own children. Move direct
+-  // siblings on the same curve, leaving the host size and hit-test plan at
+-  // their final values. A reversal starts at the last displayed position.
++  // Glass positions are relative to the trailing edge. Never round the
++  // origin and the local offset separately for a stationary neighbor.
+   struct Position {
+     base::WeakPtr<views::Button> button;
+     gfx::Rect from;
+     gfx::Rect to;
++    float opacity = 1;
++  };
++  struct Departure {
++    gfx::ImageSkia image;
++    gfx::Rect bounds;
++    float opacity;
+   };
+   std::vector<Position> positions_;
++  std::vector<Departure> departures_;
+   gfx::SlideAnimation motion_{this};
+   int previous_width_ = -1;
+-  int previous_strip_width_ = 0;
+-  int group_offset_ = 0;
+-  int group_start_ = 0;
++  int start_width_ = 0;
++  int target_width_ = 0;
+ 
+-  void LayoutImpl() override {
+-    auto layout = GetProposedLayout(host_view()->size());
+-    std::vector<Position> next;
+-    // Glass is anchored on the right. Its left edge shifts immediately
+-    // when buttons are added or removed. Preserve the old screen position.
+-    const int width = layout.host_size.width();
+-    const int shift = !grid_width_ && previous_width_ == 0 &&
+-                              previous_strip_width_ && width
+-                          ? width - previous_strip_width_
+-                          : 0;
+-    previous_strip_width_ = width;
+-    if (grid_width_ || !width)
+-      group_offset_ = 0;
+-    bool changed = shift != 0;
+-    bool moving = shift != 0 || group_offset_ != 0;
++  double Progress() const {
++    return motion_.is_animating() ? motion_.GetCurrentValue() : 1.;
++  }
++
++  int CurrentWidth() const {
++    return gfx::Tween::IntValueBetween(Progress(), start_width_, target_width_);
++  }
++
++  void PrepareMotion(const views::ProposedLayout& layout) {
+     auto* widget = host_view()->GetWidget();
++    const int width = layout.host_size.width();
++    const bool same_strip = previous_width_ == grid_width_;
++    bool changed = !same_strip || width != target_width_;
++    std::vector<Position> next;
+     for (const auto& entry : layout.child_layouts) {
+       auto* button = views::Button::AsButton(entry.child_view);
+-      if (!button || !entry.visible || IsMenu(*button) ||
+-          (widget && widget->dragged_view() == button))
++      if (!button || !entry.visible || IsMenu(*button))
+         continue;
+       auto old = std::ranges::find_if(positions_, [button](const Position& pos) {
+         return pos.button.get() == button;
+       });
+-      const bool existing = old != positions_.end() &&
+-          previous_width_ == grid_width_ && button->GetVisible() &&
+-          button->size() == entry.bounds.size();
+-      gfx::Rect from = existing ? button->bounds() : entry.bounds;
+-      if (existing)
+-        from.Offset(shift, 0);
+-      changed |= !existing || old->to != entry.bounds;
+-      moving |= from != entry.bounds;
+-      next.push_back({button->GetWeakPtr(), from, entry.bounds});
+-    }
+-    if (changed || positions_.size() != next.size()) {
+-      previous_width_ = grid_width_;
+-      positions_ = std::move(next);
+-      group_start_ = group_offset_ + shift;
+-      motion_.Reset();
+-      if (moving && widget && widget->IsVisible() &&
+-          gfx::Animation::ShouldRenderRichAnimation())
+-        motion_.Show();
+-    }
+-    group_offset_ = 0;
+-    if (motion_.is_animating()) {
+-      const double progress = motion_.GetCurrentValue();
+-      // Group children animate in local coordinates. Move the group itself
+-      // even if none of its children changed slots within it.
+-      group_offset_ = gfx::Tween::IntValueBetween(progress, group_start_, 0);
+-      for (auto& entry : layout.child_layouts) {
+-        if (views::AsViewClass<ToolbarIconContainerView>(entry.child_view)) {
+-          entry.bounds.Offset(group_offset_, 0);
++      const bool source = widget && widget->dragged_view() == button;
++      const bool existing = old != positions_.end() && same_strip && !source;
++      gfx::Rect to = entry.bounds;
++      if (!grid_width_)
++        to.Offset(-width, 0);
++      changed |= old == positions_.end() || old->to != to;
++      gfx::Rect from = existing ? button->bounds() : to;
++      if (existing && !grid_width_)
++        from.Offset(-host_view()->width(), 0);
++      float opacity = 1;
++      if (!source && !existing) {
++        opacity = 0;
++        from.Offset(grid_width_ ? -12 : 12, 0);
++      } else if (existing && old->opacity < 1) {
++        opacity = std::lerp(old->opacity, 1.f, static_cast<float>(Progress()));
++      }
++      next.push_back({button->GetWeakPtr(), from, to, opacity});
++    }
++    if (!changed && positions_.size() == next.size())
++      return;
++
++    // Keep a picture of a departing icon. Its real button must immediately
++    // stop taking input and remain hidden according to its preference.
++    departures_.clear();
++    for (const auto& old : positions_) {
++      auto* button = old.button.get();
++      if (!button || button->parent() != host_view())
++        continue;
++      if (old.opacity < 1 && button->layer() &&
++          !(widget && widget->dragged_view() == button))
++        button->layer()->SetOpacity(1);
++      const auto* entry = layout.GetLayoutFor(button);
++      if (entry && !entry->visible) {
++        if (auto* label = views::AsViewClass<views::LabelButton>(button)) {
++          departures_.push_back({label->GetImage(views::Button::STATE_NORMAL),
++                                 button->bounds(),
++                                 std::lerp(old.opacity, 1.f,
++                                           static_cast<float>(Progress()))});
++        }
++      }
++    }
++    const int previous = CurrentWidth();
++    const bool resize = !grid_width_ && width != target_width_;
++    previous_width_ = grid_width_;
++    start_width_ = previous;
++    target_width_ = width;
++    positions_ = std::move(next);
++    motion_.Reset();
++    // Programmatic popup anchors need their final screen rect immediately.
++    const bool popup = resize && std::ranges::any_of(Plan(), &Item::anchor);
++    if (same_strip && previous && width && widget && widget->IsVisible() &&
++        !popup && gfx::Animation::ShouldRenderRichAnimation()) {
++      motion_.Show();
++    }
++    host_view()->SchedulePaint();
++  }
++
++ public:
++  int PresentedWidth() {
++    PrepareMotion(GetProposedLayout(host_view()->size()));
++    return CurrentWidth();
++  }
++
++  bool IsResizing() const {
++    return !grid_width_ && motion_.is_animating() && start_width_ != target_width_;
++  }
++
++  void PaintDepartures(gfx::Canvas* canvas) const {
++    if (!motion_.is_animating())
++      return;
++    const double t = Progress();
++    for (const auto& icon : departures_) {
++      if (icon.image.isNull())
++        continue;
++      auto center = icon.bounds.CenterPoint();
++      center.Offset(gfx::Tween::IntValueBetween(t, 0, grid_width_ ? -12 : 12), 0);
++      canvas->DrawImageInt(icon.image, center.x() - icon.image.width() / 2,
++                          center.y() - icon.image.height() / 2,
++                          static_cast<uint8_t>(255 * icon.opacity * (1 - t) * (1 - t)));
++    }
++  }
++
++ private:
++  void LayoutImpl() override {
++    auto layout = GetProposedLayout(host_view()->size());
++    PrepareMotion(layout);
++    const double progress = Progress();
++    for (auto& entry : layout.child_layouts) {
++      auto* button = views::Button::AsButton(entry.child_view);
++      if (!entry.visible)
++        continue;
++      if (!button) {
++        if (!grid_width_) {
++          const int viewport = GlassViewportWidth();
++          entry.bounds.set_x(host_view()->width() - viewport);
++          entry.bounds.set_width(viewport);
++          entry.available_size = views::SizeBounds(entry.bounds.size());
++        }
++        continue;
++      }
++      if (!grid_width_)
++        entry.bounds.Offset(host_view()->width() - target_width_, 0);
++      if (IsMenu(*button))
++        continue;
++      if (host_view()->GetWidget() && host_view()->GetWidget()->dragged_view() == button)
++        continue;
++      for (auto& pos : positions_) {
++        if (pos.button.get() != button)
+           continue;
++        if (pos.opacity < 1) {
++          if (!button->layer()) {
++            button->SetPaintToLayer();
++            button->layer()->SetFillsBoundsOpaquely(false);
++          }
++          button->layer()->SetOpacity(std::lerp(pos.opacity, 1.f,
++                                               static_cast<float>(progress)));
++          if (progress == 1)
++            pos.opacity = 1;
+         }
+-        for (const auto& pos : positions_) {
+-          if (pos.button.get() != entry.child_view || pos.from == pos.to)
+-            continue;
++        if (progress < 1 && pos.from != pos.to) {
+           if (grid_width_ && pos.from.y() != pos.to.y()) {
+             entry.bounds = sidebar_toolbar::WrapSlot(
+                 grid_width_, pos.from.x() - grid_inset_, pos.from.y(),
+@@ -741,16 +843,29 @@ class FloatingToolbarLayout : public vie
+             entry.bounds.Offset(grid_inset_, 0);
+           } else {
+             entry.bounds = gfx::Tween::RectValueBetween(progress, pos.from, pos.to);
++            if (!grid_width_)
++              entry.bounds.Offset(host_view()->width(), 0);
+           }
+-          break;
+         }
++        break;
+       }
+     }
+     ApplyLayout(layout);
++    if (!departures_.empty()) {
++      host_view()->SchedulePaint();
++      if (!motion_.is_animating())
++        departures_.clear();
++    }
+   }
+ 
+   void AnimationProgressed(const gfx::Animation*) override {
+     InvalidateHost(false);
++    // The glass belongs to the parent widget. Waiting for its next layout
++    // lets the action strip paint a frame ahead of the left glass edge.
++    if (IsResizing() && host_view()->GetWidget()) {
++      if (auto* owner = host_view()->GetWidget()->parent())
++        owner->LayoutRootViewIfNecessary();
++    }
+   }
+ 
+   void AnimationEnded(const gfx::Animation*) override {
+@@ -768,7 +883,12 @@ class FloatingToolbarLayout : public vie
+ class FloatingActionsRoot : public views::View, public views::DragController {
+  public:
+   explicit FloatingActionsRoot(Profile* profile) : profile_(profile) {
+-    layout_ = SetLayoutManager(std::make_unique<FloatingToolbarLayout>(profile));
++    layout_ = SetLayoutManager(std::make_unique<FloatingToolbarLayout>(profile, this));
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::View::OnPaint(canvas);
++    layout_->PaintDepartures(canvas);
+   }
+ 
+   ~FloatingActionsRoot() override {
+@@ -1886,6 +2006,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+ - (void)updateHighlight;
+ - (void)trackButtonsInView:(NSView*)view;
+ - (void)hostViewsContent:(BridgedContentView*)view;
++- (void)setViewportWidth:(CGFloat)width;
+ - (void)setFlat:(BOOL)flat;
+ - (BOOL)hostsViewsContent;
+ - (void)setButtons:(const std::vector<views::View*>&)buttons;
+@@ -1918,9 +2039,12 @@ void DrawSidebarToolbarHighlight(NSWindo
+ }
+ - (void)hostViewsContent:(BridgedContentView*)view {
+   _viewsContent = view;
+-  view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  view.autoresizingMask = NSViewMinXMargin | NSViewHeightSizable;
+   [_controls addSubview:view];
+-  view.frame = _controls.bounds;
++}
++- (void)setViewportWidth:(CGFloat)width {
++  _viewsContent.frame = NSMakeRect(NSWidth(_controls.bounds) - width, 0,
++                                   width, NSHeight(_controls.bounds));
+ }
+ - (void)setFlat:(BOOL)flat {
+   // When the transparent padding passes input to the browser, keep tracking
+@@ -2030,7 +2154,9 @@ void DrawSidebarToolbarHighlight(NSWindo
+       WindowReceivesToolbarPointer(window, pointer);
+   bool pill_hovered = false;
+   if (receives_pointer) {
+-    const NSRect bounds = _trackingView.bounds;
++    const NSRect bounds = _viewsContent
++        ? [_controls convertRect:_controls.bounds toView:_trackingView]
++        : _trackingView.bounds;
+     const NSPoint local =
+         [_trackingView convertPoint:[window convertPointFromScreen:pointer]
+                            fromView:nil];
+@@ -7941,7 +8067,9 @@ void BrowserFrameViewMac::UpdateFloating
+         std::max(0, optional_width - (menu_width == 0 ? kFloatingControlGap : 0)),
+         optional_width >= 0);
+   }
+-  int toolbar_width = toolbar_contents->GetPreferredSize().width();
++  int toolbar_width = in_sidebar || dragging_action
++                          ? toolbar_contents->GetPreferredSize().width()
++                          : toolbar_layout->PresentedWidth();
+   if (dragging_action) {
+     // Drag placeholders must not move the glass or its drop targets.
+     toolbar_width = std::max(toolbar_width,
+@@ -8617,8 +8745,15 @@ void BrowserFrameViewMac::UpdateFloating
+     // Only the child window includes the drop padding. Keep its parent
+     // input host off the sidebar splitter and window resize perimeter.
+     const int padding = in_sidebar ? sidebar_toolbar::kEdgeInset : 0;
++    // AppKit can move the glass one frame before Views submits a resized
++    // backing surface. Keep the embedded surface at the available width
++    // and let the glass clip it. Only the pill participates in hit testing.
++    auto* actions_layout = static_cast<FloatingToolbarLayout*>(
++        floating_toolbar_widget_->GetContentsView()->GetLayoutManager());
++    const int viewport = hosted_content
++        ? std::max(width, actions_layout->GlassViewportWidth()) : width;
+     floating_toolbar_material_.controlsInsets =
+-        NSEdgeInsetsMake(-padding, -padding, -padding, -padding);
++        NSEdgeInsetsMake(-padding, width - viewport - padding, -padding, -padding);
+     gfx::Rect button_bounds = bounds;
+     button_bounds.Inset(padding);
+     material_host->SetBoundsRect(button_bounds);
+@@ -8631,21 +8766,24 @@ void BrowserFrameViewMac::UpdateFloating
+                                      fromView:floating_toolbar_material_];
+     }
+     views::View::ConvertRectToScreen(view, &bounds);
+-    const bool layout_changed =
++    gfx::Rect viewport_bounds = bounds;
++    viewport_bounds.Inset(gfx::Insets::TLBR(0, width - viewport, 0, 0));
++    if (hosted_content)
++      [floating_toolbar_material_ setViewportWidth:viewport];
++    const auto old_bounds = floating_toolbar_widget_->GetWindowBoundsInScreen();
++    const bool layout_changed = old_bounds.size() != viewport_bounds.size() ||
+         floating_toolbar_target_bounds_.size() != bounds.size();
+-    // Position the child window before showing it; only opacity is animated.
+-    if (bounds != floating_toolbar_target_bounds_ ||
+-        !floating_toolbar_presented_) {
+-      floating_toolbar_widget_->SetBounds(bounds);
+-      floating_toolbar_target_bounds_ = bounds;
+-    }
++    if (old_bounds != viewport_bounds || !floating_toolbar_presented_)
++      floating_toolbar_widget_->SetBounds(viewport_bounds);
++    floating_toolbar_target_bounds_ = bounds;
+     if (in_sidebar) {
+       ClipSlidingControls(window, GetWidget()->GetNativeWindow().GetNativeNSWindow(),
+                           sliding);
+       window.contentView.alphaValue = view->GetSideChromeRevealRatio();
+     }
+     floating_toolbar_widget_->LayoutRootViewIfNecessary();
+-    if (layout_changed || !floating_toolbar_presented_) {
++    if (!floating_toolbar_presented_ ||
++        (layout_changed && !actions_layout->IsResizing())) {
+       // Finish the nested layouts against their new slot widths before paint
+       // or pointer feedback sees the previous set of controls.
+       view->toolbar()->AbortToolbarContainerAnimationsForZenReveal();
