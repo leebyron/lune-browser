@@ -1,0 +1,37 @@
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ 
++#include "base/containers/lru_cache.h"
++#include "base/no_destructor.h"
+ #include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+@@ -185,6 +187,12 @@ bool PlatformSupportsNativeFrameMaterial
+ }
+ 
+ gfx::ImageSkia NativeSidebarFallbackGlobe(SkColor color) {
++  // Sidebar and menu painting run on the UI thread. The geometry and
++  // symbol weight are fixed, leaving only the requested tint to vary.
++  static base::NoDestructor<base::LRUCache<SkColor, gfx::ImageSkia>> cache(4);
++  if (auto it = cache->Get(color); it != cache->end()) {
++    return it->second;
++  }
+   constexpr int kArtworkSize = 14;
+   const auto globe = NativeToolbarSymbolForName(
+       "globe", /*size=*/20, color, /*symbol_point_size=*/kArtworkSize,
+@@ -194,7 +202,11 @@ gfx::ImageSkia NativeSidebarFallbackGlob
+   }
+   gfx::Rect slot(globe.size());
+   slot.ClampToCenteredSize(gfx::Size(gfx::kFaviconSize, gfx::kFaviconSize));
+-  return gfx::ImageSkiaOperations::ExtractSubset(globe, slot);
++  auto icon = gfx::ImageSkiaOperations::ExtractSubset(globe, slot);
++  if (!icon.isNull()) {
++    cache->Put(color, icon);
++  }
++  return icon;
+ }
+ 
+ #if !BUILDFLAG(IS_MAC)
