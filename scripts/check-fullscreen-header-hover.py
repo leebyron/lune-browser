@@ -36,7 +36,7 @@ def check(source, arch):
     assert 'return fullscreen_chrome_top_offset_;' in frame
     assert 'background->SetBoundsRect(bounds);' in frame
     assert frame.index('background->SetBoundsRect(bounds);') < frame.index(
-        'bounds.Inset(gfx::Insets::TLBR(header_clearance, 0, 0, 0));')
+        'bounds.Inset(gfx::Insets::TLBR(header_clearance, 0, footer_clearance, 0));')
     tab_layout = (views / 'frame/layout/browser_view_tabbed_layout_impl.cc').read_text()
     assert 'top_offset = 0;\n        fullscreen_content_inset = frame->GetFloatingChromeTopOffset();' in tab_layout
     sidebar_layout = (views / 'frame/vertical_tab_strip_region_view.cc').read_text()
@@ -51,7 +51,14 @@ def check(source, arch):
     assert re.search(r'UpdateZenModeReveal\(IsPointInZenTopTrigger\(cursor\),\s+'
                      r'IsPointInZenSideTrigger\(cursor\)\)', gap)
     assert 'helium::IsPointerInNativeWindowHoverArea(this, true)' in view
-    assert 'poll_cursor &= GetWidget()->IsActive()' in view
+    assert 'const bool active = GetWidget()->IsActive() &&' in view
+    assert 'helium::SetNativeProximityMonitoring(this, active)' in view
+    assert 'poll_cursor = active && !monitoring;' in view
+    assert 'helium::SetNativeProximityMonitoring(this, false)' in view
+    assert 'addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved' in frame
+    assert '[NSEvent removeMonitor:global_]' in frame
+    start = frame.index('  void Moved() {', frame.index('class NativeProximityMonitor {'))
+    moved = frame[start:frame.index('  void Schedule() {', start)]
     sidebar = frame[frame.index('void BrowserFrameViewMac::UpdateFloatingSidebar('):]
     assert '!fullscreen_utils::IsInContentFullscreen(view->browser())' in sidebar[:450]
     eligibility = view[view.index('bool BrowserView::ShouldDrawVerticalTabStrip()'):]
@@ -178,6 +185,7 @@ struct BrowserView {
   const BrowserView* browser() const { return this; }
   bool IsVerticalTabStripRightAligned() const { return right; }
   bool ShouldDrawTabStrip() const { return tabstrip; }
+  BrowserView* browser_widget() { return this; }
   const FrameView* GetFrameView() const { return &frame; }
   int width() const { return 1920; }
   BrowserWindowInterface::Type GetType() const { return type; }
@@ -210,6 +218,20 @@ NSDictionary* WindowInfo(CGRect bounds, int level) {
 namespace helium {
 ''' + constants + '\n' + geometry + '\n' + methods + r'''
 }
+struct Proximity {
+  struct Handle {
+    BrowserView* view;
+    BrowserView* get() const { return view; }
+    BrowserView* operator->() const { return view; }
+    explicit operator bool() const { return view != nullptr; }
+  } view_;
+  NSRect bounds_;
+  int zone_ = 0;
+  bool bounds_dirty_ = false;
+  int updates = 0;
+  void Schedule() { ++updates; }
+''' + moved + r'''
+};
 #undef NSEvent
 using namespace helium;
 ''' + eligibility + old_trigger_width + '\n' + side_trigger + r'''
@@ -266,6 +288,29 @@ int main() { @autoreleasepool {
   TestWindow* window=[TestWindow new]; window.screen=screen; window.contentView=content;
   window.windowNumber = 12;
   Widget widget{window}; BrowserView view{&widget};
+  // Exercise the production event filter separately from the final hit tests.
+  view.fullscreen = false;
+  Proximity monitor{{&view}, NSMakeRect(100, 100, 1920, 1080)};
+  auto move = [&](CGFloat x, CGFloat y, int count) {
+    pointer = NSMakePoint(100 + x, 1180 - y);
+    monitor.Moved();
+    assert(monitor.updates == count);
+  };
+  move(-17, 500, 0);
+  move(-16, 500, 1);
+  move(-10, 510, 1);
+  move(-17, 510, 2);
+  move(500, -17, 2);
+  move(500, -16, 3);
+  move(112, -10, 3);
+  move(111, -10, 4);
+  move(1808, -10, 5);
+  move(500, 500, 6);
+  move(1936, 500, 7);
+  move(1937, 500, 8);
+  monitor.bounds_dirty_ = true;
+  move(-10, 500, 8);
+  view.fullscreen = true;
   assert(NativeFullscreenTopControlsOffset(nullptr)==0);
   assert(!IsPointerAboveNativeFullscreenContent(nullptr,0));
   const int menu_level = CGWindowLevelForKey(kCGMainMenuWindowLevelKey);

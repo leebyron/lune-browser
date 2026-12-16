@@ -31,14 +31,15 @@ struct BrowserView {
 bool Present(BrowserView* browser_view, Header* floating_address_bar_,
              bool customize_open, bool dragging, bool resizing,
              bool window_menu_open, bool in_rail, bool in_sidebar_header,
-             bool within_retention, bool editing, bool bubble_open) {
+             bool within_retention, bool editing, bool bubble_open,
+             bool in_sidebar = false, bool tab_search_open = false) {
 '''
 fixture = r'''
   return present;
 }
 int main() { @autoreleasepool {
   Header* header = [[Header alloc] init];
-  for (unsigned mask = 0; mask < (1u << 12); ++mask) {
+  for (unsigned mask = 0; mask < (1u << 14); ++mask) {
     auto bit = [mask](unsigned n) { return bool(mask & (1u << n)); };
     BrowserView browser{bit(0), bit(1)};
     const bool customize=bit(2), dragging=bit(3), resizing=bit(4), menu=bit(5);
@@ -46,14 +47,16 @@ int main() { @autoreleasepool {
     const bool retention=bit(9), editing=bit(10), bubble=bit(11);
     header.presented = previous;
     const bool actual = Present(&browser, header, customize, dragging, resizing,
-                               menu, rail, sidebar, retention, editing, bubble);
+                               menu, rail, sidebar, retention, editing, bubble, bit(12), bit(13));
     bool expected;
-    if (browser.menu || browser.pinned || customize)
+    if (bit(12))
+      expected = editing;
+    else if (browser.menu || browser.pinned || customize)
       expected = true;
     else if (dragging || resizing || menu)
       expected = previous;
     else
-      expected = rail || sidebar || retention || editing || (previous && bubble);
+      expected = rail || sidebar || retention || editing || (previous && (bubble || bit(13)));
     if (actual != expected) {
       fprintf(stderr, "FAIL mask=%u: dragging=%d previous=%d actual=%d expected=%d\n",
               mask, dragging, previous, actual, expected);
@@ -71,7 +74,7 @@ int main() { @autoreleasepool {
   if (update(true, false) || update(true, true) || update(false, false) ||
       !update(false, true) || !update(true, false) || update(false, false))
     return 2;
-  puts("PASS: 4096 production presentation states; hidden/visible drag retention, explicit reveals, resize/menu holds and release transitions");
+  puts("PASS: 16384 production presentation states; hidden/visible drag retention, explicit reveals, resize/menu holds and release transitions");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix='lune-header-drag-') as temp:
