@@ -1,0 +1,1088 @@
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -39,6 +39,7 @@
+ #include "chrome/common/extensions/api/settings_private.h"
+ #include "chrome/common/interface_font_pref_names.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
+ #include "chrome/browser/ui/helium/page_top_window_drag_pref.h"
+ #include "chrome/common/sidebar_tab_drag_pref_names.h"
+ #include "chrome/common/tab_loading_progress_pref_names.h"
+@@ -244,6 +245,7 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kHeliumVerticalPinnedTabsPerRow] =
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kHeliumZenMode] = settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kPinnedSidebarOpacity] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kHeliumZenModeSidebarPinned] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)["helium.browser.sidebar_toolbar"] = settings_api::PrefType::kBoolean;
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.css
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.css
+@@ -36,3 +36,9 @@
+ #toolbarRow {
+   border-top: var(--cr-separator-line);
+ }
++
++<if expr="is_macosx">
++.cr-row:has(> #pinnedSidebarOpacity) {
++  background-color: transparent;
++}
++</if>
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -119,6 +119,16 @@ export function getHtml(this: SettingsAp
+     </settings-toggle-button>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
++        Sidebar opacity
++      </div>
++      <settings-slider id="pinnedSidebarOpacity" snap-value="70"
++          pref-key="helium.browser.pinned_sidebar_opacity"
++          min="0" max="100" decimal-places="1"
++          label-aria="Sidebar opacity">
++      </settings-slider>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
+         $i18n{pinnedTabsPerRow}
+       </div>
+       <settings-dropdown-menu id="pinnedTabsPerRow"
+--- a/chrome/browser/resources/settings/controls/settings_slider.ts
++++ b/chrome/browser/resources/settings/controls/settings_slider.ts
+@@ -222,6 +222,9 @@ export class SettingsSliderElement exten
+   }
+ 
+   protected getRoleDescription_(): string {
++    if (!this.labelMin && !this.labelMax) {
++      return '';
++    }
+     return loadTimeData.getStringF(
+         'settingsSliderRoleDescription', this.labelMin, this.labelMax);
+   }
+--- a/chrome/browser/resources/side_panel/customize_chrome/appearance.css
++++ b/chrome/browser/resources/side_panel/customize_chrome/appearance.css
+@@ -164,6 +164,19 @@ cr-theme-color-picker {
+ }
+ 
+ <if expr="is_macosx">
++#pinnedSidebarOpacity {
++  display: block;
++  padding: var(--sp-card-padding);
++}
++
++#pinnedSidebarOpacity cr-slider {
++  --cr-slider-active-color: var(--color-sys-primary);
++  --cr-slider-knob-color: var(--color-sys-primary);
++  --cr-slider-container-color: color-mix(in srgb, var(--color-sys-primary) 24%, transparent);
++  --cr-slider-ripple-color: color-mix(in srgb, var(--color-sys-primary) 20%, transparent);
++  margin-inline: -16px;
++}
++
+ #contentAwareChrome {
+   margin-block-end: 0;
+   padding: var(--sp-card-padding);
+--- a/chrome/browser/resources/side_panel/customize_chrome/appearance.html.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/appearance.html.ts
+@@ -34,6 +34,15 @@ export function getHtml(this: Appearance
+     label="${this.thirdPartyThemeName_}"
+     label-description="$i18n{currentTheme}">
+ </customize-chrome-hover-button>
++<if expr="is_macosx">
++<div id="pinnedSidebarOpacity">
++  <span id="opacityLabel">Sidebar opacity</span>
++  <cr-slider decimal-places="1" snap-value="70" min="0" max="100" aria-labelledby="opacityLabel"
++      .value="${this.pinnedSidebarOpacity_}"
++      @cr-slider-value-changed="${this.onPinnedSidebarOpacityCrSliderValueChanged_}">
++  </cr-slider>
++</div>
++</if>
+ <div id="contentAwareChrome" class="sp-card-content sp-inset-settings-row"
+ <if expr="is_macosx">
+     @click="${this.onContentAwareChromeClick_}"
+--- a/chrome/browser/resources/side_panel/customize_chrome/appearance.ts
++++ b/chrome/browser/resources/side_panel/customize_chrome/appearance.ts
+@@ -9,9 +9,11 @@ import 'chrome://resources/cr_components
+ import 'chrome://resources/cr_components/theme_color_picker/theme_color_picker.js';
+ import 'chrome://resources/cr_components/managed_dialog/managed_dialog.js';
+ import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_slider/cr_slider.js';
+ import 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
+ 
+ import {getInstance as getAnnouncerInstance} from 'chrome://resources/cr_elements/cr_a11y_announcer/cr_a11y_announcer.js';
++import type {CrSliderElement} from 'chrome://resources/cr_elements/cr_slider/cr_slider.js';
+ import type {CrToggleElement} from 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
+ import {I18nMixinLit} from 'chrome://resources/cr_elements/i18n_mixin_lit.js';
+ import {assert} from 'chrome://resources/js/assert.js';
+@@ -60,6 +62,7 @@ export class AppearanceElement extends A
+   static override get properties() {
+     return {
+       theme_: {type: Object},
++      pinnedSidebarOpacity_: {type: Number},
+       editThemeButtonText_: {type: String},
+ 
+       thirdPartyThemeId_: {
+@@ -97,6 +100,7 @@ export class AppearanceElement extends A
+   }
+ 
+   protected accessor theme_: Theme|undefined;
++  protected accessor pinnedSidebarOpacity_: number = 70;
+   protected accessor editThemeButtonText_: string = '';
+   protected accessor thirdPartyThemeId_: string|null = null;
+   protected accessor thirdPartyThemeName_: string|null = null;
+@@ -127,6 +131,10 @@ export class AppearanceElement extends A
+     super.connectedCallback();
+ 
+     this.listenerIds_ = [
++      this.apiProxy_.callbackRouter.pinnedSidebarOpacityChanged.addListener(
++          opacity => {
++            this.pinnedSidebarOpacity_ = opacity;
++          }),
+       this.apiProxy_.callbackRouter.setTheme.addListener(theme => {
+         this.theme_ = theme;
+       }),
+@@ -337,6 +345,11 @@ export class AppearanceElement extends A
+   // </if>
+ 
+   // <if expr="is_macosx">
++  protected onPinnedSidebarOpacityCrSliderValueChanged_(e: Event) {
++    const slider = e.currentTarget as CrSliderElement;
++    this.apiProxy_.handler.setPinnedSidebarOpacity(slider.value);
++  }
++
+   protected onContentAwareChromeClick_() {
+     this.$.contentAwareChromeToggle.click();
+   }
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/common/helium_command_bar_pref_names.h"
+ #include "chrome/common/interface_font_pref_names.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
+ #include "chrome/common/sidebar_tab_drag_pref_names.h"
+ #include "chrome/common/sidebar_width_prefs.h"
+ #include "chrome/common/tab_loading_progress_pref_names.h"
+@@ -238,6 +239,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref(prefs::kShowBackButton, true);
+   registry->RegisterBooleanPref(prefs::kShowReloadButton, true);
+   registry->RegisterBooleanPref("helium.browser.sidebar_toolbar", false);
++  registry->RegisterDoublePref(prefs::kPinnedSidebarOpacity, 70.0);
+   registry->RegisterBooleanPref(prefs::kHeliumContentAwareChrome, true);
+   registry->RegisterBooleanPref(prefs::kShowAvatarButton, false);
+   registry->RegisterBooleanPref(prefs::kShowExtensionsButton, true);
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -94,6 +94,7 @@
+ #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h"
++#include "chrome/browser/ui/views/helium/sidebar_button_feedback.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/global_media_controls/media_dialog_view.h"
+ #include "chrome/browser/ui/views/helium/native_popover_components.h"
+@@ -131,6 +132,7 @@
+ #include "chrome/browser/web_applications/web_app_provider.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/omnibox/browser/autocomplete_classifier.h"
+@@ -1329,6 +1331,28 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ }  // namespace
+ 
++namespace {
++
++// Both flat rows live in AppKit hosts, outside the sidebar's Views subtree.
++// Resolve hover and press from the same sidebar as its tab rows.
++void DrawSidebarToolbarHighlight(NSWindow* window, NSRect bounds, BOOL pressed) {
++  auto* browser = window ? BrowserView::GetBrowserViewForNativeWindow(
++                               gfx::NativeWindow(window))
++                         : nullptr;
++  if (auto* sidebar = browser ? browser->GetSidebarView() : nullptr) {
++    if (auto color = helium::NativeGlassColor(
++            sidebar, helium::NativeGlassColorRole::kHover)) {
++      const SkColor fill = helium::SidebarButtonFill(*color, pressed);
++      [skia::SkColorToSRGBNSColor(fill) setFill];
++      [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:6 yRadius:6] fill];
++      return;
++    }
++  }
++  helium::toolbar_button::DrawHighlight(bounds, pressed, true);
++}
++
++}  // namespace
++
+ @interface HeliumToolbarHighlight : NSView
+ @property(nonatomic) BOOL flat;
+ @property(nonatomic) BOOL pressed;
+@@ -1343,7 +1367,11 @@ bool WindowReceivesToolbarPointer(NSWind
+   self.needsDisplay = YES;
+ }
+ - (void)drawRect:(NSRect)dirtyRect {
+-  helium::toolbar_button::DrawHighlight(self.bounds, self.pressed, self.flat);
++  if (self.flat) {
++    DrawSidebarToolbarHighlight(self.window, self.bounds, self.pressed);
++  } else {
++    helium::toolbar_button::DrawHighlight(self.bounds, self.pressed, false);
++  }
+ }
+ - (void)setPressed:(BOOL)pressed {
+   if (_pressed != pressed) {
+@@ -1512,8 +1540,10 @@ bool WindowReceivesToolbarPointer(NSWind
+                relativeTo:nil];
+     }
+     _highlight.flat = _effect.hidden;
++    _highlight.needsDisplay = YES;
+     _highlight.frame = frame;
+-    _highlight.pressed = button->GetState() == views::Button::STATE_PRESSED;
++    _highlight.pressed = button->GetState() == views::Button::STATE_PRESSED ||
++                         (_effect.hidden && (NSEvent.pressedMouseButtons & 1));
+     [self setHighlightedButton:button.get()];
+     return;
+   }
+@@ -1671,14 +1701,18 @@ bool WindowReceivesToolbarPointer(NSWind
+ }
+ - (void)drawRect:(NSRect)dirtyRect {
+   const bool active = helium::IsNativeToolbarWindowActive(self.window);
+-  NSColor* tint = active && self.enabled
+-                      ? [self activeToolbarTint]
+-                      : NSColor.disabledControlTextColor;
++  const BOOL flat = [self.superview isKindOfClass:HeliumFlatHeaderControls.class];
++  const BOOL pressed = active && (NSEvent.pressedMouseButtons & 1) &&
++                       (self.cell.isHighlighted || (flat && [self isPointerOverButton]));
++  NSColor* tint = NSColor.disabledControlTextColor;
++  if (active && self.enabled) {
++    tint = flat
++               ? helium::toolbar_button::SidebarIconTint(pressed, self.hoverAmount)
++               : [self activeToolbarTint];
++  }
+   if (self.contentTintColor != tint && ![self.contentTintColor isEqual:tint]) {
+     self.contentTintColor = tint;
+   }
+-  const BOOL pressed = active && self.cell.isHighlighted &&
+-                       (NSEvent.pressedMouseButtons & 1);
+   if (active && !self.bordered && self.enabled &&
+       (pressed || [self isPointerOverButton])) {
+     // A button only fills the hover circle if it owns the entire glass
+@@ -1687,8 +1721,8 @@ bool WindowReceivesToolbarPointer(NSWind
+     const bool standalone = [pill isKindOfClass:HeliumGlassContent.class] &&
+         NSEqualRects(self.frame, pill.bounds);
+     if ([pill isKindOfClass:HeliumFlatHeaderControls.class]) {
+-      helium::toolbar_button::DrawHighlight(
+-          helium::toolbar_button::HighlightRect(self.bounds), pressed, true);
++      DrawSidebarToolbarHighlight(
++          self.window, helium::toolbar_button::HighlightRect(self.bounds), pressed);
+     } else {
+       helium::toolbar_button::DrawHighlight(
+           ToolbarHighlightRect(self.bounds, standalone), pressed, false);
+@@ -1744,8 +1778,33 @@ bool WindowReceivesToolbarPointer(NSWind
+ // A material-only view must leave the parent Views resize area and native
+ // traffic lights interactive; the separate child widget owns the tab controls.
+ @interface HeliumSidebarSurface : HeliumGlassSurface
++- (void)updateSidebarFill:(BrowserView*)browser;
+ @end
+-@implementation HeliumSidebarSurface
++@implementation HeliumSidebarSurface {
++  NSView* _fill;
++}
++- (void)updateSidebarFill:(BrowserView*)browser {
++  if (!browser->GetColorProvider())
++    return;
++  if (!_fill) {
++    // Above the page-sampling glass, below the separate controls widget.
++    _fill = [[NSView alloc] initWithFrame:_material.bounds];
++    _fill.wantsLayer = YES;
++    _fill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [_material addSubview:_fill];
++  }
++  const double opacity = browser->GetProfile()->GetPrefs()->GetDouble(
++      prefs::kPinnedSidebarOpacity);
++  NSColor* base = skia::SkColorToSRGBNSColor(
++      helium::NativePinnedSidebarBackgroundColor(*browser));
++  _fill.layer.backgroundColor =
++      [base colorWithAlphaComponent:std::clamp(opacity, 0.0, 100.0) / 100.0].CGColor;
++}
++- (void)updateBackdrop {
++  [super updateBackdrop];
++  // The theme fill already limits how much page color comes through.
++  _backdrop.alphaValue = .3;
++}
+ - (BOOL)usesHeaderShadow {
+   return NO;
+ }
+@@ -2725,6 +2784,12 @@ ToolbarButton* NativeToolbarMenuButton(b
+ }
+ - (BOOL)gestureRecognizer:(NSGestureRecognizer*)recognizer
+     shouldAttemptToRecognizeWithEvent:(NSEvent*)event {
++  // AppKit delays NSButton tracking during menu recognition. Paint the
++  // physical down state without changing click or hold dispatch.
++  if (event.type == NSEventTypeLeftMouseDown &&
++      [self.superview isKindOfClass:HeliumFlatHeaderControls.class]) {
++    self.needsDisplay = YES;
++  }
+   // Control-click must continue opening its menu immediately.
+   return self.enabled && self.onContextMenu &&
+          (!self.canShowContextMenu || self.canShowContextMenu(self)) &&
+@@ -6413,6 +6478,8 @@ void BrowserFrameViewMac::OnThemeChanged
+   floating_toolbar_material_.themeTintColor = tint;
+   floating_sidebar_material_.themeTintColor =
+       helium::NativeSidebarGlassTintColor(GetBrowserView());
++  [(HeliumSidebarSurface*)floating_sidebar_material_
++      updateSidebarFill:GetBrowserView()];
+   floating_side_panel_close_.themeTintColor = tint;
+   // Detached controls are a separate widget and must repaint when only the
+   // theme palette changes, including while the popover is hidden.
+@@ -8375,6 +8442,14 @@ void BrowserFrameViewMac::UpdateFloating
+     sidebar->header_view()->UpdateFloatingHeaderLayout();
+   }
+   const bool pinned = view->IsZenModeSideChromePinnedForLayout();
++  const bool right = view->IsVerticalTabStripRightAligned();
++  const gfx::Rect side = eligible && pinned
++      ? views::View::ConvertRectToTarget(sidebar, view, sidebar->GetLocalBounds())
++      : gfx::Rect();
++  helium::SetPinnedSidebarMaterialBounds(
++      view->GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++      side.IsEmpty() ? 0 : (right ? view->width() - side.x() : side.right()),
++      right);
+   auto* input =
+       static_cast<views::NativeViewHost*>(pinned_sidebar_input_host_.view());
+   if (input) {
+@@ -8405,7 +8480,6 @@ void BrowserFrameViewMac::UpdateFloating
+     return;
+   }
+   const bool detached = !pinned;
+-  const bool right = view->IsVerticalTabStripRightAligned();
+   const int top_offset = TopUIFullscreenYOffset();
+   const bool show_toggle = view->GetProfile()->GetPrefs()->GetBoolean(
+       prefs::kShowVerticalTabsCollapseButton);
+@@ -8442,8 +8516,6 @@ void BrowserFrameViewMac::UpdateFloating
+           [[HeliumSidebarDivider alloc] initWithFrame:NSZeroRect];
+       divider->Attach(gfx::NativeView(pinned_sidebar_divider_));
+     }
+-    const gfx::Rect side = views::View::ConvertRectToTarget(
+-        sidebar, view, sidebar->GetLocalBounds());
+     divider->SetBounds(right ? side.x() : side.right() - 1, 0, 1,
+                        view->height());
+     pinned_sidebar_divider_.rightAligned = right;
+@@ -8510,6 +8582,7 @@ void BrowserFrameViewMac::UpdateFloating
+     floating_sidebar_material_.contentAware =
+         view->GetProfile()->GetPrefs()->GetBoolean(prefs::kHeliumContentAwareChrome);
+     floating_sidebar_material_.appearance = FloatingChromeAppearance(view);
++    [(HeliumSidebarSurface*)floating_sidebar_material_ updateSidebarFill:view];
+     // Exclude the actual native controls (8 pt inset + 36 pt height), not the
+     // whole header. Layout margins belong to the tab layout, not the child
+     // window clip; excluding them here can cut off the top of New Tab.
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -268,6 +268,7 @@ void BrowserNativeWidgetMac::OnWidgetDes
+     chrome::RemoveCommandObserver(browser_view_->browser(), IDC_FORWARD, this);
+   }
+   touch_bar_delegate_ = nullptr;
++  [helium::NativeFrameSidebarMaterial(background_view_) removeFromSuperview];
+   [background_view_ removeFromSuperview];
+   background_view_ = nil;
+   paint_as_active_subscription_ = {};
+@@ -763,6 +764,8 @@ void BrowserNativeWidgetMac::EndInputCon
+ 
+ void BrowserNativeWidgetMac::OnWidgetThemeChanged(views::Widget* widget) {
+   NativeWidgetMac::OnWidgetThemeChanged(widget);
++  // The primary theme hue can change even if the toolbar color is unchanged.
++  last_theme_color_.reset();
+   UpdateBackground();
+ }
+ 
+@@ -916,6 +919,7 @@ void BrowserNativeWidgetMac::UpdateGlass
+ 
+   if (!is_glass_eligible) {
+     if (background_view_) {
++      [helium::NativeFrameSidebarMaterial(background_view_) removeFromSuperview];
+       [background_view_ removeFromSuperview];
+       background_view_ = nil;
+     }
+@@ -927,9 +931,14 @@ void BrowserNativeWidgetMac::UpdateGlass
+   if (!background_view_) {
+     background_view_ =
+         helium::CreateNativeFrameMaterialBackgroundView(content_view.bounds);
++    // The bridge sorts direct NSVisualEffectView children behind the
++    // Chromium compositor. Keep both effects at that level.
+     [content_view addSubview:background_view_
+                   positioned:NSWindowBelow
+                   relativeTo:nil];
++    [content_view addSubview:helium::NativeFrameSidebarMaterial(background_view_)
++                  positioned:NSWindowBelow
++                  relativeTo:nil];
+   }
+ }
+ 
+@@ -951,6 +960,6 @@ void BrowserNativeWidgetMac::UpdateBackg
+ 
+   last_color_mode_ = color_mode;
+   last_theme_color_ = theme_color;
+-  helium::UpdateNativeFrameMaterialBackgroundView(background_view_, color_mode,
+-                                                  theme_color);
++  helium::UpdateNativeFrameMaterialBackgroundView(
++      background_view_, color_mode, theme_color, browser_view_);
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -268,6 +268,7 @@
+ #include "chrome/common/channel_info.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -1232,6 +1233,18 @@ BrowserView::BrowserView(BrowserWindowIn
+       base::BindRepeating(&BrowserView::OnZenModeTopChromePinnedPrefChanged,
+                           base::Unretained(this)));
+   registrar_.Add(
++      prefs::kPinnedSidebarOpacity,
++      base::BindRepeating(
++          [](BrowserView* view) {
++            if (view->vertical_tab_strip_region_view_) {
++              view->vertical_tab_strip_region_view_->SchedulePaint();
++              if (auto* frame = view->GetFrameView()) {
++                frame->UpdateFloatingAddressBar();
++              }
++            }
++          },
++          base::Unretained(this)));
++  registrar_.Add(
+       prefs::kHeliumContentAwareChrome,
+       base::BindRepeating(&BrowserView::UpdateZenModeRevealFromCursor,
+                           base::Unretained(this)));
+--- a/chrome/browser/ui/views/frame/custom_corners.cc
++++ b/chrome/browser/ui/views/frame/custom_corners.cc
+@@ -13,7 +13,10 @@
+ #include "ui/gfx/scoped_canvas.h"
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
++#include "components/prefs/pref_service.h"
+ #endif
+ 
+ CustomCorners::CustomCorners(BrowserView& browser_view)
+@@ -70,6 +73,13 @@ void CustomCorners::PaintPath(gfx::Canva
+     SkColor color;
+ #if BUILDFLAG(IS_MAC)
+     if (std::holds_alternative<NativeSidebarTheme>(color_choice.color)) {
++      // Fullscreen glass samples a darker backdrop. Keep the original solid
++      // theme fill there and resume the profile opacity when windowed.
++      if (!browser_view().IsFullscreen()) {
++        const double opacity = browser_view().GetProfile()->GetPrefs()->GetDouble(
++            prefs::kPinnedSidebarOpacity);
++        color_choice.opacity *= std::clamp(opacity, 0.0, 100.0) / 100.0f;
++      }
+       color = helium::NativePinnedSidebarBackgroundColor(browser_view());
+     } else
+ #endif
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -445,8 +445,7 @@ void VerticalTabStripRegionView::SetFloa
+   native_glass = style == FloatingStyle::kDetached &&
+                  browser->IsZenModeEnabledForLayout() &&
+                  browser->IsVerticalAddressBarInSidebar();
+-  // Use the same opaque theme backing in a window and in app fullscreen
+-  // so AppKit's backdrop cannot change the mounted sidebar's shade.
++  // The pinned fill handles fullscreen opacity at paint time.
+   stable_native_backing = style != FloatingStyle::kDetached &&
+                           browser->IsZenModeSideChromePinnedForLayout() &&
+                           helium::ShouldUseNativeFrameMaterials(browser);
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.h
+@@ -52,10 +52,16 @@ void StyleNativeNoticeGlass(NSView* surf
+ 
+ NSView* CreateNativeFrameMaterialBackgroundView(NSRect frame);
+ 
++NSView* NativeFrameSidebarMaterial(NSView* background_view);
++
++// Reserve a separate behind-window material for the mounted sidebar.
++void SetPinnedSidebarMaterialBounds(NSWindow* window, CGFloat width, bool right);
++
+ void UpdateNativeFrameMaterialBackgroundView(
+     NSView* background_view,
+     ui::ColorProviderKey::ColorMode color_mode,
+-    SkColor theme_color);
++    SkColor theme_color,
++    BrowserView* browser);
+ 
+ }  // namespace helium
+ 
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -34,6 +34,7 @@
+ #include "chrome/browser/ui/views/helium/native_download_progress.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h"
++#include "ui/views/bubble/footer_popup_direction.h"
+ #include "chrome/browser/ui/views/helium/native_frame_separator.h"
+ #include "chrome/browser/ui/views/helium/native_popover_row_metrics.h"
+ #include "chrome/browser/ui/views/helium/native_ublock_toolbar_icon.h"
+@@ -1217,19 +1218,28 @@ NSColor* NativeSidebarGlassTintColor(Bro
+ // NSVisualEffectView intercepts hit testing even when added below the
+ // WebContents NSViews. Returning nil here lets clicks pass through to the
+ // sibling subviews that are supposed to receive them.
+-@interface HeliumFrameMaterialBackgroundView : NSVisualEffectView
++@interface HeliumBackgroundEffect : NSVisualEffectView
++@end
++
++@implementation HeliumBackgroundEffect
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
++@interface HeliumFrameMaterialBackgroundView : HeliumBackgroundEffect
++@property(nonatomic, strong) NSVisualEffectView* sidebarMaterial;
++@property(nonatomic, strong) NSView* sidebarTint;
+ @property(nonatomic, strong) NSView* neutralOverlay;
+ @property(nonatomic, strong) NSView* themeTintOverlay;
+ @end
+ 
+ @implementation HeliumFrameMaterialBackgroundView
+ 
++@synthesize sidebarMaterial = _sidebarMaterial;
++@synthesize sidebarTint = _sidebarTint;
+ @synthesize neutralOverlay = _neutralOverlay;
+ @synthesize themeTintOverlay = _themeTintOverlay;
+-
+-- (NSView*)hitTest:(NSPoint)point {
+-  return nil;
+-}
+ @end
+ 
+ namespace helium {
+@@ -1238,8 +1248,21 @@ NSView* CreateNativeFrameMaterialBackgro
+   HeliumFrameMaterialBackgroundView* material_view =
+       [[HeliumFrameMaterialBackgroundView alloc] initWithFrame:frame];
+   material_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+-  material_view.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+-  material_view.state = NSVisualEffectStateActive;
++  // Sibling materials keep the window tint out of the sidebar without
++  // changing the rest of the frame or compositing two blurs in series.
++  material_view.sidebarMaterial =
++      [[HeliumBackgroundEffect alloc] initWithFrame:NSZeroRect];
++  material_view.sidebarMaterial.material = NSVisualEffectMaterialHUDWindow;
++  material_view.sidebarMaterial.hidden = YES;
++  material_view.sidebarTint =
++      CreateFrameMaterialTintView(NSZeroRect, [NSColor clearColor]);
++  [material_view.sidebarMaterial addSubview:material_view.sidebarTint];
++  for (NSVisualEffectView* effect in @[
++         material_view, material_view.sidebarMaterial
++       ]) {
++    effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++    effect.state = NSVisualEffectStateActive;
++  }
+ 
+   material_view.neutralOverlay =
+       CreateFrameMaterialTintView(material_view.bounds, [NSColor clearColor]);
+@@ -1250,10 +1273,40 @@ NSView* CreateNativeFrameMaterialBackgro
+   return material_view;
+ }
+ 
++NSView* NativeFrameSidebarMaterial(NSView* background_view) {
++  return base::apple::ObjCCastStrict<HeliumFrameMaterialBackgroundView>(
++      background_view).sidebarMaterial;
++}
++
++void SetPinnedSidebarMaterialBounds(NSWindow* window, CGFloat width, bool right) {
++  for (NSView* child in window.contentView.subviews) {
++    auto* host = base::apple::ObjCCast<HeliumFrameMaterialBackgroundView>(child);
++    if (!host) {
++      continue;
++    }
++    NSRect sidebar;
++    NSRect remainder;
++    NSDivideRect(window.contentView.bounds, &sidebar, &remainder,
++                 std::clamp(width, 0.0, NSWidth(window.contentView.bounds)),
++                 right ? NSMaxXEdge : NSMinXEdge);
++    if (!NSEqualRects(host.frame, remainder)) {
++      host.frame = remainder;
++    }
++    if (!NSEqualRects(host.sidebarMaterial.frame, sidebar)) {
++      host.sidebarMaterial.autoresizingMask =
++          NSViewHeightSizable | (right ? NSViewMinXMargin : NSViewMaxXMargin);
++      host.sidebarMaterial.frame = sidebar;
++      host.sidebarMaterial.hidden = NSIsEmptyRect(sidebar);
++    }
++    return;
++  }
++}
++
+ void UpdateNativeFrameMaterialBackgroundView(
+     NSView* background_view,
+     ui::ColorProviderKey::ColorMode color_mode,
+-    SkColor theme_color) {
++    SkColor theme_color,
++    BrowserView* browser) {
+   auto* material_view =
+       base::apple::ObjCCastStrict<HeliumFrameMaterialBackgroundView>(
+           background_view);
+@@ -1262,6 +1315,29 @@ void UpdateNativeFrameMaterialBackground
+   material_view.appearance =
+       [NSAppearance appearanceNamed:is_dark ? NSAppearanceNameVibrantDark
+                                             : NSAppearanceNameVibrantLight];
++  material_view.sidebarMaterial.appearance = material_view.appearance;
++  // Leave the system palette neutral. Carry the theme hue on the material
++  // itself, below the user-controlled fill and all tab state overlays.
++  const auto key = browser->browser_widget()->GetColorProviderKey();
++  NSColor* tint = nil;
++  if (key.contrast_mode != ui::ColorProviderKey::ContrastMode::kHigh &&
++      key.forced_colors == ui::ColorProviderKey::ForcedColors::kNone) {
++    // Lune has different sidebar hues in Light and Dark. Use the current
++    // toolbar hue instead of averaging both appearances' accent colors.
++    if (!key.custom_theme && !key.app_controller &&
++        key.user_color_source == ui::ColorProviderKey::UserColorSource::kBaseline &&
++        !ThemeServiceFactory::GetForProfile(browser->GetProfile())
++             ->UsingDeviceTheme()) {
++      color_utils::HSL tone;
++      color_utils::SkColorToHSL(theme_color, &tone);
++      tone.l = is_dark ? 0.36 : 0.60;
++      tint = skia::SkColorToSRGBNSColor(color_utils::HSLToSkColor(tone, 255));
++    } else {
++      tint = NativeGlassThemeTintColor(browser);
++    }
++  }
++  material_view.sidebarTint.layer.backgroundColor =
++      [tint colorWithAlphaComponent:0.24].CGColor;
+   material_view.neutralOverlay.layer.backgroundColor =
+       GetFrameMaterialNeutralOverlayColor(is_dark).CGColor;
+   material_view.themeTintOverlay.layer.backgroundColor =
+@@ -1293,13 +1369,81 @@ std::optional<SkColor> NativeGlassContro
+                                        : NativeGlassColorRole::kDisabledLabel);
+ }
+ 
++namespace {
++
++// Recover the theme's change in color from the sidebar to the tab surface.
++// A translucent overlay would dilute that change, so extrapolate it before
++// compositing. Set brightness separately to preserve contrast on live glass.
++SkColor PinnedSidebarStateOverlay(SkColor base,
++                                  SkColor target,
++                                  bool dark,
++                                  bool selected) {
++  const int red = 3 * SkColorGetR(target) - 2 * SkColorGetR(base);
++  const int green = 3 * SkColorGetG(target) - 2 * SkColorGetG(base);
++  const int blue = 3 * SkColorGetB(target) - 2 * SkColorGetB(base);
++  const int mean = (red + green + blue) / 3;
++  const int offset = (dark ? 164 : 136) - mean;
++  // Hover carries half the selection tint. Even selected rows transmit
++  // about 70% of changes in the material beneath them.
++  return SkColorSetARGB(selected ? 76 : 38, std::clamp(red + offset, 0, 255),
++                        std::clamp(green + offset, 0, 255),
++                        std::clamp(blue + offset, 0, 255));
++}
++
++std::optional<SkColor> SidebarRowOverlay(BrowserView* browser,
++                                         NativeGlassColorRole role) {
++  const auto key = browser->browser_widget()->GetColorProviderKey();
++  if (key.contrast_mode == ui::ColorProviderKey::ContrastMode::kHigh ||
++      key.forced_colors != ui::ColorProviderKey::ForcedColors::kNone) {
++    return std::nullopt;
++  }
++  const auto* colors = browser->GetColorProvider();
++  if (!colors) {
++    return std::nullopt;
++  }
++  const bool active = browser->GetWidget()->ShouldPaintAsActive();
++  const bool selected = role == NativeGlassColorRole::kSelection;
++  const SkColor target = colors->GetColor(
++      selected ? (active ? kColorTabBackgroundActiveFrameActive
++                         : kColorTabBackgroundActiveFrameInactive)
++               : (active ? kColorTabBackgroundInactiveHoverFrameActive
++                         : kColorTabBackgroundInactiveHoverFrameInactive));
++  const bool dark = key.color_mode == ui::ColorProviderKey::ColorMode::kDark;
++  return PinnedSidebarStateOverlay(
++      NativePinnedSidebarBackgroundColor(*browser), target, dark, selected);
++}
++
++}  // namespace
++
+ std::optional<SkColor> NativeGlassColor(const views::View* view,
+                                       NativeGlassColorRole role) {
+-  if (!view || !view->GetWidget() ||
+-      (!IsNativeGlassControl(view) &&
+-       role != NativeGlassColorRole::kSidebarSection)) {
++  if (!view || !view->GetWidget()) {
+     return std::nullopt;
+   }
++  const bool floating_sidebar =
++      view->GetWidget()->GetName() == "Floating sidebar controls";
++  const bool row_fill = role == NativeGlassColorRole::kSelection ||
++                        role == NativeGlassColorRole::kHover;
++  const bool glass = IsNativeGlassControl(view);
++  if (!glass && role != NativeGlassColorRole::kSidebarSection && !row_fill) {
++    return std::nullopt;
++  }
++  if (row_fill) {
++    // Detaching moves the tab content into a child widget. The flat AppKit
++    // buttons still query the original sidebar in the owning window.
++    auto* browser = BrowserView::GetBrowserViewForNativeWindow(
++        view->GetWidget()->GetNativeWindow());
++    auto* sidebar = browser ? browser->GetSidebarView() : nullptr;
++    if (sidebar && (floating_sidebar || sidebar->Contains(view)) &&
++        ShouldUseNativeFrameMaterials(browser)) {
++      if (auto color = SidebarRowOverlay(browser, role)) {
++        return color;
++      }
++    }
++    if (!glass) {
++      return std::nullopt;
++    }
++  }
+   NSView* native = view->GetWidget()->GetNativeView().GetNativeNSView();
+   __block SkColor result = SK_ColorBLACK;
+   NSAppearance* glass_appearance =
+@@ -1320,8 +1464,6 @@ std::optional<SkColor> NativeGlassColor(
+   }
+   // Resolve sidebar colors in the glass appearance using the owning window's
+   // activation. The floating controls window cannot itself become key.
+-  const bool floating_sidebar =
+-      view->GetWidget()->GetName() == "Floating sidebar controls";
+   const bool selection_role = role == NativeGlassColorRole::kSelection ||
+                               role == NativeGlassColorRole::kSelectedLabel;
+   const bool sidebar_hover_role =
+@@ -1396,10 +1538,14 @@ std::optional<SkColor> NativeGlassColor(
+         semantic = NSColor.secondaryLabelColor;
+         break;
+       case NativeGlassColorRole::kToolbarHover:
+-        semantic = toolbar_button::Tint(NO, 1);
++        semantic = views::FooterPopupDirection(view->GetWidget())
++                       ? toolbar_button::SidebarIconTint(NO, 1)
++                       : toolbar_button::Tint(NO, 1);
+         break;
+       case NativeGlassColorRole::kToolbarPressed:
+-        semantic = toolbar_button::Tint(YES, 0);
++        semantic = views::FooterPopupDirection(view->GetWidget())
++                       ? toolbar_button::SidebarIconTint(YES, 0)
++                       : toolbar_button::Tint(YES, 0);
+         break;
+       case NativeGlassColorRole::kDisabledLabel:
+         semantic = NSColor.disabledControlTextColor;
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -219,15 +219,18 @@ bool VerticalTabStyleViews::ShouldPaintT
+ 
+ SkColor VerticalTabStyleViews::GetCurrentTabBackgroundColor(
+     TabStyle::TabSelectionState selection_state) const {
+-  if (helium::IsNativeGlassControl(delegate_->GetView())) {
+-    const bool selected = selection_state != TabStyle::TabSelectionState::kInactive;
+-    const auto color = helium::NativeGlassColor(
+-        delegate_->GetView(), selected ? helium::NativeGlassColorRole::kSelection
+-                                      : helium::NativeGlassColorRole::kHover);
++  const bool selected = selection_state != TabStyle::TabSelectionState::kInactive;
++  const auto role = selected ? helium::NativeGlassColorRole::kSelection
++                             : helium::NativeGlassColorRole::kHover;
++  if (const auto color = helium::NativeGlassColor(delegate_->GetView(), role)) {
+     const float hover = static_cast<float>(delegate_->GetHoverAnimationValue());
+-    const float opacity = selected                ? 1.0f
+-                          : delegate_->IsPinned() ? 0.5f + 0.5f * hover
+-                                                  : hover;
++    if (selected) {
++      if (helium::IsNativeGlassControl(delegate_->GetView())) {
++        return *color;
++      }
++      return SkColorSetA(*color, SkColorGetA(*color) + 10 * hover);
++    }
++    const float opacity = delegate_->IsPinned() ? 0.5f + 0.5f * hover : hover;
+     return color_utils::AlphaBlend(*color, SK_ColorTRANSPARENT, opacity);
+   }
+   if (helium::ShouldUseNativeFrameMaterials(
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_page_handler.cc
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_page_handler.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_section.h"
+ #include "chrome/browser/ui/webui/webui_embedding_context.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/sidebar_opacity_pref_names.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/ntp_tiles/features.h"
+@@ -142,6 +143,10 @@ CustomizeChromePageHandler::CustomizeChr
+ 
+   pref_change_registrar_.Init(profile_->GetPrefs());
+   pref_change_registrar_.Add(
++      prefs::kPinnedSidebarOpacity,
++      base::BindRepeating(&CustomizeChromePageHandler::NotifyPinnedSidebarOpacity,
++                          base::Unretained(this)));
++  pref_change_registrar_.Add(
+       prefs::kHeliumContentAwareChrome,
+       base::BindRepeating(&CustomizeChromePageHandler::UpdateTheme,
+                           base::Unretained(this)));
+@@ -234,6 +239,17 @@ void CustomizeChromePageHandler::SetDefa
+   theme_service_->UseDefaultTheme();
+ }
+ 
++void CustomizeChromePageHandler::SetPinnedSidebarOpacity(double opacity) {
++  if (opacity >= 0.0 && opacity <= 100.0) {
++    profile_->GetPrefs()->SetDouble(prefs::kPinnedSidebarOpacity, opacity);
++  }
++}
++
++void CustomizeChromePageHandler::NotifyPinnedSidebarOpacity() {
++  page_->PinnedSidebarOpacityChanged(
++      profile_->GetPrefs()->GetDouble(prefs::kPinnedSidebarOpacity));
++}
++
+ void CustomizeChromePageHandler::SetContentAwareChrome(bool enabled) {
+ #if BUILDFLAG(IS_MAC)
+   if (base::mac::MacOSMajorVersion() >= 26) {
+@@ -354,6 +370,7 @@ void CustomizeChromePageHandler::UpdateT
+   }
+   auto theme = side_panel::mojom::Theme::New();
+ #if BUILDFLAG(IS_MAC)
++  NotifyPinnedSidebarOpacity();
+   theme->content_aware_chrome_supported = base::mac::MacOSMajorVersion() >= 26;
+   theme->content_aware_chrome =
+       profile_->GetPrefs()->GetBoolean(prefs::kHeliumContentAwareChrome);
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_page_handler.h
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome_page_handler.h
+@@ -115,6 +115,8 @@ class CustomizeChromePageHandler
+   void SetDefaultColor() override;
+   void SetFollowDeviceTheme(bool follow) override;
+   void SetContentAwareChrome(bool enabled) override;
++  void SetPinnedSidebarOpacity(double opacity) override;
++  void NotifyPinnedSidebarOpacity();
+   void SetBackgroundImage(const std::string& attribution_1,
+                           const std::string& attribution_2,
+                           const GURL& attribution_url,
+--- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome.mojom
++++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_chrome.mojom
+@@ -174,6 +174,7 @@ interface CustomizeChromePageHandler {
+   // Set that the theme should follow the device's.
+   SetFollowDeviceTheme(bool follow);
+   SetContentAwareChrome(bool enabled);
++  SetPinnedSidebarOpacity(double opacity);
+ 
+   // Removes background image.
+   RemoveBackgroundImage();
+@@ -259,6 +260,7 @@ interface CustomizeChromePage {
+ 
+   // Sets the current theme.
+   SetTheme(Theme theme);
++  PinnedSidebarOpacityChanged(double opacity);
+   // Sets whether edit theme should be enabled.
+   SetThemeEditable(bool is_theme_editable);
+   // Scrolls side panel to |section|. Possibly a response to a call to
+--- a/chrome/common/BUILD.gn
++++ b/chrome/common/BUILD.gn
+@@ -561,6 +561,7 @@ static_library("constants") {
+     "pref_font_webkit_names.h",
+     "pref_names.h",
+     "interface_font_pref_names.h",
++    "sidebar_opacity_pref_names.h",
+     "sidebar_tab_drag_pref_names.h",
+     "tab_loading_progress_pref_names.h",
+   ]
+--- /dev/null
++++ b/chrome/common/sidebar_opacity_pref_names.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_COMMON_SIDEBAR_OPACITY_PREF_NAMES_H_
++#define CHROME_COMMON_SIDEBAR_OPACITY_PREF_NAMES_H_
++
++namespace prefs {
++
++inline constexpr char kPinnedSidebarOpacity[] =
++    "helium.browser.pinned_sidebar_opacity";
++
++}  // namespace prefs
++
++#endif  // CHROME_COMMON_SIDEBAR_OPACITY_PREF_NAMES_H_
+--- a/chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h
++++ b/chrome/browser/ui/views/helium/native_toolbar_button_style_mac.h
+@@ -22,6 +22,17 @@ inline NSRect HighlightRect(NSRect slot)
+                     width, kHighlightSize);
+ }
+ 
++// Preserve the system label ink over the sidebar glass. AppKit's rollover
++// and pressed effects also gray the white glyphs in Dark appearance.
++inline NSColor* SidebarIconTint(BOOL pressed, CGFloat hover) {
++  NSColor* ink = NSColor.secondaryLabelColor;
++  if (!pressed && hover <= 0)
++    return ink;
++  const CGFloat alpha = ink.alphaComponent;
++  const CGFloat emphasis = pressed ? .85 : alpha + (.72 - alpha) * hover;
++  return [ink colorWithAlphaComponent:std::max(alpha, emphasis)];
++}
++
+ inline NSColor* Tint(BOOL pressed, CGFloat hover) {
+   NSColor* tint = NSColor.secondaryLabelColor;
+   if (pressed)
+--- a/chrome/browser/resources/settings/controls/settings_slider.html.ts
++++ b/chrome/browser/resources/settings/controls/settings_slider.html.ts
+@@ -13,6 +13,9 @@ ${this.pref?.controlledBy ? html`
+ ` : ''}
+ <div class="outer">
+   <cr-slider id="slider" ?disabled="${this.disableSlider_}"
++      .decimalPlaces="${Number(this.getAttribute('decimal-places'))}"
++      .snapValue="${this.hasAttribute('snap-value') ?
++          Number(this.getAttribute('snap-value')) : undefined}"
+       .ticks="${this.ticks}" .value="${this.sliderValue_}"
+       .markerCount="${this.markerCount_}" ?show-markers="${this.showMarkers}"
+       .max="${this.max ?? 100}" .min="${this.min ?? 0}"
+--- a/ui/webui/resources/cr_elements/cr_slider/cr_slider.ts
++++ b/ui/webui/resources/cr_elements/cr_slider/cr_slider.ts
+@@ -107,6 +107,10 @@ export class CrSliderElement extends CrS
+         type: Number,
+       },
+ 
++      // Fractional precision is independent of the keyboard increment.
++      decimalPlaces: {type: Number},
++      snapValue: {type: Number},
++
+       markerCount: {
+         type: Number,
+       },
+@@ -172,6 +176,8 @@ export class CrSliderElement extends CrS
+   accessor dragging: boolean = false;
+   accessor updatingFromKey: boolean = false;
+   accessor keyPressSliderIncrement: number = 1;
++  accessor decimalPlaces: number = 0;
++  accessor snapValue: number|undefined;
+   accessor markerCount: number = 0;
+   accessor max: number = 100;
+   accessor min: number = 0;
+@@ -324,7 +330,13 @@ export class CrSliderElement extends CrS
+     } else if (event.key === 'End') {
+       newValue = this.max;
+     } else if (this.deltaKeyMap_!.has(event.key)) {
+-      newValue = this.value + this.deltaKeyMap_!.get(event.key)!;
++      const delta = this.deltaKeyMap_!.get(event.key)!;
++      // From a fractional pointer value, start at the next whole percent
++      // in the requested direction. The key map already accounts for RTL.
++      const start = this.decimalPlaces > 0 && Math.abs(delta) === 1 ?
++          (delta > 0 ? Math.floor(this.value) : Math.ceil(this.value)) :
++          this.value;
++      newValue = start + delta;
+     }
+ 
+     if (newValue === undefined) {
+@@ -425,6 +437,10 @@ export class CrSliderElement extends CrS
+   }
+ 
+   private updateValue_(value: number): boolean {
++    if (this.decimalPlaces > 0 && !this.snaps) {
++      const scale = 10 ** this.decimalPlaces;
++      value = Math.round(value * scale) / scale;
++    }
+     if (this.snaps) {
+       // Skip update if |value| has not passed the next value .8 units away.
+       // The value will update as the drag approaches the next value.
+@@ -448,9 +464,19 @@ export class CrSliderElement extends CrS
+   private updateValueFromClientX_(clientX: number) {
+     const rect = this.$.container.getBoundingClientRect();
+     let ratio = (clientX - rect.left) / rect.width;
+-    if (this.isRtl_()) {
++    const rtl = this.isRtl_();
++    if (rtl) {
+       ratio = 1 - ratio;
+     }
++    // Keep the pointer detent five CSS pixels wide on either side of
++    // the configured value, regardless of track width or direction.
++    if (this.snapValue !== undefined && this.max > this.min) {
++      const target = (this.snapValue - this.min) / (this.max - this.min);
++      const x = rect.left + (rtl ? 1 - target : target) * rect.width;
++      if (Math.abs(clientX - x) <= 5) {
++        ratio = target;
++      }
++    }
+     if (this.updateValue_(ratio * (this.max - this.min) + this.min)) {
+       this.fire('cr-slider-value-changed');
+     }
+--- a/chrome/browser/ui/views/helium/BUILD.gn
++++ b/chrome/browser/ui/views/helium/BUILD.gn
+@@ -37,6 +37,7 @@ source_set("native_frame_materials") {
+   sources = [
+     "native_frame_materials.cc",
+     "native_frame_materials.h",
++    "sidebar_button_feedback.h",
+   ]
+ 
+   deps = [
+--- /dev/null
++++ b/chrome/browser/ui/views/helium/sidebar_button_feedback.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_HELIUM_SIDEBAR_BUTTON_FEEDBACK_H_
++#define CHROME_BROWSER_UI_VIEWS_HELIUM_SIDEBAR_BUTTON_FEEDBACK_H_
++
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace helium {
++
++inline SkColor SidebarButtonFill(SkColor hover, bool pressed) {
++  // Keep the hover hue and lift its opacity slightly. Leave stronger
++  // accessibility colors intact.
++  return pressed && SkColorGetA(hover) < 52 ? SkColorSetA(hover, 52) : hover;
++}
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_VIEWS_HELIUM_SIDEBAR_BUTTON_FEEDBACK_H_
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.cc
+@@ -8,6 +8,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/helium/sidebar_button_feedback.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -86,9 +87,11 @@ void VerticalNewTabButton::OnPaintBackgr
+       helium::NativeGlassColor(this, helium::NativeGlassColorRole::kHover);
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+-  flags.setColor(native_color.value_or(GetColorProvider()->GetColor(
++  const bool pressed = GetState() == STATE_PRESSED && native_color.has_value();
++  const SkColor hover = native_color.value_or(GetColorProvider()->GetColor(
+       active ? kColorTabBackgroundInactiveHoverFrameActive
+-             : kColorTabBackgroundInactiveHoverFrameInactive)));
++             : kColorTabBackgroundInactiveHoverFrameInactive));
++  flags.setColor(helium::SidebarButtonFill(hover, pressed));
+   canvas->DrawRoundRect(
+       gfx::RectF(GetLocalBounds()),
+       GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
+--- a/ui/webui/resources/cr_elements/cr_slider/cr_slider.css
++++ b/ui/webui/resources/cr_elements/cr_slider/cr_slider.css
+@@ -167,9 +167,8 @@
+ }
+ 
+ #knob {
+-  background-color: rgb(var(--cr-slider-knob-color-rgb));
++  background-color: var(--cr-slider-knob-color, rgb(var(--cr-slider-knob-color-rgb)));
+   border-radius: 50%;
+-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, .4);
+   height: 10px;
+   outline: none;
+   position: relative;
+@@ -247,7 +246,6 @@
+ :host([disabled_]) #knob {
+   background-color: var(--cr-slider-disabled-color);
+   border: 2px solid var(--cr-slider-knob-disabled-color);
+-  box-shadow: unset;
+ }
+ 
+ :host([disabled_]):host-context([webui-refresh-2026]) #knob {
+--- a/ui/webui/resources/cr_components/theme_color_picker/theme_hue_slider_dialog.css
++++ b/ui/webui/resources/cr_components/theme_color_picker/theme_hue_slider_dialog.css
+@@ -119,7 +119,6 @@ cr-slider::part(knob)::after {
+   background: hsl(var(--knob-hue_), 100%, 50%);
+   border: solid 4px var(--color-theme-color-picker-hue-slider-handle, white);
+   border-radius: 50%;
+-  box-shadow: var(--cr-elevation-1);
+   transform: translate(-50%, -50%);
+   z-index: 1;
+ }
