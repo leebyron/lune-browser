@@ -71,13 +71,16 @@ struct MediaButton {
 };
 struct View {
   View* owner = nullptr;
-  std::vector<View*> children;
+  std::vector<View*> children_;
+  const auto& children() const { return children_; }
+  int visibility_updates = 0;
+  void UpdateContainerVisibility() { ++visibility_updates; }
   View* parent() { return owner; }
   void ReorderChildView(View* child, int index) {
-    auto found = std::find(children.begin(), children.end(), child);
-    assert(found != children.end());
-    children.erase(found);
-    children.insert(children.begin() + index, child);
+    auto found = std::find(children_.begin(), children_.end(), child);
+    assert(found != children_.end());
+    children_.erase(found);
+    children_.insert(children_.begin() + index, child);
   }
 };
 struct ToolbarView {
@@ -86,6 +89,8 @@ struct ToolbarView {
   View* sidebar_controls_host_ = nullptr;
   std::vector<int> floating_controls_state_;
   View* home_ = nullptr;
+  View* app_menu_button_ = nullptr;
+  View* extensions_container_ = nullptr;
   View* media_button_view_ = nullptr;
   void InvalidateLayout() {}
   void OnShowMediaButtonChanged();
@@ -151,21 +156,24 @@ int main() {
     View host, home, media, extensions, more;
     for (auto* view : {&home, &media, &extensions, &more}) view->owner = &host;
     toolbar.home_ = &home;
+    toolbar.app_menu_button_ = &more;
+    toolbar.extensions_container_ = &extensions;
     for (bool webui : {false, true}) {
       View webui_owner;
       webui_owner.owner = &host;
       View* media_owner = webui ? &webui_owner : &media;
       toolbar.media_button_view_ = media_owner;
-      host.children = {&extensions, &home, &more, media_owner};
+      host.children_ = {&more, &extensions, &home, media_owner};
       toolbar.Arrange(&host);
-      assert((host.children == std::vector<View*>{media_owner, &home, &extensions, &more}));
+      assert((host.children_ == std::vector<View*>{media_owner, &home, &extensions, &more}));
       toolbar.Arrange(&host);
-      assert(host.children[0] == media_owner && host.children[1] == &home);
+      assert(host.children_[0] == media_owner && host.children_[1] == &home);
     }
     toolbar.media_button_view_ = nullptr;
-    host.children = {&extensions, &more, &home};
+    host.children_ = {&extensions, &more, &home};
     toolbar.Arrange(&host);
-    assert((host.children == std::vector<View*>{&home, &extensions, &more}));
+    assert((host.children_ == std::vector<View*>{&home, &extensions, &more}));
+    assert(extensions.visibility_updates == 5);
     puts("PASS: media owner precedes Home; other order preserved; no abstract-button cast");
   }
   assert(!manager.observer);

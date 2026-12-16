@@ -65,6 +65,18 @@ class LockTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unreviewed Chromium archive reconstruction'):
             lune.validate_lock(self.lock)
 
+    def test_reconstruction_is_bound_to_the_reviewed_inputs(self):
+        if 'archive_version' not in self.lock.get('chromium_forward_port', {}):
+            self.skipTest('This lock uses a matching archive')
+        for section, field in [(self.lock['components']['macos'], 'tree'),
+                               (self.lock['components']['helium'], 'commit'),
+                               (self.lock['chromium_forward_port'], 'chromium_commit'),
+                               (self.lock['chromium_forward_port'], 'archive_version'),
+                               (self.lock, 'chromium_version')]:
+            with self.subTest(field=field), patch.dict(section, {field: '0' * 40}):
+                with self.assertRaisesRegex(ValueError, 'Unreviewed Chromium archive'):
+                    lune.archive_version(self.lock)
+
     def test_reviewed_forward_port_is_valid(self):
         self.forward_port()
         lune.validate_lock(self.lock)
