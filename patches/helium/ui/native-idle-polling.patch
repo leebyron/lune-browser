@@ -1,0 +1,38 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -7507,10 +7507,12 @@ void BrowserFrameViewMac::UpdateFloating
+     UpdateFloatingWindowControls(present);
+     UpdateFloatingSidebar(present, toolbar_toggle_bounds);
+   }
+-  const bool needs_cursor_poll = browser_view->IsZenModeTopChromePinned()
+-      ? (browser_view->GetSideChromeRevealRatio() > 0 &&
+-         !browser_view->IsZenModeSideChromePinned())
+-      : (present || browser_view->GetSideChromeRevealRatio() > 0);
++  // The active window already polls for exterior proximity. A pinned
++  // sidebar cannot collapse on cursor exit and needs no retention poll.
++  const bool needs_cursor_poll =
++      (present && !browser_view->IsZenModeTopChromePinned()) ||
++      (browser_view->GetSideChromeRevealRatio() > 0 &&
++       !browser_view->IsZenModeSideChromePinned());
+   if (!needs_cursor_poll) {
+     floating_address_refresh_timer_->Stop();
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2587,6 +2587,16 @@ void BrowserView::UpdateZenModeRevealFro
+       UpdateZenModeReveal(reveal_top, reveal_side);
+       return;
+     }
++#if BUILDFLAG(IS_MAC)
++    // The floating header manages its own exit. If the sidebar already
++    // targets its resting state, there is no Views animation to collapse.
++    if (GetFrameView() && GetFrameView()->HasFloatingAddressBar() &&
++        !zen_top_chrome_animation_.IsShowing() &&
++        zen_side_chrome_animation_.IsShowing() ==
++            (IsZenModeSideChromePinned() && ShouldDrawVerticalTabStrip())) {
++      return;
++    }
++#endif
+     StartZenCollapseTimer(kZenModeHoverExitGracePeriod);
+     return;
+   }
