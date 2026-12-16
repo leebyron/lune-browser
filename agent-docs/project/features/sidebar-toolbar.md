@@ -14,6 +14,10 @@ Respect hidden controls. Raise the minimum sidebar width to fit the visible
 controls and restore the saved width when it fits. Hide the Back and Forward
 divider if either button is absent or an enabled arrow is hovered or focused.
 
+In the Views header, keep the sidebar pin at child index zero with flex
+priority 1, the same as Back and Forward. A zero priority triggers a
+[diagnostic dump during first window creation](../builds/2026-12-15-sidebar-pin-flex.md).
+
 On either side, keep the pinned sidebar’s drag target below the 52-point
 header so clicks reach Close, Minimize and Full Screen. The 10-point top
 inset applies only to a right sidebar with the toolbar outside it.
