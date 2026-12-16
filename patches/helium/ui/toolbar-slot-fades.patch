@@ -1,0 +1,119 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -235,6 +235,7 @@
+ #include "ui/views/controls/separator_painter.h"
+ #include "ui/views/controls/view_image_model.h"
+ #include "ui/views/layout/animating_layout_manager.h"
++#include "ui/views/layout/child_bounds_tween.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/flex_layout_view.h"
+ #include "ui/views/layout/layout_manager_base.h"
+@@ -601,6 +602,8 @@ class FloatingToolbarLayout : public vie
+     return layout;
+   }
+ 
++  int FadeOffset() const { return grid_width_ ? -12 : 12; }
++
+   void BeforeApplyLayout(const views::ProposedLayout& layout) override {
+     const auto items = Plan();
+     for (const auto& entry : layout.child_layouts) {
+@@ -611,6 +614,7 @@ class FloatingToolbarLayout : public vie
+         group->SetEventTargeter(std::make_unique<FooterTargeter>());
+       bool changed = group->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_;
+       group->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
++      group->SetProperty(views::kChildFadeOffset, FadeOffset());
+       auto* old = group->GetProperty(sidebar_toolbar::kActionArea);
+       const gfx::Rect area(entry.bounds.size());
+       if (!old || *old != area) {
+@@ -628,6 +632,10 @@ class FloatingToolbarLayout : public vie
+           bounds.Offset(area.width() - layout.host_size.width(), 0);
+           bounds.ClampToCenteredSize(button->GetPreferredSize());
+         }
++        if (!bounds.IsEmpty() && !button->layer()) {
++          button->SetPaintToLayer();
++          button->layer()->SetFillsBoundsOpaquely(false);
++        }
+         auto* previous = button->GetProperty(sidebar_toolbar::kActionSlot);
+         if (!previous || *previous != bounds) {
+           button->SetProperty(sidebar_toolbar::kActionSlot, bounds);
+@@ -728,7 +736,7 @@ class FloatingToolbarLayout : public vie
+       float opacity = 1;
+       if (!source && !existing) {
+         opacity = 0;
+-        from.Offset(grid_width_ ? -12 : 12, 0);
++        from.Offset(FadeOffset(), 0);
+       } else if (existing && old->opacity < 1) {
+         opacity = std::lerp(old->opacity, 1.f, static_cast<float>(Progress()));
+       }
+@@ -791,7 +799,7 @@ class FloatingToolbarLayout : public vie
+       if (icon.image.isNull())
+         continue;
+       auto center = icon.bounds.CenterPoint();
+-      center.Offset(gfx::Tween::IntValueBetween(t, 0, grid_width_ ? -12 : 12), 0);
++      center.Offset(gfx::Tween::IntValueBetween(t, 0, FadeOffset()), 0);
+       canvas->DrawImageInt(icon.image, center.x() - icon.image.width() / 2,
+                           center.y() - icon.image.height() / 2,
+                           static_cast<uint8_t>(255 * icon.opacity * (1 - t) * (1 - t)));
+@@ -949,8 +957,10 @@ class FloatingActionsRoot : public views
+       }
+       return;
+     }
+-    if (!attach)
++    if (!attach) {
+       view->ClearProperty(sidebar_toolbar::kActionArea);
++      view->ClearProperty(views::kChildFadeOffset);
++    }
+     for (views::View* child : view->children())
+       BindButtons(child, attach);
+   }
+--- a/ui/views/layout/animating_layout_manager.cc
++++ b/ui/views/layout/animating_layout_manager.cc
+@@ -34,6 +34,7 @@ DEFINE_EXPORTED_UI_CLASS_PROPERTY_TYPE(V
+ namespace views {
+ 
+ DEFINE_UI_CLASS_PROPERTY_KEY(ChildBoundsTween, kChildBoundsTween, nullptr)
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kChildFadeOffset, 0)
+ 
+ namespace {
+ 
+@@ -965,6 +966,16 @@ void AnimatingLayoutManager::UpdateCurre
+     } else if (default_fade_mode_ == FadeInOutMode::kHide) {
+       child_layout.child_view = fade_info.child_view;
+       child_layout.visible = false;
++    } else if (const int offset = host_view()->GetProperty(kChildFadeOffset)) {
++      const bool entering = fade_info.fade_type == LayoutFadeType::kFadingIn;
++      const double visible = entering ? percent : 1.0 - percent;
++      auto bounds = fade_info.reference_bounds;
++      bounds.Offset(gfx::Tween::IntValueBetween(visible, offset, 0), 0);
++      child_layout.child_view = fade_info.child_view;
++      child_layout.visible = true;
++      child_layout.bounds = Denormalize(orientation(), bounds);
++      if (auto* layer = fade_info.child_view->layer())
++        layer->SetOpacity(entering ? visible : visible * visible);
+     } else {
+       const double scale_percent =
+           fade_info.fade_type == LayoutFadeType::kFadingIn ? percent
+@@ -1163,7 +1174,8 @@ void AnimatingLayoutManager::ResolveFade
+         !IsChildIncludedInLayout(child)) {
+       SetViewVisibility(child, false);
+     }
+-    if (default_fade_mode_ == FadeInOutMode::kFadeAndSlideFromTrailingEdge &&
++    if ((default_fade_mode_ == FadeInOutMode::kFadeAndSlideFromTrailingEdge ||
++         host_view()->GetProperty(kChildFadeOffset)) &&
+         fade_info.fade_type == LayoutFadeType::kFadingIn &&
+         host_view()->GetIndexOf(child).has_value() && child->layer()) {
+       child->layer()->SetOpacity(1);
+--- a/ui/views/layout/child_bounds_tween.h
++++ b/ui/views/layout/child_bounds_tween.h
+@@ -17,6 +17,11 @@ using ChildBoundsTween = void (*)(double
+                                   const ProposedLayout&, ProposedLayout&);
+ VIEWS_EXPORT extern const ui::ClassProperty<ChildBoundsTween>* const
+     kChildBoundsTween;
++
++// For interleaved layouts, adjacent children in this host may be many
++// slots apart. A nonzero offset makes a child fade relative to its own
++// visible bounds instead of sliding to another child in the same host.
++VIEWS_EXPORT extern const ui::ClassProperty<int>* const kChildFadeOffset;
+ }  // namespace views
+ 
+ DECLARE_EXPORTED_UI_CLASS_PROPERTY_TYPE(VIEWS_EXPORT, views::ChildBoundsTween)

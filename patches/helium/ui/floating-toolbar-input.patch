@@ -1,0 +1,276 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "ui/accessibility/ax_action_data.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "ui/views/focus/focus_manager.h"
+ #include "chrome/browser/ui/toolbar/unified_toolbar_order.h"
+@@ -399,6 +400,23 @@ class FloatingToolbarLayout : public vie
+     return true;
+   }
+ 
++  views::Button* NextButton(views::Button* current, int delta) const {
++    auto items = Plan();
++    std::erase_if(items, [](const Item& item) {
++      return item.bounds.IsEmpty() || !item.button->GetEnabled();
++    });
++    if (items.empty())
++      return nullptr;
++    auto it = std::ranges::find(items, current, &Item::button);
++    if (it == items.end())
++      it = items.begin();
++    else if (delta < 0)
++      it = std::prev(it == items.begin() ? items.end() : it);
++    else if (++it == items.end())
++      it = items.begin();
++    return views::Button::AsButton(it->button);
++  }
++
+   bool MoveBy(views::View* button, int delta) {
+     if (!button || !button->drag_controller() || IsMenu(*button) ||
+         profile_->IsOffTheRecord() || !preview_.empty())
+@@ -651,10 +669,48 @@ class FloatingActionsRoot : public views
+  public:
+   explicit FloatingActionsRoot(Profile* profile) : profile_(profile) {
+     layout_ = SetLayoutManager(std::make_unique<FloatingToolbarLayout>(profile));
+-    AddPreTargetHandler(&keyboard_);
+   }
+ 
+-  ~FloatingActionsRoot() override { RemovePreTargetHandler(&keyboard_); }
++  ~FloatingActionsRoot() override {
++    if (monitor_)
++      [NSEvent removeMonitor:monitor_];
++    if (blur_)
++      [NSNotificationCenter.defaultCenter removeObserver:blur_];
++  }
++
++  // The actions widget cannot become key. Keep keyboard selection local to
++  // the parent window so Escape leaves its original first responder intact.
++  void BindWindow(NSWindow* window, base::RepeatingClosure refresh) {
++    refresh_ = std::move(refresh);
++    auto weak = weak_.GetWeakPtr();
++    __weak NSWindow* parent = window;
++    monitor_ = [NSEvent addLocalMonitorForEventsMatchingMask:
++        NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown
++        handler:^NSEvent*(NSEvent* event) {
++          if (!weak)
++            return event;
++          if (event.type != NSEventTypeKeyDown || event.window != parent ||
++              !parent.isKeyWindow) {
++            weak->ClearSelection();
++            return event;
++          }
++          return weak->HandleKey(event) ? nil : event;
++        }];
++    blur_ = [NSNotificationCenter.defaultCenter
++        addObserverForName:NSWindowDidResignKeyNotification object:window
++        queue:nil usingBlock:^(NSNotification*) {
++          if (weak)
++            weak->ClearSelection();
++        }];
++  }
++
++  void RequestFocus() override {
++    if (!hold_)
++      hold_ = BrowserView::HoldChromeRevealForMenu(GetWidget(), true);
++    Select(nullptr, 1);
++  }
++
++  views::Button* selected() const { return selected_.get(); }
+ 
+   void ViewHierarchyChanged(const views::ViewHierarchyChangedDetails& change) override {
+     views::View::ViewHierarchyChanged(change);
+@@ -729,22 +785,63 @@ class FloatingActionsRoot : public views
+   raw_ptr<Profile> profile_;
+   raw_ptr<FloatingToolbarLayout> layout_;
+ 
+-  class KeyboardReorder : public ui::EventHandler {
+-   public:
+-    explicit KeyboardReorder(FloatingActionsRoot& root) : root_(root) {}
+-    void OnKeyEvent(ui::KeyEvent* event) override {
+-      if (event->type() != ui::EventType::kKeyPressed)
+-        return;
+-      auto direction = event_utils::GetReorderCommandForKeyboardEvent(*event);
+-      if (direction && root_->GetFocusManager() &&
+-          root_->layout_->MoveBy(root_->GetFocusManager()->GetFocusedView(),
+-              *direction == event_utils::ReorderDirection::kPrevious ? -1 : 1)) {
+-        event->StopPropagation();
+-      }
++  void ClearSelection() {
++    if (!hold_)
++      return;
++    selected_.reset();
++    hold_.RunAndReset();
++    refresh_.Run();
++  }
++
++  void Select(views::Button* from, int delta) {
++    if (auto* button = layout_->NextButton(from, delta)) {
++      selected_ = button->GetWeakPtr();
++      refresh_.Run();
++    } else {
++      ClearSelection();
++    }
++  }
++
++  bool HandleKey(NSEvent* event) {
++    const auto modifiers = event.modifierFlags &
++        (NSEventModifierFlagControl | NSEventModifierFlagCommand |
++         NSEventModifierFlagOption | NSEventModifierFlagShift);
++    if (modifiers == NSEventModifierFlagControl && event.keyCode == 96) {
++      RequestFocus();  // Control-F5 when macOS forwards it as a normal key.
++      return !!selected_;
++    }
++    if (!selected_ || !selected_->IsDrawn() || !selected_->GetEnabled()) {
++      ClearSelection();
++      return false;
++    }
++    ui::KeyEvent key{gfx::NativeEvent(event)};
++    if (auto direction = event_utils::GetReorderCommandForKeyboardEvent(key)) {
++      layout_->MoveBy(selected_.get(),
++          *direction == event_utils::ReorderDirection::kPrevious ? -1 : 1);
++      return true;
++    }
++    if (!modifiers && (key.key_code() == ui::VKEY_LEFT ||
++                       key.key_code() == ui::VKEY_RIGHT)) {
++      Select(selected_.get(), key.key_code() == ui::VKEY_LEFT ? -1 : 1);
++      return true;
++    }
++    auto target = selected_;
++    ClearSelection();
++    if (!modifiers && target && (key.key_code() == ui::VKEY_RETURN ||
++                                 key.key_code() == ui::VKEY_SPACE)) {
++      ui::AXActionData action;
++      action.action = ax::mojom::Action::kDoDefault;
++      static_cast<views::View*>(target.get())->HandleAccessibleAction(action);
++      return true;
+     }
+-   private:
+-    const raw_ref<FloatingActionsRoot> root_;
+-  } keyboard_{*this};
++    return key.key_code() == ui::VKEY_ESCAPE;
++  }
++
++  id __strong monitor_ = nil;
++  id __strong blur_ = nil;
++  base::RepeatingClosure refresh_;
++  base::ScopedClosureRunner hold_;
++  base::WeakPtr<views::Button> selected_;
+   base::WeakPtrFactory<FloatingActionsRoot> weak_{this};
+ };
+ 
+@@ -1616,8 +1713,19 @@ NSRect ToolbarHighlightRect(NSRect slot,
+   return NSInsetRect(slot, inset, inset);
+ }
+ 
++bool ToolbarWindowDragging(NSWindow* window) {
++  if (!window || !(NSEvent.pressedMouseButtons & 1))
++    return false;
++  auto* browser = BrowserView::GetBrowserViewForNativeWindow(
++      gfx::NativeWindow(window));
++  auto* frame = browser && browser->browser_widget()
++                    ? browser->browser_widget()->GetFrameView() : nullptr;
++  return frame && frame->IsFloatingChromeDragging();
++}
++
+ bool WindowReceivesToolbarPointer(NSWindow* window, NSPoint screen_point) {
+   return window.isVisible && !window.ignoresMouseEvents &&
++         !ToolbarWindowDragging(window) &&
+          NSPointInRect(screen_point, window.frame) &&
+          [NSWindow windowNumberAtPoint:screen_point belowWindowWithWindowNumber:0]
+              == window.windowNumber;
+@@ -1675,6 +1783,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+ @end
+ 
+ @interface HeliumGlassToolbarActions : HeliumGlassSurface
++- (void)updateHighlight;
+ - (void)trackButtonsInView:(NSView*)view;
+ - (void)hostViewsContent:(BridgedContentView*)view;
+ - (void)setFlat:(BOOL)flat;
+@@ -1808,6 +1917,14 @@ void DrawSidebarToolbarHighlight(NSWindo
+     if (window.ignoresMouseEvents != pass_through)
+       window.ignoresMouseEvents = pass_through;
+   }
++  if (!dragging && ToolbarWindowDragging(self.window)) {
++    [self setHighlightedButton:nullptr];
++    for (const auto& button : _buttons) {
++      if (auto* action = views::AsViewClass<ToolbarActionView>(button.get()))
++        action->SetFloatingPillShowsOriginalColor(false);
++    }
++    return;
++  }
+   const bool receives_pointer =
+       !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window) &&
+       WindowReceivesToolbarPointer(window, pointer);
+@@ -1834,7 +1951,9 @@ void DrawSidebarToolbarHighlight(NSWindo
+   // pointer hit testing take over without clearing the fill in between.
+   const auto* drop_target = dragging && _footerTrackingArea
+       ? static_cast<FloatingToolbarWidget*>(widget)->DropTargetButton()
+-      : nullptr;
++      : widget && !dragging && widget->GetContentsView()
++          ? static_cast<FloatingActionsRoot*>(widget->GetContentsView())->selected()
++          : nullptr;
+   if (!drop_target && (!receives_pointer || dragging)) {
+     [self setHighlightedButton:nullptr];
+     return;
+@@ -1918,7 +2037,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+   self.needsDisplay = YES;
+ }
+ - (BOOL)showsHoverOrFocus {
+-  if (!self.enabled || self.hidden)
++  if (!self.enabled || self.hidden || ToolbarWindowDragging(self.window))
+     return NO;
+   return ([self.superview isKindOfClass:HeliumFlatHeaderControls.class] && _hovered) ||
+          [self isPointerOverButton] || (_focused && self.window.isKeyWindow);
+@@ -2029,12 +2148,13 @@ void DrawSidebarToolbarHighlight(NSWindo
+ - (void)drawRect:(NSRect)dirtyRect {
+   const bool active = helium::IsNativeToolbarWindowActive(self.window);
+   const BOOL flat = [self.superview isKindOfClass:HeliumFlatHeaderControls.class];
+-  const BOOL pressed = active && (NSEvent.pressedMouseButtons & 1) &&
++  const bool dragging = ToolbarWindowDragging(self.window);
++  const BOOL pressed = active && !dragging && (NSEvent.pressedMouseButtons & 1) &&
+                        (self.cell.isHighlighted || (flat && [self isPointerOverButton]));
+   NSColor* tint = NSColor.disabledControlTextColor;
+   if (active && self.enabled) {
+     tint = flat
+-               ? helium::toolbar_button::SidebarIconTint(pressed, self.hoverAmount)
++               ? helium::toolbar_button::SidebarIconTint(pressed, dragging ? 0 : self.hoverAmount)
+                : [self activeToolbarTint];
+   }
+   if (self.contentTintColor != tint && ![self.contentTintColor isEqual:tint]) {
+@@ -2098,7 +2218,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+ }
+ - (NSColor*)activeToolbarTint {
+   return helium::toolbar_button::Tint(self.cell.isHighlighted,
+-                                      self.decorative ? 0 : self.hoverAmount);
++                                      self.decorative || ToolbarWindowDragging(self.window) ? 0 : self.hoverAmount);
+ }
+ @end
+ 
+@@ -8101,6 +8221,10 @@ void BrowserFrameViewMac::EnsureFloating
+     NSWindow* window =
+         floating_toolbar_widget_->GetNativeWindow().GetNativeNSWindow();
+     auto* content = static_cast<BridgedContentView*>(window.contentView);
++    __weak HeliumGlassToolbarActions* surface = floating_toolbar_material_;
++    static_cast<FloatingActionsRoot*>(floating_toolbar_widget_->GetContentsView())
++        ->BindWindow(GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++                     base::BindRepeating(^{ [surface updateHighlight]; }));
+     material_host->Attach(gfx::NativeView(floating_toolbar_material_));
+     if (host_content) {
+       // The top toolbar's Views controls live under its AppKit glass.
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2622,6 +2622,10 @@ gfx::Rect ToolbarView::GetFindBarBoundin
+ }
+ 
+ void ToolbarView::FocusToolbar() {
++  if (!floating_controls_state_.empty()) {
++    floating_controls_state_.front().view->parent()->RequestFocus();
++    return;
++  }
+   SetPaneFocus(nullptr);
+   if (toolbar_webview_) {
+     toolbar_webview_->AdjustForToolbarFocus();

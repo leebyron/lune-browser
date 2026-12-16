@@ -1,0 +1,77 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -577,8 +577,9 @@ class FloatingToolbarLayout : public vie
+       bool changed = group->GetProperty(sidebar_toolbar::kGridWidth) != grid_width_;
+       group->SetProperty(sidebar_toolbar::kGridWidth, grid_width_);
+       auto* old = group->GetProperty(sidebar_toolbar::kActionArea);
+-      if (!old || *old != entry.bounds) {
+-        group->SetProperty(sidebar_toolbar::kActionArea, entry.bounds);
++      const gfx::Rect area(entry.bounds.size());
++      if (!old || *old != area) {
++        group->SetProperty(sidebar_toolbar::kActionArea, area);
+         changed = true;
+       }
+       for (views::View* button : group->children()) {
+@@ -646,12 +647,25 @@ class FloatingToolbarLayout : public vie
+   std::vector<Position> positions_;
+   gfx::SlideAnimation motion_{this};
+   int previous_width_ = -1;
++  int previous_strip_width_ = 0;
++  int group_offset_ = 0;
++  int group_start_ = 0;
+ 
+   void LayoutImpl() override {
+     auto layout = GetProposedLayout(host_view()->size());
+     std::vector<Position> next;
+-    bool changed = false;
+-    bool moving = false;
++    // Glass is anchored on the right. Its left edge shifts immediately
++    // when buttons are added or removed. Preserve the old screen position.
++    const int width = layout.host_size.width();
++    const int shift = !grid_width_ && previous_width_ == 0 &&
++                              previous_strip_width_ && width
++                          ? width - previous_strip_width_
++                          : 0;
++    previous_strip_width_ = width;
++    if (grid_width_ || !width)
++      group_offset_ = 0;
++    bool changed = shift != 0;
++    bool moving = shift != 0 || group_offset_ != 0;
+     auto* widget = host_view()->GetWidget();
+     for (const auto& entry : layout.child_layouts) {
+       auto* button = views::Button::AsButton(entry.child_view);
+@@ -664,7 +678,9 @@ class FloatingToolbarLayout : public vie
+       const bool existing = old != positions_.end() &&
+           previous_width_ == grid_width_ && button->GetVisible() &&
+           button->size() == entry.bounds.size();
+-      const gfx::Rect from = existing ? button->bounds() : entry.bounds;
++      gfx::Rect from = existing ? button->bounds() : entry.bounds;
++      if (existing)
++        from.Offset(shift, 0);
+       changed |= !existing || old->to != entry.bounds;
+       moving |= from != entry.bounds;
+       next.push_back({button->GetWeakPtr(), from, entry.bounds});
+@@ -672,14 +688,23 @@ class FloatingToolbarLayout : public vie
+     if (changed || positions_.size() != next.size()) {
+       previous_width_ = grid_width_;
+       positions_ = std::move(next);
++      group_start_ = group_offset_ + shift;
+       motion_.Reset();
+       if (moving && widget && widget->IsVisible() &&
+           gfx::Animation::ShouldRenderRichAnimation())
+         motion_.Show();
+     }
++    group_offset_ = 0;
+     if (motion_.is_animating()) {
+       const double progress = motion_.GetCurrentValue();
++      // Group children animate in local coordinates. Move the group itself
++      // even if none of its children changed slots within it.
++      group_offset_ = gfx::Tween::IntValueBetween(progress, group_start_, 0);
+       for (auto& entry : layout.child_layouts) {
++        if (views::AsViewClass<ToolbarIconContainerView>(entry.child_view)) {
++          entry.bounds.Offset(group_offset_, 0);
++          continue;
++        }
+         for (const auto& pos : positions_) {
+           if (pos.button.get() != entry.child_view || pos.from == pos.to)
+             continue;

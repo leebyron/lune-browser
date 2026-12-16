@@ -1,0 +1,79 @@
+--- a/chrome/browser/ui/views/extensions/extension_popup.cc
++++ b/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -386,6 +386,9 @@ void ExtensionPopup::ShowBubble() {
+     toolbar_reveal_hold_ =
+         BrowserView::HoldChromeRevealForMenu(view->GetWidget(), true);
+   }
++#if BUILDFLAG(IS_MAC)
++  GetWidget()->SetVisibilityChangedAnimationsEnabled(false);
++#endif
+   GetWidget()->Show();
+   withheld_from_view_.reset();
+ 
+--- a/chrome/browser/ui/views/extensions/extensions_menu_coordinator.cc
++++ b/chrome/browser/ui/views/extensions/extensions_menu_coordinator.cc
+@@ -48,10 +48,13 @@ void ExtensionsMenuCoordinator::Show(
+       CreateExtensionsMenuBubbleDialogDelegate(anchor,
+                                                extensions_container_views);
+ 
+-  views::BubbleDialogDelegate::CreateBubbleDeprecated(
++  auto* menu = views::BubbleDialogDelegate::CreateBubbleDeprecated(
+       std::move(bubble_delegate),
+-      views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
+-      ->Show();
++      views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
++#if BUILDFLAG(IS_MAC)
++  menu->SetVisibilityChangedAnimationsEnabled(false);
++#endif
++  menu->Show();
+ }
+ 
+ void ExtensionsMenuCoordinator::Hide() {
+--- a/chrome/browser/ui/views/extensions/extensions_menu_view.cc
++++ b/chrome/browser/ui/views/extensions/extensions_menu_view.cc
+@@ -584,6 +584,9 @@ views::Widget* ExtensionsMenuView::ShowB
+       anchor, browser, extensions_container, extensions_container_views);
+   views::Widget* widget =
+       views::BubbleDialogDelegateView::CreateBubble(g_extensions_dialog);
++#if BUILDFLAG(IS_MAC)
++  widget->SetVisibilityChangedAnimationsEnabled(false);
++#endif
+   widget->Show();
+   return widget;
+ }
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -676,10 +676,20 @@ void ExtensionsToolbarDesktop::PopOutAct
+         },
+         std::move(reveal_hold), std::move(closure));
+   }
++  auto* anchor = GetViewForId(action_id);
++  const bool ready = helium::IsFloatingToolbarControl(this) && anchor &&
++                     anchor->IsDrawn() && !anchor->bounds().IsEmpty() &&
++                     model_->IsActionPinned(action_id);
+   popped_out_action_ = action_id;
+   UpdateIconVisibility(action_id);
+-  GetAnimatingLayoutManager()->PostOrQueueAction(std::move(closure));
+   UpdateContainerVisibility();
++  // A pinned button already provides an anchor. Only a newly revealed
++  // button needs to wait for layout before starting the popup document.
++  if (ready) {
++    std::move(closure).Run();
++    return;
++  }
++  GetAnimatingLayoutManager()->PostOrQueueAction(std::move(closure));
+ }
+ 
+ void ExtensionsToolbarDesktop::SetFloatingToolbarAnimationMode(bool floating) {
+--- a/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc
+@@ -133,6 +133,9 @@ void ProfileMenuCoordinator::ShowWithPro
+   views::Widget* widget =
+       views::BubbleDialogDelegateView::CreateBubble(std::move(bubble));
+   bubble_ptr->CreateAXWidgetObserver(widget);
++#if BUILDFLAG(IS_MAC)
++  widget->SetVisibilityChangedAnimationsEnabled(false);
++#endif
+   widget->Show();
+   if (is_source_accelerator) {
+     bubble_ptr->FocusFirstProfileButton();

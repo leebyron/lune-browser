@@ -1,0 +1,51 @@
+--- a/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
++++ b/chrome/browser/ui/views/helium/native_frame_materials_mac.mm
+@@ -10,11 +10,14 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <tuple>
+ #include <vector>
+ 
+ #include "base/apple/foundation_util.h"
+ #include "base/auto_reset.h"
+ #include "base/callback_list.h"
++#include "base/containers/lru_cache.h"
++#include "base/no_destructor.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/scoped_observation.h"
+@@ -2407,6 +2410,20 @@ gfx::ImageSkia RenderToolbarSymbol(const
+   if (!symbol_name) {
+     return {};
+   }
++  // Menu rows repeatedly request the same static SF Symbols while being
++  // sized and painted. Reuse the raster on the UI thread. Variable media
++  // artwork and background callers never touch the cache.
++  using Key = std::tuple<std::string, int, SkColor, int, CGFloat, CGFloat, int,
++                         std::string>;
++  static base::NoDestructor<base::LRUCache<Key, gfx::ImageSkia>> cache(96);
++  std::optional<Key> key;
++  if (!variable_value && NSThread.isMainThread) {
++    key.emplace(symbol_name, size, color, symbol_point_size, offset.x, offset.y,
++                artwork_size, base::SysNSStringToUTF8(
++                    NSAppearance.currentDrawingAppearance.name));
++    if (auto it = cache->Get(*key); it != cache->end())
++      return it->second;
++  }
+   NSString* name = @(symbol_name);
+   NSImage* symbol =
+       variable_value
+@@ -2463,8 +2480,11 @@ gfx::ImageSkia RenderToolbarSymbol(const
+                                  symbol_size.width, symbol_size.height)];
+     return YES;
+   }];
+-  return gfx::ImageSkiaOperations::CreateColorMask(
++  auto result = gfx::ImageSkiaOperations::CreateColorMask(
+       gfx::ImageSkiaFromNSImage(image), color);
++  if (key && !result.isNull())
++    cache->Put(std::move(*key), result);
++  return result;
+ }
+ 
+ }  // namespace

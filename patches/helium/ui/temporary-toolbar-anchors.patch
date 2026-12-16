@@ -1,0 +1,146 @@
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -129,6 +129,25 @@ gfx::Insets GetSecurityViewMargin() {
+ #if BUILDFLAG(IS_MAC)
+ class DownloadPopoverDelegate : public views::BubbleDialogDelegate {
+  public:
++  // AppKit takes a single screen rect when opening. The button can still
++  // be sliding into place, so use its final slot in the floating window.
++  static gfx::Rect AnchorRect(const views::BubbleAnchor& anchor) {
++    const auto* button = anchor.GetIfView();
++    if (helium::IsFloatingToolbarControl(button)) {
++      auto* root = button->GetWidget()->GetContentsView();
++      if (auto* slot = button->GetProperty(sidebar_toolbar::kActionSlot);
++          slot && !slot->IsEmpty()) {
++        gfx::Rect rect = *slot;
++        if (button->parent()->GetProperty(sidebar_toolbar::kGridWidth))
++          rect.Offset(sidebar_toolbar::kEdgeInset, sidebar_toolbar::kEdgeInset);
++        rect = root->GetMirroredRect(rect);
++        views::View::ConvertRectToScreen(root, &rect);
++        return rect;
++      }
++    }
++    return anchor.GetAnchorRect();
++  }
++
+   DownloadPopoverDelegate(const views::BubbleAnchor& anchor,
+                           gfx::NativeView browser_view,
+                           bool reveal_top)
+@@ -136,7 +155,7 @@ class DownloadPopoverDelegate : public v
+                              views::BubbleBorder::DIALOG_SHADOW,
+                              /*autosize=*/true),
+         browser_view_(browser_view),
+-        anchor_rect_(anchor.GetAnchorRect()),
++        anchor_rect_(AnchorRect(anchor)),
+         reveal_top_(reveal_top) {
+     SetBackgroundColor(SK_ColorTRANSPARENT);
+     set_close_on_deactivate(false);
+@@ -791,6 +810,13 @@ void DownloadToolbarUIController::ShowBu
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (command_anchor_active_) {
++    if (auto* frame = browser_view_->browser_widget()->GetFrameView();
++        frame && frame->HasFloatingAddressBar())
++      frame->UpdateFloatingAddressBar();
++  }
++#endif
+   pending_bubble_ = true;
+   container->GetBubbleAnchorAsync(
+       kActionShowDownloads,
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -639,6 +639,8 @@ void ExtensionsToolbarDesktop::UndoPopOu
+   const extensions::ExtensionId popped_out_action = popped_out_action_.value();
+   popped_out_action_ = std::nullopt;
+   UpdateIconVisibility(popped_out_action);
++  if (helium::IsFloatingToolbarControl(this))
++    GetWidget()->GetContentsView()->InvalidateLayout();
+   UpdateContainerVisibilityAfterAnimation();
+ }
+ 
+@@ -683,6 +685,12 @@ void ExtensionsToolbarDesktop::PopOutAct
+   popped_out_action_ = action_id;
+   UpdateIconVisibility(action_id);
+   UpdateContainerVisibility();
++  if (helium::IsFloatingToolbarControl(this) && !ready) {
++    // The temporary action may displace another group at the width limit.
++    // Establish its slot before queuing the popup on the child layout.
++    GetWidget()->GetContentsView()->InvalidateLayout();
++    GetWidget()->LayoutRootViewIfNecessary();
++  }
+   // A pinned button already provides an anchor. Only a newly revealed
+   // button needs to wait for layout before starting the popup document.
+   if (ready) {
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/frame/browser_frame_view_mac.h"
++#include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
+ #include "ui/accessibility/ax_action_data.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "ui/views/focus/focus_manager.h"
+@@ -463,6 +464,7 @@ class FloatingToolbarLayout : public vie
+     raw_ptr<views::View> button;
+     gfx::Rect bounds;
+     size_t rank = 0;
++    bool anchor = false;
+   };
+ 
+   std::vector<Item> AllButtons() const {
+@@ -477,7 +479,15 @@ class FloatingToolbarLayout : public vie
+           if (!button->GetProperty(views::kViewIgnoredByLayoutKey) &&
+               manager->CanBeVisible(button) && views::Button::AsButton(button) &&
+               ToolbarIconContainerView::FloatingButtonWidth(*button)) {
+-            items.push_back({button, {}});
++            Item item{button, {}};
++            if (auto* action = views::AsViewClass<PinnedActionToolbarButton>(button)) {
++              item.anchor = action->IsActive() || !action->IsPinned();
++            } else if (auto* extension = views::AsViewClass<ToolbarActionView>(button)) {
++              if (auto* desktop = views::AsViewClass<ExtensionsToolbarDesktop>(group))
++                item.anchor = desktop->GetPoppedOutActionId() ==
++                              extension->view_model()->GetId();
++            }
++            items.push_back(item);
+           }
+         }
+       } else if (views::Button::AsButton(child) &&
+@@ -517,6 +527,15 @@ class FloatingToolbarLayout : public vie
+     }
+     std::ranges::stable_sort(items, {}, &Item::rank);
+     const sidebar_toolbar::Grid grid(grid_width_, items.size());
++    // In narrow glass, temporarily displace trailing optional buttons
++    // instead of losing the popup's anchor. Keep the saved order intact.
++    int reserved = 0;
++    if (!grid_width_) {
++      for (const auto& item : items) {
++        if (item.anchor)
++          reserved += ToolbarIconContainerView::FloatingButtonWidth(*item.button);
++      }
++    }
+     int x = 0;
+     bool overflow = false;
+     for (size_t i = 0; i < items.size(); ++i) {
+@@ -528,10 +547,17 @@ class FloatingToolbarLayout : public vie
+           item.bounds.set_x(grid_width_ - item.bounds.width());
+       } else {
+         const int width = ToolbarIconContainerView::FloatingButtonWidth(*item.button);
+-        if (!menu && x + width > optional_width_)
++        if (item.anchor) {
++          reserved -= width;
++          if (x + width > optional_width_)
++            continue;
++        } else if (menu) {
++          if (!show_menu_)
++            continue;
++        } else if (overflow || x + width + reserved > optional_width_) {
+           overflow = true;
+-        if (menu ? !show_menu_ : overflow)
+           continue;
++        }
+         item.bounds = gfx::Rect(x, 0, width, helium::kNativeToolbarControlHeight);
+         x += width;
+       }
