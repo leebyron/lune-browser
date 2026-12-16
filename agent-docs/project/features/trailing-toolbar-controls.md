@@ -77,7 +77,7 @@ Draw numeric badges, including abbreviated counts, in 11 pt high capsules. Cente
 
 ## Reordering toolbar actions
 
-Reorder browser actions and extensions together. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use the sidebar’s drop highlight color. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Skip the landing motion with Reduce Motion.
+Reorder browser actions and extensions together. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use each toolbar’s native hover highlight for its drop target and keep it through the handoff to hover. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Center the full drag image on the slot, even when a 36 pt extension image overhangs a 32 pt sidebar button. Skip the landing motion with Reduce Motion.
 
 In the sidebar, keep the entire footer available to the dragged button, including the outer padding, empty cells and the gap through the main menu. Use the same rows and columns as layout. Clamp to the first or last reorderable slot when the pointer passes its ends. Only leaving the footer cancels the target.
 

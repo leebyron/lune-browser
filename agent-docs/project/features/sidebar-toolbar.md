@@ -2,9 +2,12 @@
 
 **Use sidebar toolbar** in Settings → Appearance moves navigation and tools
 into the native macOS vertical sidebar. The profile preference
-`helium.browser.sidebar_toolbar` defaults to false. Turning it off restores
-the previous toolbar preference. The macOS patch is
-`patches/helium/ui/sidebar-toolbar.patch`.
+`helium.browser.sidebar_toolbar` defaults to false. Place this toggle above
+**Show toolbar**. While enabled, hide **Show toolbar** in Appearance and
+in the sidebar context menu, including empty footer space. Turning the
+toggle off restores both controls and the saved toolbar mode. See the
+[drop and visibility checks](../builds/2026-12-16-toolbar-followups.md)
+for the sidebar toolbar patches.
 
 ## Header and footer
 

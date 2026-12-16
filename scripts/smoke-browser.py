@@ -318,16 +318,22 @@ def check_settings(request, path):
     result['minimal_location_bar'] = {'default_on': True, 'opt_out': True}
 
     sidebar = 'find("#sidebarToolbar")'
+    toolbar = 'find("#showToolbar")'
     key = 'helium.browser.sidebar_toolbar'
     wait(f'return {sidebar}?.pref?.key === "{key}" && {sidebar}.getClientRects().length > 0;')
     assert pref(key) is False and js(f'return {sidebar}.checked;') is False
+    wait(f'return {toolbar}?.getSelectedValue() && {toolbar}.getClientRects().length > 0;')
+    assert js(f'return {sidebar}.getBoundingClientRect().bottom <= {toolbar}.getBoundingClientRect().top;')
+    mode = js(f'return {toolbar}.getSelectedValue();')
     js(f'{sidebar}.click();')
-    wait(f'return {sidebar}?.checked === true;')
+    wait(f'return {sidebar}?.checked === true && !{toolbar}?.getClientRects().length;')
     assert pref(key) is True
     js(f'{sidebar}.click();')
-    wait(f'return {sidebar}?.checked === false;')
+    wait(f'return {sidebar}?.checked === false && {toolbar}?.getClientRects().length > 0;')
     assert pref(key) is False
-    result['sidebar_toolbar'] = {'default_off': True, 'opt_in': True, 'restored': True}
+    assert js(f'return {toolbar}.getSelectedValue();') == mode
+    result['sidebar_toolbar'] = {'default_off': True, 'opt_in': True, 'restored': True,
+                                 'show_toolbar_hidden_when_enabled': True, 'restored_mode': mode}
 
     hover = """find('settings-toggle-button[pref-key="helium.link_peek.hover_enabled"]')"""
     wait(f'return {hover}?.checked === true;')
