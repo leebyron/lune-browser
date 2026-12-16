@@ -1,0 +1,118 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -1247,7 +1247,9 @@ class FloatingToolbarWidget : public vie
+       views::View::ConvertRectToScreen(container, &slot);
+     }
+     const NSSize image_size = drag_image_window_.frame.size;
+-    slot.ClampToCenteredSize(gfx::Size(image_size.width, image_size.height));
++    // The extension image retains its 36 pt canvas in a 32 pt footer slot.
++    // Center that entire canvas, including the transparent overhang.
++    slot.ToCenteredSize(gfx::Size(image_size.width, image_size.height));
+     return gfx::ScreenRectToNSRect(slot).origin;
+   }
+ 
+@@ -2355,7 +2357,7 @@ void DrawSidebarToolbarHighlight(NSWindo
+   }
+   // Keep the same native highlight under the dragged button, then let
+   // pointer hit testing take over without clearing the fill in between.
+-  const auto* drop_target = dragging && _footerTrackingArea
++  const auto* drop_target = dragging && widget
+       ? static_cast<FloatingToolbarWidget*>(widget)->DropTargetButton()
+       : widget && !dragging && widget->GetContentsView()
+           ? static_cast<FloatingActionsRoot*>(widget->GetContentsView())->selected()
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -4,12 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ 
+-#include <algorithm>
+-
+ #include "base/containers/lru_cache.h"
+ #include "base/no_destructor.h"
+ #include "build/build_config.h"
+-#include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/helium/helium_command_symbols.h"
+@@ -19,12 +16,10 @@
+ #include "ui/base/class_property.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+-#include "ui/gfx/canvas.h"
+ #include "ui/gfx/favicon_size.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+-#include "ui/views/bubble/footer_popup_direction.h"
+ #include "ui/views/controls/button/label_button_border.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
+@@ -112,22 +107,6 @@ void SetFloatingToolbarDropPlaceholder(v
+   view->SchedulePaint();
+ }
+ 
+-void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+-                                         gfx::Canvas& canvas) {
+-  // The sidebar uses its native hover view throughout the drag and landing.
+-  if (!HasFloatingToolbarDropPlaceholder(view) ||
+-      views::FooterPopupDirection(view.GetWidget())) {
+-    return;
+-  }
+-  gfx::Rect bounds = view.GetLocalBounds();
+-  bounds.Inset(3);
+-  cc::PaintFlags flags;
+-  flags.setAntiAlias(true);
+-  flags.setColor(ChromeDropPlaceholderColor(view));
+-  canvas.DrawRoundRect(bounds, std::min(bounds.width(), bounds.height()) / 2.f,
+-                       flags);
+-}
+-
+ bool IsNativeGlassControl(const views::View* view) {
+ #if BUILDFLAG(IS_MAC)
+   const auto* widget = view ? view->GetWidget() : nullptr;
+--- a/chrome/browser/ui/views/helium/native_frame_materials.h
++++ b/chrome/browser/ui/views/helium/native_frame_materials.h
+@@ -22,7 +22,6 @@ class BrowserView;
+ class BrowserWindowInterface;
+ 
+ namespace gfx {
+-class Canvas;
+ class ImageSkia;
+ class Insets;
+ }  // namespace gfx
+@@ -49,8 +48,6 @@ SkColor ChromeDropPlaceholderColor(const
+ bool IsFloatingToolbarDragSource(const views::View* view);
+ bool HasFloatingToolbarDropPlaceholder(const views::View& view);
+ void SetFloatingToolbarDropPlaceholder(views::View* view, bool shown);
+-void PaintFloatingToolbarDropPlaceholder(const views::View& view,
+-                                         gfx::Canvas& canvas);
+ gfx::ImageSkia NativeToolbarSymbol(const views::View* view,
+                                  const char* icon_name, int size,
+                                  SkColor color, const char* symbol_override);
+--- a/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_action_view.cc
+@@ -163,9 +163,7 @@ ToolbarActionView::ToolbarActionView(Too
+ }
+ 
+ void ToolbarActionView::OnPaintBackground(gfx::Canvas* canvas) {
+-  if (helium::IsFloatingToolbarControl(this)) {
+-    helium::PaintFloatingToolbarDropPlaceholder(*this, *canvas);
+-  } else {
++  if (!helium::IsFloatingToolbarControl(this)) {
+     MenuButton::OnPaintBackground(canvas);
+   }
+ }
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -158,9 +158,7 @@ void ToolbarButton::AddedToWidget() {
+ }
+ 
+ void ToolbarButton::OnPaintBackground(gfx::Canvas* canvas) {
+-  if (helium::IsFloatingToolbarControl(this)) {
+-    helium::PaintFloatingToolbarDropPlaceholder(*this, *canvas);
+-  } else {
++  if (!helium::IsFloatingToolbarControl(this)) {
+     LabelButton::OnPaintBackground(canvas);
+   }
+ }
