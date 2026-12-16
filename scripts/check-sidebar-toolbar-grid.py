@@ -8,6 +8,8 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('source', type=Path)
 parser.add_argument('--arch', choices=('arm64', 'x86_64'), default='arm64')
+parser.add_argument('--unified', action='store_true',
+                    help='Check moves across browser, launcher and extension slots')
 args = parser.parse_args()
 header = args.source / 'chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h'
 grid = header.read_text()
@@ -41,9 +43,11 @@ int main() {
       for (int row = 0; row < grid.rows; ++row) {
         int columns = grid.Columns(row);
         assert(columns > 0 && columns <= capacity);
-        assert(grid.Columns(0) - columns <= 1);
-        if (row)
-          assert(columns <= grid.Columns(row - 1));
+        assert(grid.Columns(0) == (count + grid.rows - 1) / grid.rows);
+        if (row + 1 < grid.rows)
+          assert(columns == grid.Columns(0));
+        else
+          assert(columns <= grid.Columns(0));
         int right = 0;
         for (int col = 0; col < columns; ++col, ++index) {
           auto slot = grid.Slot(index);
@@ -69,6 +73,9 @@ int main() {
       assert(grid.DropIndex(width + 10, grid.rows * 32 + 10, 0) == count - 1);
     }
   }
+  Grid footer(220, 13);
+  assert(footer.rows == 3 && footer.Columns(0) == 5 &&
+         footer.Columns(1) == 5 && footer.Columns(2) == 3);
   Grid grid(192, 11);
   assert(grid.Columns(0) == 6 && grid.Columns(1) == 5);
   for (int delta = -2; delta <= 2; ++delta) {
@@ -99,10 +106,39 @@ int main() {
   puts("PASS balanced footer geometry, drop targets, stability and row motion");
 }
 '''
+if args.unified:
+    fixture = '#include "chrome/browser/ui/toolbar/unified_toolbar_order.h"\n' + fixture
+    fixture = fixture.replace('int main() {', r'''
+int main() {
+  using Order = std::vector<std::string>;
+  const Order items{"Home", "extension:A", "Downloads", "Launcher",
+                    "extension:B", "Avatar"};
+  for (size_t from = 0; from < items.size(); ++from) {
+    for (size_t to = 0; to < items.size(); ++to) {
+      auto order = items;
+      auto expected = items;
+      expected.erase(expected.begin() + from);
+      expected.insert(expected.begin() + to, items[from]);
+      assert(toolbar::MoveButton(order, items[from], items[to], to > from)
+             == (from != to));
+      assert(order == expected);
+    }
+  }
+  auto order = items;
+  assert(!toolbar::MoveButton(order, "extension:gone", "Home", false));
+  assert(!toolbar::MoveButton(order, "Home", "menu", true));
+  assert(order == items);
+  assert(toolbar::MoveButton(order, "extension:B", "Home", false));
+  // An invisible launcher or temporary action stays in the saved list.
+  assert((order == Order{"extension:B", "Home", "extension:A",
+                         "Downloads", "Launcher", "Avatar"}));
+  puts("PASS unified ordering and stale drag rejection");
+''')
+
 with tempfile.TemporaryDirectory(prefix='sidebar-grid-') as tmp:
     path = Path(tmp) / 'grid.cc'
     path.write_text(fixture)
     exe = path.with_suffix('')
-    subprocess.run(['xcrun', 'clang++', '-std=c++20', '-arch', args.arch,
+    subprocess.run(['xcrun', 'clang++', '-std=c++20', '-arch', args.arch, '-I', str(args.source),
                     str(path), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

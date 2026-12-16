@@ -155,13 +155,15 @@ interaction matrix remain unaccepted. No release or deployment was performed.
 
 ## Scroll edges and internal padding — November 11, 2026
 
-The [sidebar toolbar alignment preview](../builds/2026-12-15-sidebar-toolbar-alignment.md)
+The [sidebar toolbar alignment](../builds/2026-12-15-sidebar-toolbar-alignment.md)
 places both shadows inside the scrolling viewport. Each covers one physical
 pixel of the underlying tabs, using black at 15/255 alpha in Light and
 31/255 in Dark. Only show an edge when more tabs can scroll into view
 there. Keep the lower shadow conditional on a visible footer. The toolbar
 reserves 10 pt above and below its grid. Prompt-only footers and dividers
 inside the tab list keep their existing spacing and thickness.
+
+### Earlier layout
 
 The owner accepted the final sidebar layout, hairlines and footer spacing on November 11. Future main builds select signed input `inputs/sidebar-reviewed-1/macos`, ending at platform commit `51acf1cc9d8cb0ec4b6a71e40c4416bb10b93175`. Published 26.1111.2 retains its frozen inputs.
 

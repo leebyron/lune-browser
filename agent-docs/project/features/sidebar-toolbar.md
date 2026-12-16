@@ -28,9 +28,8 @@ commands as the top toolbar, followed by **Customize Toolbar**. Group it with
 commands and after private history entries when **Show full history** is
 absent. Disabled arrows offer **Customize Toolbar** alone.
 
-Both rows share flat 32 × 32 pt buttons with 6 pt corners. The current lock
-uses the active tab’s 9 pt inset at the sides and below the footer.
-The [alignment preview](../builds/2026-12-15-sidebar-toolbar-alignment.md)
+Both rows share flat 32 × 32 pt buttons with 6 pt corners. The
+[aligned grid](../builds/2026-12-15-sidebar-toolbar-alignment.md)
 uses 10 pt outer margins so the first footer slot, Standard tab favicons
 and Close share a centerline 26 pt from the leading edge. Reload and the
 menu share the opposite centerline. The first visible sidebar tool starts
@@ -38,15 +37,16 @@ at the trailing edge of the native window controls’ tracking area. Offset
 the Extensions puzzle piece 1 pt right within its slot in both the
 sidebar footer and the glass top toolbar.
 
-Pack a single row from the left and keep the main menu at the right. In
-the preview, count all visible actions including the menu, use the fewest
-rows that fit and divide the items evenly. Give extra items to earlier
-rows. Spread the fullest row evenly across the available width and reuse
-its column centers on every row. Keep the menu at the far right of the
-last row. For example, 11 buttons at six per row split 6 and 5. The
-second row uses columns 1–4 and 6, leaving column 5 empty.
+Pack a single row from the left and keep the main menu at the right. Count all visible actions including the menu, use the fewest
+rows that fit and round the average row length up. Fill every row to
+that length except the last. Spread the first row evenly across the
+available width and reuse its column centers on every row. Keep the menu
+at the far right of the last row. For example, 11 buttons at six per row
+split 6 and 5. The second row uses columns 1–4 and 6, leaving column 5 empty. At the same
+capacity, 13 buttons split 5, 5 and 3. Only the last row has gaps.
 
-Use the same slots for layout and drag reordering. Keep the placeholder
+Share the [toolbar order](trailing-toolbar-controls.md#unified-order) with
+the glass toolbar. Use the same slots for layout and drag reordering. Keep the placeholder
 in its current slot until the pointer passes the midpoint by 3 pt, or
 crosses the row boundary by 3 pt. Use one native highlight for the drop
 target and hover, covering the full 32 × 32 pt button with 6 pt corners.
@@ -113,10 +113,10 @@ schedule. Sampling the last displayed frame can briefly reverse the motion.
 
 ## Verification
 
-For the alignment preview, run `scripts/check-sidebar-toolbar-grid.py <source>
---arch <arch>` and `scripts/check-native-toolbar.py <source> --arch <arch>
---centered-extensions`. Drag a pinned extension and a browser action within
-their groups. Hold near a boundary, cross it, then reverse. Check the order
+Run `scripts/check-sidebar-toolbar-grid.py <source>
+--arch <arch> --unified` and `scripts/check-native-toolbar.py <source> --arch <arch>
+--centered-extensions`. Drag a pinned extension and a browser action through
+each other’s positions. Hold near a boundary, cross it, then reverse. Check the order
 after release and repeat across rows with a wrapped footer. Step through
 both crossings to check that the displaced icon stays on a row center
 and clips progressively at both edges.

@@ -1,14 +1,73 @@
 # Trailing toolbar controls
 
+## Unified order
+
+Use the [same order](../builds/2026-12-16-unified-toolbar.md) for trailing
+glass buttons and the sidebar footer. Navigation and window controls stay separate.
+
+Keep one profile order across placements. Start with the existing order.
+Use action names, element identifiers and namespaced extension IDs in
+`toolbar.button_order`. Main Menu stays last when shown and never participates
+in reordering. Filter the list for visibility and available space after
+ordering. Remember positions for hidden, disabled and unpinned items. Append
+new items before Main Menu. Remove an extension's entry on uninstall.
+Moving a temporarily visible action must leave its pin unchanged.
+
+When a command opens Downloads or an extension, reserve a slot for its
+temporary button. If the glass toolbar is full, displace the last optional
+button while the popup is open. Anchor Downloads to its final slot and
+restore displaced buttons on dismissal.
+
+Keep Chromium's existing controls and pinning models. Use one drag destination
+and preview across the two groups, commit only on drop and restore the saved
+order on exit. Preserve the sidebar's [wrapped row behavior](sidebar-toolbar.md)
+and the glass toolbar's width budget. Use release activation for Extensions,
+Profile and Media. A drag must never execute a click. Respect managed pins and
+off-the-record restrictions.
+
+Use the same 300 ms movement curve for displaced buttons in both placements,
+including Home, Split View, Media, Profile and extensions. Keep the drag
+target in its destination slot. When the user reverses direction, continue
+from the current position. Show Profile and Extensions on release without
+a window opening animation. A visible pinned extension can start loading
+its popup immediately even while other icons are moving.
+
+When a neighbor is pinned or unpinned, grow or shrink the glass from
+the left on the same curve as the buttons. Keep the first slot’s center
+half a slot from the leading edge throughout the transition. Hold the right edge and
+Main Menu still. If Main Menu is hidden, keep the last remaining
+button stationary when an earlier slot changes. Fade departing icons
+without leaving an active click target behind.
+
+For pin and unpin, slide an extension or pinned action at most 12 pt
+from its own slot on the same row as it fades. Buttons in the same
+Chromium container can be separated by unrelated actions in the visible
+order. Their positions must never determine the fade distance.
+
+Control-F5 selects the first visible enabled action. Left and Right
+select adjacent buttons in visual order. Command-Left and Command-Right
+move the selected action. Escape ends toolbar selection. Suppress hover
+on both bars while dragging the window. Keep the drop highlight visible
+when dragging an action.
+
+The Extensions launcher defaults to unpinned in both placements. Honor
+explicit choices until the user resets the toolbar. The Extensions switch
+and toolbar reset leave individual extension pins intact. At the end of Customize
+Toolbar, separate the available extensions from the browser actions and sort
+them by name. Use each extension's icon, name and live pin state. Either row
+or toggle changes the underlying extension pin. Hide the section when empty.
+Reset restores browser defaults and rebuilds the order while retaining
+extension pins.
+
 ## Layout and control ownership
 
 - Keep the real Chromium Views actions, including extension artwork, badges, accessibility, commands and popup anchors. On macOS 27, host their native content inside the AppKit glass in the browser window. Its press response and shadow use the same AppKit surface as Back and Forward. The action widget retains the layout and screen geometry. Older macOS versions show the action widget above the material. Restore layout margins and animation modes when transferring back to the ordinary toolbar. [Paired validation](../builds/2026-12-03-trailing-toolbar-glass.json)
 - Size the layout and action widget from the same intended control visibility, including disabled actions and controls temporarily hidden by animation or overflow. Empty groups hide the material and input region. Icon-only trailing controls occupy 36 pt square slots and wider actions reserve their preferred widths.
-- Pinning or unpinning an extension snaps its icon and, when the slot fits, the floating toolbar to the new width in the next layout pass. Keep the trailing edge anchored and update the glass, input window and address layout together. A native context-menu change takes effect when the menu closes. [Paired validation](../builds/2026-12-02-extension-toolbar-pinning.json)
+- On macOS 27, keep the embedded drawing surface at the available width while the glass clips it to the visible controls. Measure each slot from the right edge. A native context-menu change takes effect when the menu closes.
 - The glass background highlights immediately across a single-button surface. Groups highlight a 30 pt inset circle in the hovered slot. Use the same pointer and receiving-window state to show and clear the trailing icon tint and its hover highlight together. Back and Forward hide their shared separator when an arrow is hovered or has keyboard focus.
 - Browser-owned symbols share an opaque mask and semantic AppKit colors. Header controls use 16 pt medium except Site Information and Reload/Stop at 14 pt. Tab/footer close uses 11 pt medium. AppKit header button tint fades over 100 ms in both directions and reverses from the current color. Pressed and disabled states take precedence. Preserve the Profile identity animation path and handle null icon names from drag placeholders.
-- Customize uses the same symbol mapping. Home leads the trailing group when enabled, an explicitly enabled Extensions button can open its empty menu, and the app menu stays last. Keep the toolbar revealed while the Extensions menu is open. Preserve the New Tab row's slot on layout switches and the native Collapse Tabs button's pointer area. With a right sidebar and Collapse Tabs off, the empty header uses a 10 pt inset and the toolbar drag shield yields to sidebar row controls.
-- Home and the Extensions launcher have fixed positions. The final app menu is outside the drop area.
+- Customize uses the same symbol mapping. An explicitly enabled Extensions button can open its empty menu. Keep the toolbar revealed while the Extensions menu is open. Preserve the New Tab row's slot on layout switches and the native Collapse Tabs button's pointer area. With a right sidebar and Collapse Tabs off, the empty header uses a 10 pt inset and the toolbar drag shield yields to sidebar row controls.
+- Home and the Extensions launcher are reorderable. Exclude the final app menu from the order.
 
 ## Pinned extension artwork and counts
 
@@ -18,9 +77,9 @@ Draw numeric badges, including abbreviated counts, in 11 pt high capsules. Cente
 
 ## Reordering toolbar actions
 
-Reorder pinned browser actions and extensions within their groups. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use the sidebar’s drop highlight color. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Skip the landing motion with Reduce Motion.
+Reorder browser actions and extensions together. Keep the glass toolbar visible and compute the target from logical slots while its contents move. Use the sidebar’s drop highlight color. On exit, animate the drop marker back to the original slot while the icon stays with the pointer. On release, ease the same image into the committed slot or its original slot over 180 ms, then hand off to the toolbar icon. Skip the landing motion with Reduce Motion.
 
-In the sidebar, keep the entire footer available to the group being dragged, including the outer padding, other groups, empty cells and the gap through the main menu. Use the same rows and columns as layout. Clamp to the group's first or last slot when the pointer passes its ends. Only leaving the footer cancels the target.
+In the sidebar, keep the entire footer available to the dragged button, including the outer padding, empty cells and the gap through the main menu. Use the same rows and columns as layout. Clamp to the first or last reorderable slot when the pointer passes its ends. Only leaving the footer cancels the target.
 
 To check, drag the first of three pinned actions across the other two and release in the gap before the menu. The marker should stay in the third slot throughout the gap and the saved order should put the action last. Repeat with pinned extensions, with the sidebar on the right, and across rows in a narrow sidebar. Release above the footer to verify cancellation.
 

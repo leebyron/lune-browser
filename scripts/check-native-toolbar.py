@@ -77,12 +77,38 @@ prefix = r'''
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <map>
+#include <tuple>
 #include <string_view>
 #include <initializer_list>
 #include <optional>
 #include <string>
 #import "native_toolbar_button_style_mac.h"
 namespace toolbar_button = helium::toolbar_button;
+// Exercise the renderer's cache keys and lookups without Chromium lifetime
+// management or eviction. The fixture has no browser window or active drag.
+namespace base {
+template <class T> struct NoDestructor {
+  T value;
+  explicit NoDestructor(size_t capacity) : value(capacity) {}
+  T* operator->() { return &value; }
+};
+template <class K, class V> struct LRUCache {
+  std::map<K, V> items;
+  explicit LRUCache(size_t) {}
+  auto Get(const K& key) { return items.find(key); }
+  auto end() { return items.end(); }
+  void Put(K key, V value) { items.insert_or_assign(std::move(key), value); }
+};
+std::string SysNSStringToUTF8(NSString* text) { return text ? text.UTF8String : ""; }
+}
+namespace gfx { using NativeWindow = NSWindow*; }
+struct BrowserView {
+  static BrowserView* GetBrowserViewForNativeWindow(gfx::NativeWindow) { return nullptr; }
+  BrowserView* browser_widget() { return this; }
+  BrowserView* GetFrameView() { return this; }
+  bool IsFloatingChromeDragging() { return false; }
+};
 namespace helium {
 bool IsNativeToolbarWindowActive(NSWindow*) { return true; }
 }
