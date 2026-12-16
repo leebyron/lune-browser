@@ -1,0 +1,105 @@
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -82,7 +82,12 @@ export function getHtml(this: SettingsAp
+           .menuOptions="${this.uiFontOptions_}">
+       </settings-dropdown-menu>
+     </div>
+-    <div class="cr-row">
++    <settings-toggle-button class="hr" id="sidebarToolbar"
++        label="Use sidebar toolbar"
++        sub-label="Move navigation and tools to the sidebar. Click the active tab to edit its address."
++        pref-key="helium.browser.sidebar_toolbar">
++    </settings-toggle-button>
++    <div class="cr-row" ?hidden="${this.sidebarToolbarPref_?.value === true}">
+       <div class="flex cr-padded-text" aria-hidden="true">
+         $i18n{showToolbar}
+       </div>
+@@ -91,11 +96,6 @@ export function getHtml(this: SettingsAp
+           @settings-control-change="${this.onToolbarModeSettingsControlChange_}">
+       </settings-dropdown-menu>
+     </div>
+-    <settings-toggle-button class="hr" id="sidebarToolbar"
+-        label="Use sidebar toolbar"
+-        sub-label="Move navigation and tools to the sidebar. Click the active tab to edit its address."
+-        pref-key="helium.browser.sidebar_toolbar">
+-    </settings-toggle-button>
+     <settings-toggle-button class="hr" id="minimalLocationBar"
+         pref-key="helium.browser.minimal_location_bar"
+         label="$i18n{minimalLocationBar}">
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -145,6 +145,7 @@ export class SettingsAppearancePageEleme
+   static override get properties() {
+     return {
+       // <if expr="is_macosx">
++      sidebarToolbarPref_: {type: Object},
+       toolbarPinnedPref_: {type: Object},
+       toolbarOverlayPref_: {type: Object},
+       toolbarHoverDisabledPref_: {type: Object},
+@@ -220,6 +221,8 @@ export class SettingsAppearancePageEleme
+   protected accessor defaultZoom_: number = 1.0;
+ 
+   // <if expr="is_macosx">
++  protected accessor sidebarToolbarPref_: PrefObject<boolean>|undefined =
++      undefined;
+   protected accessor toolbarPinnedPref_: PrefObject<boolean>|undefined =
+       undefined;
+   protected accessor toolbarOverlayPref_: PrefObject<boolean>|undefined =
+@@ -464,6 +467,7 @@ export class SettingsAppearancePageEleme
+ 
+     this.mirrorPrefs({
+       // <if expr="is_macosx">
++      'helium.browser.sidebar_toolbar': 'sidebarToolbarPref_',
+       'helium.browser.zen_mode_top_chrome_pinned': 'toolbarPinnedPref_',
+       'helium.browser.top_controls_overlay': 'toolbarOverlayPref_',
+       'helium.browser.top_controls_hover_disabled': 'toolbarHoverDisabledPref_',
+--- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
++++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+@@ -21,11 +21,13 @@
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "chrome/browser/ui/views/toolbar/sidebar_toolbar_grid.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/browser/user_education/user_education_service.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/grit/generated_resources.h"
++#include "components/prefs/pref_service.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "components/user_education/common/new_badge/new_badge_controller.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -187,18 +189,21 @@ void SystemMenuModelBuilder::BuildSystem
+ #if BUILDFLAG(IS_MAC)
+     model->AddCheckItemWithStringId(
+         IDC_BROWSER_LAYOUT_VERTICAL_RIGHT, IDS_BROWSER_LAYOUT_VERTICAL_RIGHT);
+-    top_controls_menu_contents_ =
+-        std::make_unique<ui::SimpleMenuModel>(&menu_delegate_);
+-    top_controls_menu_contents_->AddRadioItemWithStringId(
+-        IDC_TOP_CONTROLS_HOVER, IDS_TOP_CONTROLS_HOVER, 0);
+-    top_controls_menu_contents_->AddRadioItemWithStringId(
+-        IDC_TOP_CONTROLS_NO_HOVER, IDS_TOP_CONTROLS_NO_HOVER, 0);
+-    top_controls_menu_contents_->AddRadioItemWithStringId(
+-        IDC_TOP_CONTROLS_ALWAYS, IDS_TOP_CONTROLS_ALWAYS, 0);
+-    top_controls_menu_contents_->AddRadioItemWithStringId(
+-        IDC_TOP_CONTROLS_OVERLAY, IDS_TOP_CONTROLS_OVERLAY, 0);
+-    model->AddSubMenuWithStringId(IDC_TOP_CONTROLS_MENU, IDS_TOP_CONTROLS_MENU,
+-                                  top_controls_menu_contents_.get());
++    if (customize_toolbar_ || !browser()->GetProfile()->GetPrefs()->GetBoolean(
++                                  sidebar_toolbar::kEnabled)) {
++      top_controls_menu_contents_ =
++          std::make_unique<ui::SimpleMenuModel>(&menu_delegate_);
++      top_controls_menu_contents_->AddRadioItemWithStringId(
++          IDC_TOP_CONTROLS_HOVER, IDS_TOP_CONTROLS_HOVER, 0);
++      top_controls_menu_contents_->AddRadioItemWithStringId(
++          IDC_TOP_CONTROLS_NO_HOVER, IDS_TOP_CONTROLS_NO_HOVER, 0);
++      top_controls_menu_contents_->AddRadioItemWithStringId(
++          IDC_TOP_CONTROLS_ALWAYS, IDS_TOP_CONTROLS_ALWAYS, 0);
++      top_controls_menu_contents_->AddRadioItemWithStringId(
++          IDC_TOP_CONTROLS_OVERLAY, IDS_TOP_CONTROLS_OVERLAY, 0);
++      model->AddSubMenuWithStringId(IDC_TOP_CONTROLS_MENU, IDS_TOP_CONTROLS_MENU,
++                                    top_controls_menu_contents_.get());
++    }
+ #else
+     browser_layout_menu_contents_ =
+         std::make_unique<ui::SimpleMenuModel>(&menu_delegate_);
