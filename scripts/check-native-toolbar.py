@@ -14,6 +14,8 @@ parser.add_argument('--matching-media-ring', action='store_true',
                     help='Require Media Controls and Downloads to share their outer ring')
 parser.add_argument('--centered-media-transport', action='store_true',
                     help='Check optical alignment of the ten-second playback symbols')
+parser.add_argument('--centered-extensions', action='store_true',
+                    help='Check the visual center of the Extensions toolbar symbol')
 args = parser.parse_args()
 root = args.source / 'chrome/browser/ui/views/helium'
 source = (root / 'native_frame_materials_mac.mm').read_text()
@@ -482,6 +484,32 @@ int main() {
 if args.symbols_only:
     tests = ('int main() { @autoreleasepool {\n' +
              tests[tests.index('  assert([NSImage imageWithSystemSymbolName:'):])
+if args.centered_extensions:
+    tests = tests.replace('  views::View view{true};', r'''
+  views::View view{true};
+  for (int scale : {1, 2}) {
+    const auto pixels = NativeToolbarSymbol(&view, "kChromeExtensionIcon",
+                                            20, 0, nullptr)
+                            .GetRepresentation(scale);
+    double weight = 0, x_sum = 0;
+    for (int y = 0; y < pixels.height(); ++y) {
+      for (int x = 0; x < pixels.width(); ++x) {
+        const auto alpha = SkColorGetA(pixels.getColor(x, y));
+        weight += alpha;
+        x_sum += alpha * (x + 0.5);
+      }
+    }
+    assert(weight > 0);
+    const double center = x_sum / weight / scale;
+    printf("Extensions @%dx ink center %.2f, target 10\n", scale, center);
+    // The one-point correction leaves some asymmetry in the puzzle piece.
+    // Keep the visible ink within a point and the protruding tab unclipped.
+    assert(std::abs(center - 10) < 1);
+    for (int y = 0; y < pixels.height(); ++y) {
+      assert(SkColorGetA(pixels.getColor(pixels.width() - 1, y)) < 32);
+    }
+  }
+''')
 if args.matching_media_ring:
     tests = tests.replace('  views::View view{true};', r'''
   views::View view{true};

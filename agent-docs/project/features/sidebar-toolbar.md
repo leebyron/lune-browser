@@ -28,12 +28,46 @@ commands as the top toolbar, followed by **Customize Toolbar**. Group it with
 commands and after private history entries when **Show full history** is
 absent. Disabled arrows offer **Customize Toolbar** alone.
 
-Both rows share flat 32 × 32 pt buttons with 6 pt corners. Match the active
-tab’s 9 pt inset at the sides and below the footer. Pack footer actions from
-the left and keep the main menu at the right. When wrapping, spread columns
-evenly and keep the menu in the final column of the last row. Show the
-separator only while tab content extends below the viewport. During unpinned
-reveal, clip both rows to the window and move the window controls with them.
+Both rows share flat 32 × 32 pt buttons with 6 pt corners. The current lock
+uses the active tab’s 9 pt inset at the sides and below the footer.
+The [alignment preview](../builds/2026-12-15-sidebar-toolbar-alignment.md)
+uses 10 pt outer margins so the first footer slot, Standard tab favicons
+and Close share a centerline 26 pt from the leading edge. Reload and the
+menu share the opposite centerline. The first visible sidebar tool starts
+at the trailing edge of the native window controls’ tracking area. Offset
+the Extensions puzzle piece 1 pt right within its slot in both the
+sidebar footer and the glass top toolbar.
+
+Pack a single row from the left and keep the main menu at the right. In
+the preview, count all visible actions including the menu, use the fewest
+rows that fit and divide the items evenly. Give extra items to earlier
+rows. Spread the fullest row evenly across the available width and reuse
+its column centers on every row. Keep the menu at the far right of the
+last row. For example, 11 buttons at six per row split 6 and 5. The
+second row uses columns 1–4 and 6, leaving column 5 empty.
+
+Use the same slots for layout and drag reordering. Keep the placeholder
+in its current slot until the pointer passes the midpoint by 3 pt, or
+crosses the row boundary by 3 pt. Use one native highlight for the drop
+target and hover, covering the full 32 × 32 pt button with 6 pt corners.
+Follow the dragged button through landing, then switch to the button
+under the pointer without clearing the highlight in between. Keep
+the footer window at a constant size through drag and landing, including
+the 10 pt drop area around the grid. Outside a drag, only visible button
+slots take toolbar input. Dragging blank space moves the window and
+right-clicking it opens the sidebar menu. This includes gaps and unused
+cells on short rows. Leave the resize handles active at the perimeter.
+
+When a neighboring action wraps forward during reordering, slide it
+horizontally out through the right edge and in from the left on the
+next row. Reverse both directions when it wraps back. Clip the glyph
+at the sidebar edges and switch rows only while it is fully outside.
+Keep the dragged image and its drop highlight independent of this path.
+
+Leave 10 pt above the first button row and below the last one. Overlay
+the [scroll edges](sidebar-footer.md#scroll-edges-and-internal-padding--november-11-2026)
+inside the viewport. During unpinned reveal, clip both rows to the window
+and move the window controls with them.
 
 Open footer menus and popovers upward toward the page. Keep native context
 menus and align the main menu’s icon column with the ellipsis. For Downloads,
@@ -78,6 +112,20 @@ from the outline at the current animation time and finish on the original
 schedule. Sampling the last displayed frame can briefly reverse the motion.
 
 ## Verification
+
+For the alignment preview, run `scripts/check-sidebar-toolbar-grid.py <source>
+--arch <arch>` and `scripts/check-native-toolbar.py <source> --arch <arch>
+--centered-extensions`. Drag a pinned extension and a browser action within
+their groups. Hold near a boundary, cross it, then reverse. Check the order
+after release and repeat across rows with a wrapped footer. Step through
+both crossings to check that the displaced icon stays on a row center
+and clips progressively at both edges.
+Record through mouse-up and landing. The menu must stay on the same
+pixel in every frame. Release over the target and sample the fill outside
+the glyph to check that it never vanishes. Verify that dragging into the padding can reorder
+buttons and that dragging the sidebar and window edges still resizes.
+On each side, drag from the empty slot before the menu and check that
+the window moves. Compare its right-click menu with the empty tab area.
 
 Run `scripts/check-native-address-morph.py <source> --arch <arch>` after
 generating the build files. It changes two results to five and then three
