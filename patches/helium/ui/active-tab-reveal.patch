@@ -1,0 +1,663 @@
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
+@@ -13,11 +13,13 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/scoped_multi_source_observation.h"
++#include "base/time/time.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/tabs/horizontal_tab_strip_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+@@ -48,10 +50,13 @@
+ #include "ui/accessibility/platform/ax_platform.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
++#include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+@@ -59,8 +64,251 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_targeter.h"
+ #include "ui/views/view_targeter_delegate.h"
++#include "ui/views/view_tracker.h"
+ #include "ui/views/view_utils.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/tabs/common/active_tab_reveal_mac.h"
++#include "components/global_media_controls/public/views/media_button_press_feedback.h"
++#endif
++
++// A sibling of the two scrolling layers, so it never moves with the rows.
++class ActiveTabRevealButton final : public views::Button {
++  METADATA_HEADER(ActiveTabRevealButton, views::Button)
++
++ public:
++  static constexpr int kWidth = 44;
++  static constexpr int kHeight = 46;
++  // Four pixels of transparent shadow padding already surround the tip.
++  static constexpr int kInset = 10 - 4;
++
++  explicit ActiveTabRevealButton(PressedCallback callback)
++      : Button(std::move(callback)) {
++    SetProperty(views::kViewIgnoredByLayoutKey, true);
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetRequestFocusOnPress(false);
++    SetVisible(false);
++    SetTooltipText(u"Scroll to current tab");
++    GetViewAccessibility().SetName(u"Scroll to current tab");
++  }
++
++  // Avoid searching the whole collection on every scroll tick. A tab can
++  // acquire a new view when moved between windows or containers.
++  views::View* RowFor(TabCollectionNode* root, tabs::TabHandle handle) {
++    if (handle != handle_ || !row_.view() || !parent()->Contains(row_.view())) {
++      scroll_animation_.Reset();
++      handle_ = handle;
++      auto* node = root->GetNodeForHandle(handle);
++      row_.SetView(node ? node->view() : nullptr);
++      favicon_subscription_ = {};
++      if (auto* helper = TabUIHelper::From(handle.Get())) {
++        favicon_subscription_ = helper->AddTabUIChangeCallback(
++            base::BindRepeating(&ActiveTabRevealButton::RefreshIcon,
++                                base::Unretained(this)));
++      }
++      RefreshIcon();
++    }
++    return row_.view();
++  }
++
++  void ShowAt(views::ScrollView* scroll, bool above, BrowserView* browser) {
++    if (scroll != scroll_ || above != above_) {
++      scroll_animation_.Reset();
++    }
++    scroll_ = scroll;
++    const auto& viewport = scroll->bounds();
++    const bool flipped = above_ != above;
++    above_ = above;
++#if BUILDFLAG(IS_MAC)
++    if (!glass_ && browser) {
++      glass_ = std::make_unique<ActiveTabRevealMac>(browser);
++      RefreshIcon();
++    }
++#endif
++    SetBounds(viewport.CenterPoint().x() - kWidth / 2,
++              above ? viewport.y() + kInset
++                    : viewport.bottom() - kInset - kHeight,
++              kWidth, kHeight);
++    if (flipped) {
++      reveal_.Reset();
++    }
++    SetRevealed(true);
++    SyncGlass();
++  }
++
++  void Dismiss() { SetRevealed(false); }
++
++  void ScrollToRow(int padding) {
++    auto* row = row_.view();
++    if (!scroll_ || !row || !scroll_->contents() ||
++        !scroll_->contents()->Contains(row) || scroll_animation_.is_animating()) {
++      return;
++    }
++    const auto viewport = scroll_->GetVisibleRect();
++    const auto bounds = views::View::ConvertRectToTarget(
++        row, scroll_->contents(), row->GetLocalBounds());
++    const int margin = std::clamp(
++        (viewport.height() - bounds.height()) / 2, 0, padding);
++    const int target = above_ ? bounds.y() - margin
++                              : bounds.bottom() + margin - viewport.height();
++    const int limit =
++        std::max(0, scroll_->contents()->height() - viewport.height());
++    scroll_end_ = std::clamp(target, 0, limit);
++    scroll_start_ = expected_y_ = viewport.y();
++    if (!gfx::Animation::ShouldRenderRichAnimation()) {
++      scroll_->ScrollToPosition(scroll_->vertical_scroll_bar(), scroll_end_);
++      return;
++    }
++    scroll_animation_.Reset();
++    scroll_animation_.SetSlideDuration(base::Milliseconds(260));
++    scroll_animation_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
++    scroll_animation_.Show();
++  }
++
++ private:
++  // Keep the Views button as the sole hit target and accessibility node.
++  // AppKit follows it when a sidebar moves between widgets or changes size.
++  bool GetNeedsNotificationWhenVisibleBoundsChange() const override {
++    return true;
++  }
++
++  void OnVisibleBoundsChanged() override { SyncGlass(); }
++
++  void VisibilityChanged(views::View* starting_from, bool visible) override {
++    Button::VisibilityChanged(starting_from, visible);
++    SyncGlass();
++  }
++
++  void RemovedFromWidget() override {
++    scroll_animation_.Reset();
++#if BUILDFLAG(IS_MAC)
++    glass_.reset();
++#endif
++    Button::RemovedFromWidget();
++  }
++
++  void OnThemeChanged() override {
++    Button::OnThemeChanged();
++    RefreshIcon();
++    SyncGlass();
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    Button::StateChanged(old_state);
++#if BUILDFLAG(IS_MAC)
++    press_.SetPressed(GetState() == STATE_PRESSED);
++#endif
++    SyncGlass();
++  }
++
++  void SyncGlass() {
++#if BUILDFLAG(IS_MAC)
++    if (glass_) {
++      glass_->Update(*this, above_, reveal_.GetCurrentValue(),
++                     GetState() == STATE_HOVERED || GetState() == STATE_PRESSED,
++                     press_.scale(), press_.fill_alpha());
++    }
++#endif
++  }
++
++  void SetRevealed(bool show) {
++    if (show == reveal_.IsShowing()) {
++      return;
++    }
++    SetCanProcessEventsWithinSubtree(show);
++    if (show) {
++      SetVisible(true);
++    }
++    if (gfx::Animation::ShouldRenderRichAnimation()) {
++      reveal_.SetSlideDuration(base::Milliseconds(show ? 190 : 145));
++      reveal_.SetTweenType(show ? gfx::Tween::EASE_OUT_2 : gfx::Tween::EASE_IN);
++      if (show) {
++        reveal_.Show();
++      } else {
++        reveal_.Hide();
++      }
++    } else {
++      reveal_.Reset(show ? 1 : 0);
++    }
++    ApplyReveal();
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    if (animation == &scroll_animation_) {
++      // Finish the margin after the row first appears and the bubble fades.
++      // Yield immediately if another scroll takes over.
++      auto* row = row_.view();
++      if (!row || !row->IsDrawn() || !scroll_->contents() ||
++          !scroll_->contents()->Contains(row) ||
++          scroll_->GetVisibleRect().y() != expected_y_) {
++        scroll_animation_.Stop();
++        return;
++      }
++      expected_y_ = animation->CurrentValueBetween(scroll_start_, scroll_end_);
++      scroll_->ScrollToPosition(scroll_->vertical_scroll_bar(), expected_y_);
++    } else if (animation == &reveal_) {
++      ApplyReveal();
++    } else {
++      Button::AnimationProgressed(animation);
++      SyncGlass();
++    }
++  }
++
++  void ApplyReveal() {
++    const float progress = reveal_.GetCurrentValue();
++    if (!progress && !reveal_.IsShowing()) {
++      SetVisible(false);
++      return;
++    }
++    SyncGlass();
++  }
++
++  bool OnMouseWheel(const ui::MouseWheelEvent& event) override {
++    return scroll_->OnMouseWheel(event);
++  }
++
++  void OnScrollEvent(ui::ScrollEvent* event) override {
++    scroll_->OnScrollEvent(event);
++  }
++
++  void RefreshIcon() {
++#if BUILDFLAG(IS_MAC)
++    if (!glass_ || !GetWidget()) {
++      return;
++    }
++    gfx::ImageSkia icon;
++    if (auto* tab = handle_.Get()) {
++      if (auto* helper = TabUIHelper::From(tab)) {
++        const auto favicon = helper->GetFavicon();
++        if (!favicon.IsEmpty() && !helper->IsDefaultFavicon(favicon)) {
++          icon = favicon.Rasterize(GetColorProvider());
++        }
++      }
++    }
++    glass_->SetIcon(icon);
++#endif
++  }
++
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<ActiveTabRevealMac> glass_;
++  global_media_controls::MediaGlassPressAnimation press_{this};
++#endif
++  gfx::SlideAnimation reveal_{this};
++  gfx::SlideAnimation scroll_animation_{this};
++  int scroll_start_ = 0;
++  int scroll_end_ = 0;
++  int expected_y_ = 0;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
++  bool above_ = false;
++  tabs::TabHandle handle_;
++  views::ViewTracker row_;
++  base::CallbackListSubscription favicon_subscription_;
++};
++
++BEGIN_METADATA(ActiveTabRevealButton)
++END_METADATA
++
+ // Excludes visible leading and seam overflow indicator opaque regions from
+ // scroll view hit-testing so events pass through to the overlapping view.
+ class TabStripView::ScrollViewTargeter : public views::ViewTargeterDelegate {
+@@ -252,6 +500,20 @@ TabStripView::TabStripView(TabCollection
+       views::ScrollView::ScrollWithLayers::kEnabled));
+   SetScrollViewProperties(unpinned_tabs_scroll_view_);
+ 
++#if BUILDFLAG(IS_MAC)
++  if (orientation_ == TabStripOrientation::kVertical) {
++    active_tab_reveal_ = AddChildView(std::make_unique<ActiveTabRevealButton>(
++        base::BindRepeating(&TabStripView::RevealActiveTab,
++                            base::Unretained(this))));
++    for (auto* scroll : {pinned_tabs_scroll_view_.get(),
++                         unpinned_tabs_scroll_view_.get()}) {
++      callback_subscriptions_.emplace_back(
++          scroll->AddContentsScrolledCallback(base::BindRepeating(
++              &TabStripView::UpdateActiveTabReveal, base::Unretained(this))));
++    }
++  }
++#endif
++
+   if (orientation_ == TabStripOrientation::kHorizontal) {
+     unpinned_tab_scroll_type_recorder_ =
+         std::make_unique<tabs::UnpinnedTabScrollTypeRecorder>(
+@@ -321,6 +583,57 @@ const TabStripCollectionController* TabS
+ void TabStripView::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
+   UpdateScrollViewLayers();
++  UpdateActiveTabReveal();
++}
++
++void TabStripView::RevealActiveTab() {
++  if (!collection_node_) {
++    return;
++  }
++  auto* controller = collection_node_->GetController();
++  const auto* active = controller->GetActiveTab();
++  if (!active || controller->GetDragHandler().IsDragging()) {
++    return;
++  }
++  auto* row = active_tab_reveal_->RowFor(collection_node_, active->GetHandle());
++  if (!row || !Contains(row) || !row->IsDrawn()) {
++    return;
++  }
++
++  active_tab_reveal_->ScrollToRow(
++      GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding) +
++      GetSidebarContentPadding(controller->GetBrowserView()));
++}
++
++void TabStripView::UpdateActiveTabReveal() {
++  if (!active_tab_reveal_) {
++    return;
++  }
++  auto* controller =
++      collection_node_ ? collection_node_->GetController() : nullptr;
++  const auto* active = controller ? controller->GetActiveTab() : nullptr;
++  auto* row = active ? active_tab_reveal_->RowFor(collection_node_,
++                                                 active->GetHandle())
++                     : nullptr;
++  if (row && row->IsDrawn() && !row->size().IsEmpty() &&
++      !controller->GetDragHandler().IsDragging()) {
++    auto* scroll = pinned_tabs_scroll_view_->Contains(row)
++                       ? pinned_tabs_scroll_view_.get()
++                       : unpinned_tabs_scroll_view_.get();
++    const auto viewport = scroll->GetVisibleRect();
++    if (scroll->contents() && scroll->contents()->Contains(row) &&
++        viewport.height() >= ActiveTabRevealButton::kHeight +
++                                 ActiveTabRevealButton::kInset) {
++      const auto bounds = views::View::ConvertRectToTarget(
++          row, scroll->contents(), row->GetLocalBounds());
++      const bool above = bounds.bottom() <= viewport.y();
++      if (above || bounds.y() >= viewport.bottom()) {
++        active_tab_reveal_->ShowAt(scroll, above, controller->GetBrowserView());
++        return;
++      }
++    }
++  }
++  active_tab_reveal_->Dismiss();
+ }
+ 
+ views::View::Views TabStripView::GetChildrenInZOrder() {
+@@ -538,6 +851,7 @@ void TabStripView::OnActiveTabChanged(co
+       collection_node_->GetNodeForHandle(active_tab->GetHandle());
+   CHECK(activated_node);
+   ScrollToFitViews(activated_node->view(), nullptr);
++  UpdateActiveTabReveal();
+ }
+ 
+ void TabStripView::ScrollToFitTabs(const tabs::TabInterface* active_tab,
+@@ -766,6 +1080,11 @@ std::unique_ptr<views::View> TabStripVie
+ }
+ 
+ bool TabStripView::IsPositionInWindowCaption(const gfx::Point& point) {
++  if (active_tab_reveal_ && active_tab_reveal_->GetVisible() &&
++      active_tab_reveal_->GetCanProcessEventsWithinSubtree() &&
++      active_tab_reveal_->bounds().Contains(point)) {
++    return false;
++  }
+   for (views::View* child : children()) {
+     if (!child->GetVisible() || !child->GetCanProcessEventsWithinSubtree()) {
+       continue;
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.h
+@@ -15,6 +15,7 @@
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
++class ActiveTabRevealButton;
+ class HorizontalTabStripOverflowIndicatorView;
+ class PrefService;
+ class TabCollectionNode;
+@@ -179,6 +180,9 @@ class TabStripView final : public views:
+ 
+   bool ShouldDrawPinnedAboveUnpinned() const;
+ 
++  void UpdateActiveTabReveal();
++  void RevealActiveTab();
++
+   // Updates overflow indicator opaque widths and layer z-order for the pinned
+   // and unpinned scroll views.
+   void UpdateScrollViewLayers();
+@@ -195,6 +199,7 @@ class TabStripView final : public views:
+ 
+   PrefChangeRegistrar pref_change_registrar_;
+   const TabStripOrientation orientation_;
++  raw_ptr<ActiveTabRevealButton> active_tab_reveal_ = nullptr;
+   raw_ptr<TabCollectionNode> collection_node_ = nullptr;
+   raw_ptr<views::ScrollView> pinned_tabs_scroll_view_ = nullptr;
+   raw_ptr<PinnedTabContainerView> pinned_tabs_container_view_ = nullptr;
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -187,8 +187,15 @@ source_set("impl") {
+   }
+ 
+   if (is_mac) {
+-    sources += [ "tab_drag_handler_mac.mm" ]
+-    deps += [ "//chrome/browser/ui/views/tabs/dragging:haptics_mac" ]
++    sources += [
++      "active_tab_reveal_mac.h",
++      "active_tab_reveal_mac.mm",
++      "tab_drag_handler_mac.mm",
++    ]
++    deps += [
++      "//chrome/browser/ui/views/tabs/dragging:haptics_mac",
++      "//components/global_media_controls",
++    ]
+   }
+ 
+   public_deps = [
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/active_tab_reveal_mac.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_ACTIVE_TAB_REVEAL_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_ACTIVE_TAB_REVEAL_MAC_H_
++
++#include <memory>
++
++class BrowserView;
++namespace gfx {
++class ImageSkia;
++}
++namespace views {
++class View;
++}
++
++class ActiveTabRevealMac {
++ public:
++  explicit ActiveTabRevealMac(BrowserView* browser);
++  ~ActiveTabRevealMac();
++
++  void SetIcon(const gfx::ImageSkia& icon);
++  void Update(views::View& button,
++              bool above,
++              float progress,
++              bool hovered,
++              float press_scale,
++              int glow_alpha);
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_ACTIVE_TAB_REVEAL_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/active_tab_reveal_mac.mm
+@@ -0,0 +1,192 @@
++// Copyright 2026 The Lune Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/common/active_tab_reveal_mac.h"
++
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#import "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/image/image_skia_util_mac.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++// AppKit supplies the toolbar material and its adaptive foreground. Events,
++// including wheel gestures over the glass, belong to the Views button.
++@interface LuneActiveTabGlass : NSView
++@end
++
++@implementation LuneActiveTabGlass
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
++struct ActiveTabRevealMac::Impl {
++  explicit Impl(BrowserView* owner) : browser(owner->GetAsWeakPtr()) {
++    host = [[LuneActiveTabGlass alloc] initWithFrame:NSMakeRect(0, 0, 44, 46)];
++    host.wantsLayer = YES;
++    host.accessibilityElement = NO;
++    if (@available(macOS 26, *)) {
++      // Let AppKit form the entire refracting perimeter. A mask over a
++      // capsule would cut off its native rim where the shape narrows.
++      NSGlassEffectContainerView* group =
++          [[NSGlassEffectContainerView alloc] initWithFrame:host.bounds];
++      group.spacing = 11;
++      [host addSubview:group];
++      NSView* content = [[NSView alloc] initWithFrame:group.bounds];
++      group.contentView = content;
++      glass = helium::CreateNativeNoticeGlass(NSMakeRect(6, 5, 32, 32));
++      tip = helium::CreateNativeNoticeGlass(NSMakeRect(20.75, 39.5, 2.5, 2.5));
++      [content addSubview:glass];
++      [content addSubview:tip];
++    } else {
++      // Older visual-effect views have no native shape merging.
++      NSView* clip = [[NSView alloc] initWithFrame:host.bounds];
++      clip.wantsLayer = YES;
++      [host addSubview:clip];
++      glass = helium::CreateNativeNoticeGlass(NSMakeRect(6, 5, 32, 37));
++      [clip addSubview:glass];
++      mask = [CAShapeLayer layer];
++      mask.frame = clip.bounds;
++      clip.layer.mask = mask;
++      host.layer.shadowColor = NSColor.blackColor.CGColor;
++      host.layer.shadowOpacity = .18;
++      host.layer.shadowRadius = 3;
++      host.layer.shadowOffset = CGSizeMake(0, -1);
++    }
++    // Overlay the entire merged outline without clipping AppKit's glass.
++    NSView* overlay = [[NSView alloc] initWithFrame:host.bounds];
++    overlay.wantsLayer = YES;
++    overlay.accessibilityElement = NO;
++    [host addSubview:overlay];
++    feedback = [CAShapeLayer layer];
++    feedback.frame = overlay.bounds;
++    feedback.fillColor = nullptr;
++    [overlay.layer addSublayer:feedback];
++    icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
++    icon.accessibilityElement = NO;
++    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
++    [overlay addSubview:icon];
++  }
++
++  ~Impl() { [host removeFromSuperview]; }
++
++  void Layout(bool above) {
++    if (laid_out && above == points_up) {
++      return;
++    }
++    laid_out = true;
++    points_up = above;
++    icon.frame = NSMakeRect(14, above ? 13 : 17, 16, 16);
++    if (tip) {
++      glass.frame = NSMakeRect(6, above ? 5 : 9, 32, 32);
++      tip.frame = NSMakeRect(20.75, above ? 39.5 : 4, 2.5, 2.5);
++    } else {
++      glass.frame = NSMakeRect(6, above ? 5 : 4, 32, 37);
++    }
++
++    // Unflipped AppKit coordinates. Only the shoulder near the tip departs
++    // from the circular body, leaving the icon upright in both directions.
++    auto y = [above](CGFloat value) { return above ? 46 - value : value; };
++    CGMutablePathRef path = CGPathCreateMutable();
++    CGPathMoveToPoint(path, nullptr, 22, y(4));
++    CGPathAddCurveToPoint(path, nullptr, 23.6, y(4), 23.4, y(8.6), 27, y(9.8));
++    CGPathAddCurveToPoint(path, nullptr, 33.4, y(11.9), 38, y(17.9), 38, y(25));
++    CGPathAddCurveToPoint(path, nullptr, 38, y(33.84), 30.84, y(41), 22, y(41));
++    CGPathAddCurveToPoint(path, nullptr, 13.16, y(41), 6, y(33.84), 6, y(25));
++    CGPathAddCurveToPoint(path, nullptr, 6, y(17.9), 10.6, y(11.9), 17, y(9.8));
++    CGPathAddCurveToPoint(path, nullptr, 20.6, y(8.6), 20.4, y(4), 22, y(4));
++    CGPathCloseSubpath(path);
++    feedback.path = path;
++    if (mask) {
++      mask.path = path;
++      host.layer.shadowPath = path;
++    }
++    CGPathRelease(path);
++  }
++
++  base::WeakPtr<BrowserView> browser;
++  LuneActiveTabGlass* __strong host;
++  NSView* __strong tip;
++  NSView* __strong glass;
++  CAShapeLayer* __strong feedback;
++  NSImageView* __strong icon;
++  CAShapeLayer* __strong mask;
++  bool laid_out = false;
++  bool points_up = false;
++};
++
++ActiveTabRevealMac::ActiveTabRevealMac(BrowserView* browser)
++    : impl_(std::make_unique<Impl>(browser)) {}
++
++ActiveTabRevealMac::~ActiveTabRevealMac() = default;
++
++void ActiveTabRevealMac::SetIcon(const gfx::ImageSkia& image) {
++  impl_->icon.image = image.isNull() ? helium::NativeMenuFallbackGlobe()
++                                     : gfx::NSImageFromImageSkia(image);
++}
++
++void ActiveTabRevealMac::Update(views::View& button,
++                                bool above,
++                                float progress,
++                                bool hovered,
++                                float press_scale,
++                                int glow_alpha) {
++  auto& state = *impl_;
++  auto* widget = button.GetWidget();
++  NSView* parent = widget ? widget->GetNativeView().GetNativeNSView() : nil;
++  NSView* host = state.host;
++  if (!parent.window || !state.browser || !button.IsDrawn() ||
++      button.GetVisibleBounds().IsEmpty() || progress <= 0) {
++    [host removeFromSuperview];
++    return;
++  }
++
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  if (host.superview != parent) {
++    [host removeFromSuperview];
++    [parent addSubview:host];
++  }
++  const NSRect screen = gfx::ScreenRectToNSRect(button.GetBoundsInScreen());
++  const NSRect frame = [parent convertRect:[parent.window convertRectFromScreen:screen]
++                                 fromView:nil];
++  if (!NSEqualRects(host.frame, frame)) {
++    host.frame = frame;
++  }
++  helium::StyleNativeNoticeGlass(state.glass, state.browser.get());
++  if (state.tip) {
++    helium::StyleNativeNoticeGlass(state.tip, state.browser.get());
++  }
++  state.icon.appearance = state.glass.appearance;
++  state.Layout(above);
++  // Composite the PiP buttons' black hover shade under their white press
++  // glow. Keep the favicon above both colors.
++  const CGFloat glow = glow_alpha / 255.0;
++  const CGFloat shade = hovered ? 10 / 255.0 : 0;
++  const CGFloat alpha = glow + shade * (1 - glow);
++  state.feedback.fillColor =
++      alpha ? [NSColor colorWithWhite:glow / alpha alpha:alpha].CGColor : nullptr;
++  const CGFloat scale = progress * press_scale;
++  // AppKit owns the backing layer's anchor and may place it at a corner.
++  // Scale about the outer end of the pointer in unflipped local coordinates.
++  CALayer* layer = host.layer;
++  const CGRect bounds = layer.bounds;
++  const CGPoint anchor = layer.anchorPoint;
++  const CGFloat tipY = above ? CGRectGetMaxY(bounds) - 4
++                             : CGRectGetMinY(bounds) + 4;
++  const CGFloat dx = CGRectGetWidth(bounds) * (.5 - anchor.x);
++  const CGFloat dy = tipY - (CGRectGetMinY(bounds) +
++                             CGRectGetHeight(bounds) * anchor.y);
++  CATransform3D transform = CATransform3DMakeScale(scale, scale, 1);
++  transform.m41 = dx * (1 - scale);
++  transform.m42 = dy * (1 - scale);
++  layer.transform = transform;
++  host.alphaValue = progress;
++  [CATransaction commit];
++}
