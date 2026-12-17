@@ -13,6 +13,15 @@ usual New Tab command on the second press. The profile preference
 `helium.browser.new_tab_on_second_command_t` defaults to false. Holding ⌘T
 does not count as a second press. Tab Search keeps its own keyboard handling.
 
+The sidebar **New Tab** button follows the same setting. Either ⌘T or a
+click can open the palette, and the other can finish the gesture. With the
+setting off, the second action dismisses the palette without creating a tab.
+With it on, the second action opens one blank tab in the regular or private
+context captured when the palette opened. The native outside-click handler
+lets the button record the open palette on mouse-down so focus loss before
+release cannot turn the click into another invocation.
+[Button and keyboard validation](../builds/2026-12-16-new-tab-button-second-click.json)
+
 On macOS 26+, the palette uses AppKit `NSGlassEffectView` with a native
 `NSTextField` and native result buttons. Earlier macOS versions use
 `NSVisualEffectView` with the popover material. Native semantic text and selection

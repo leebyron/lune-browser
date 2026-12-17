@@ -22,6 +22,9 @@ command = (src/'chrome/browser/ui/helium/helium_command_bar_view_mac.mm').read_t
 start = command.index('  if (!active) {', command.index('void HeliumCommandBarView::OnWidgetActivationChanged'))
 end = command.index('\nvoid HeliumCommandBarView::ContentsChanged', start)
 command_end = command[start:end].rsplit('}', 1)[0]
+controller = (src/'chrome/browser/ui/helium/helium_command_bar_controller.cc').read_text()
+start = controller.index('void HeliumCommandBarController::HandleSecondNewTab(')
+second_tab = controller[start:controller.index('\n}', start) + 2]
 monitor_start = command.index('      handler:^NSEvent*(NSEvent* event) {', command.index('dismissal_monitor = [NSEvent'))
 monitor_end = command.index('      }];', monitor_start)
 monitor_handler = command[monitor_start:monitor_end] + '      };'
@@ -127,7 +130,14 @@ COMMAND_END
 @end
 @implementation HeliumCommandPane
 @end
+struct Browser;
 struct HeliumCommandBarController {
+  static HeliumCommandBarController* From(Browser* browser);
+  Browser* browser_ = nullptr;
+  bool private_destination_ = false;
+  Widget* popup = nullptr;
+  void Hide() { if (popup) popup->Close(); }
+  void HandleSecondNewTab(bool from_button);
   static constexpr char kTabSearchButtonIdentifier[] = "LuneTabSearchButton";
 };
 namespace ui {
@@ -136,6 +146,11 @@ int KeyboardCodeFromNSEvent(NSEvent* event) { return event.keyCode; }
 }
 namespace tabs { constexpr int kNewTabOnSecondCommandT = 1; }
 struct Browser {
+  HeliumCommandBarController controller{this};
+  Browser* browser() { return this; }
+  bool IsRegularProfile() { return true; }
+  bool new_tab_hit = false;
+  int regular_tabs = 0, private_tabs = 0;
   bool new_tab = false;
   Browser* GetProfile() { return this; }
   Browser* GetPrefs() { return this; }
@@ -151,7 +166,21 @@ struct Browser {
     assert(user_initiated); ++focus_calls; focus_order=++action_order;
   }
 };
+HeliumCommandBarController* HeliumCommandBarController::From(Browser* b) {
+  return &b->controller;
+}
+bool HitsNewTabButton(Browser* b, NSEvent*, NSPoint) { return b->new_tab_hit; }
+constexpr int IDC_NEW_TAB = 1;
+enum class NewTabTypes { kNewTabButton, kNewTabCommand };
+namespace chrome {
+bool IsCommandEnabled(Browser*, int) { return true; }
+int ChromeUINewTabURLAsGURL() { return 1; }
+void NewTab(Browser* b, NewTabTypes) { ++b->regular_tabs; }
+}
+void OpenPrivateTab(Browser* b, int) { ++b->private_tabs; }
+SECOND_TAB
 struct WeakBrowser {
+  Browser* get() const { return value.lock().get(); }
   std::weak_ptr<Browser> value;
   operator bool() const { return !value.expired(); }
   Browser* operator->() const { return value.lock().get(); }
@@ -228,11 +257,26 @@ void CheckDismissalWithoutEditor() {
     pane.tabSearch=YES;
     assert(handle(t)==t);
     pane.tabSearch=NO;
+    browser->controller.popup=palette.get();
+    browser->new_tab_hit=true;
+    assert(handle(background)==background && palette->closes==0);
+    browser->new_tab_hit=false;
     browser->new_tab=true;
-    assert(handle(t)==t && palette->closes==0);
+    const int before=browser->regular_tabs;
+    assert(handle(t)==nil && palette->closes==1);
+    assert(browser->regular_tabs==before+1);
+    palette->closes=0;
     browser->new_tab=false;
     assert(handle(t)==nil && palette->closes==1);
+    assert(browser->regular_tabs==before+1);
+    browser->controller.popup=nullptr;
   }
+  browser->controller.private_destination_=true;
+  browser->controller.HandleSecondNewTab(true);
+  assert(browser->private_tabs==0);
+  browser->new_tab=true;
+  browser->controller.HandleSecondNewTab(true);
+  assert(browser->private_tabs==1 && browser->regular_tabs==2);
   EventHandler transfer_handler=MakeDismissalHandler({transfer_widget},pane,{browser});
   NSEvent* cmdl=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
       modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:popup.windowNumber context:nil
@@ -469,7 +513,7 @@ int main() { @autoreleasepool {
   [field removeFromSuperview]; owner->_address=nil; field=nil; Drain();
   puts("PASS: native editor app-switch focus/selection, repeated cycles, activation-only first click and subsequent outside dismissal, in-app dismissal, inactive windows, parent-window popup return, header visibility, dismissal without editor focus, active-only address ring, address/palette ownership and Cmd-L handoff, cancellation and teardown");
 } }
-'''.replace('ADDRESS_END', address_end).replace('COMMAND_END', command_end).replace('HEADER_GUARD', guard).replace('MONITOR_HANDLER', monitor_handler).replace('ADDRESS_FIELD', address_field).replace('TRANSFER_CALLBACK', transfer)
+'''.replace('SECOND_TAB', second_tab).replace('ADDRESS_END', address_end).replace('COMMAND_END', command_end).replace('HEADER_GUARD', guard).replace('MONITOR_HANDLER', monitor_handler).replace('ADDRESS_FIELD', address_field).replace('TRANSFER_CALLBACK', transfer)
 with tempfile.TemporaryDirectory(prefix='lune-focus-retention-') as tmp:
     out = Path(tmp)
     (out/'check.mm').write_text(fixture)
