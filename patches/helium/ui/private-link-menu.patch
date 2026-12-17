@@ -1,0 +1,74 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -19177,7 +19177,7 @@ Please help our engineers fix this probl
+       Relaunch
+     </message>
+     <message name="IDS_OPEN_LINK_IN_PRIVATE_TAB" desc="Context menu command to open a web link in a private tab in this window.">
+-      Open Link in Private Tab
++      Open Link in New Private Tab
+     </message>
+     <message name="IDS_PRIVATE_TAB_LABEL" desc="Short label for a crossed eye identifying a private tab or private search.">
+       Private
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -2069,13 +2069,6 @@ void RenderViewContextMenu::AppendLinkIt
+           IDC_CONTENT_CONTEXT_OPENLINKNEWTAB,
+           in_app ? IDS_CONTENT_CONTEXT_OPENLINKNEWTAB_INAPP
+                  : IDS_CONTENT_CONTEXT_OPENLINKNEWTAB);
+-      if (show_open_link_off_the_record && IsNormalBrowser() &&
+-          GetProfile()->IsRegularProfile() && params_.link_url.SchemeIsHTTPOrHTTPS() &&
+-          !enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile())) {
+-        AddItemWithOptionalIcon(IDC_CONTENT_CONTEXT_OPENLINK_PRIVATE_TAB,
+-                                IDS_OPEN_LINK_IN_PRIVATE_TAB,
+-                                vector_icons::kVisibilityOffIcon);
+-      }
+     }
+ 
+     if (show_open_in_new_window) {
+@@ -2116,7 +2109,17 @@ void RenderViewContextMenu::AppendLinkIt
+       AppendProtocolHandlerSubMenu();
+     }
+ 
++    const bool isolated_mode_enabled =
++        enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
++
+     if (show_open_link_off_the_record) {
++      if (show_open_in_new_tab && !isolated_mode_enabled && IsNormalBrowser() &&
++          GetProfile()->IsRegularProfile() &&
++          params_.link_url.SchemeIsHTTPOrHTTPS()) {
++        AddItemWithOptionalIcon(IDC_CONTENT_CONTEXT_OPENLINK_PRIVATE_TAB,
++                                IDS_OPEN_LINK_IN_PRIVATE_TAB,
++                                vector_icons::kVisibilityOffIcon);
++      }
+       if (features::IsMenuSimplificationEnabled()) {
+         AddItemWithOptionalIcon(
+             IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD,
+@@ -2134,9 +2137,6 @@ void RenderViewContextMenu::AppendLinkIt
+       }
+     }
+ 
+-    bool isolated_mode_enabled =
+-        enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
+-
+     if (show_open_link_off_the_record && isolated_mode_enabled) {
+       AddItemWithOptionalIcon(
+           IDC_CONTENT_CONTEXT_OPENLINK_ISOLATED,
+--- a/chrome/browser/ui/navigator/browser_navigator_browsertest.cc
++++ b/chrome/browser/ui/navigator/browser_navigator_browsertest.cc
+@@ -1656,7 +1656,15 @@ IN_PROC_BROWSER_TEST_F(BrowserNavigatorT
+   constexpr int command = IDC_CONTENT_CONTEXT_OPENLINK_PRIVATE_TAB;
+   {
+     LinkMenu menu(original, params);
+-    ASSERT_TRUE(menu.menu_model().GetIndexOfCommandId(command).has_value());
++    const auto& items = menu.menu_model();
++    const auto private_tab = items.GetIndexOfCommandId(command);
++    const auto private_window =
++        items.GetIndexOfCommandId(IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD);
++    ASSERT_TRUE(private_tab);
++    ASSERT_TRUE(private_window);
++    EXPECT_EQ(*private_tab + 1, *private_window);
++    EXPECT_EQ(items.GetLabelAt(*private_tab),
++              l10n_util::GetStringUTF16(IDS_OPEN_LINK_IN_PRIVATE_TAB));
+     ASSERT_TRUE(menu.IsCommandIdEnabled(command));
+     menu.ExecuteCommand(command, 0);
+   }
