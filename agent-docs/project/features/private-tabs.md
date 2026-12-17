@@ -17,7 +17,10 @@ Incognito availability and keep Guest and other profiles separate.
 Use New Tab and New Private Tab in menus, commands and accessibility labels.
 Leave the default tab type unqualified throughout the product.
 
-New Private Tab and Open Link in Private Tab explicitly enter this context.
+New Private Tab and Open Link in New Private Tab explicitly enter this context.
+For eligible web links, place Open Link in New Private Tab directly above
+the existing incognito window command, after any split or protocol actions.
+
 In a mixed window, ⌘T follows the focused tab (the focused pane in a
 split). ⌥⌘T chooses the opposite. File has one New Tab or New Private Tab
 row that swaps title and shortcut while Option is held. The sidebar button
