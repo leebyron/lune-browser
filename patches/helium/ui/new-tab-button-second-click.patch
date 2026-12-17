@@ -1,0 +1,156 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -18,9 +18,9 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/helium/helium_command_bar_controller.h"
+ #include "chrome/browser/ui/helium/native_result_row_mac.h"
+-#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ #include "chrome/browser/ui/views/helium/native_text_field_mac.h"
+@@ -31,6 +31,8 @@
+ #include "ui/events/keycodes/keyboard_code_conversion_mac.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/image.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/view_class_properties.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/native/native_view_host.h"
+@@ -55,6 +57,23 @@ constexpr int kGlassCornerRadius =
+ constexpr int kResultsBottomInset =
+     kHeliumNativeResultInset - kHeliumNativeResultVerticalInset;
+ 
++bool HitsNewTabButton(BrowserView* browser, NSEvent* event, NSPoint screen) {
++  auto* sidebar = browser->GetSidebarView();
++  if (!sidebar || !sidebar->IsDrawn() || !sidebar->GetWidget() ||
++      event.window != sidebar->GetWidget()->GetNativeWindow().GetNativeNSWindow()) {
++    return false;
++  }
++  gfx::Point point = gfx::ScreenPointFromNSPoint(screen);
++  views::View::ConvertPointFromScreen(sidebar, &point);
++  for (auto* hit = sidebar->GetEventHandlerForPoint(point);
++       hit && hit != sidebar; hit = hit->parent()) {
++    if (hit->GetProperty(views::kElementIdentifierKey) == kNewTabButtonElementId) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ int CommandBarHeight(size_t result_count) {
+   return kInputHeight +
+          (result_count ? kResultsBottomInset +
+@@ -495,13 +514,12 @@ HeliumCommandBarView* HeliumCommandBarVi
+             if (event.isARepeat) {
+               return nil;
+             }
+-            if (!weak_browser->GetProfile()->GetPrefs()->GetBoolean(
+-                    tabs::kNewTabOnSecondCommandT)) {
+-              [pane.input cancelFocusRestoration];
+-              weak_widget->Close();
++            [pane.input cancelFocusRestoration];
++            if (auto* controller =
++                    HeliumCommandBarController::From(weak_browser->browser())) {
++              controller->HandleSecondNewTab(/*from_button=*/false);
+               return nil;
+             }
+-            // Let the normal New Tab command handle the opt-in behavior.
+             return event;
+           }
+           if (palette_command &&
+@@ -540,6 +558,16 @@ HeliumCommandBarView* HeliumCommandBarVi
+           const NSRect content = [pane.window convertRectToScreen:
+               [pane convertRect:pane.bounds toView:nil]];
+           if (!NSPointInRect(screen_point, content)) {
++            // Let NewTabButton snapshot the open palette on mouse-down.
++            // Closing here would turn the release into a fresh invocation.
++            if (!pane.tabSearch && weak_browser &&
++                event.type == NSEventTypeLeftMouseDown &&
++                !(event.modifierFlags & (NSEventModifierFlagControl |
++                                         NSEventModifierFlagOption)) &&
++                HitsNewTabButton(weak_browser.get(), event, screen_point)) {
++              [pane.input cancelFocusRestoration];
++              return event;
++            }
+             // The anchor click toggles Tab Search. Consume its mouse-down
+             // before dismissing so the underlying button cannot reopen it.
+             bool clicked_tab_search = false;
+--- a/chrome/browser/ui/views/tabs/shared/new_tab_button.cc
++++ b/chrome/browser/ui/views/tabs/shared/new_tab_button.cc
+@@ -128,6 +128,11 @@ bool NewTabButton::OnMousePressed(const
+   // The popup can lose activation before the button's release action runs.
+   auto* command_bar = HeliumCommandBarController::From(browser_);
+   command_bar_showing_on_press_ = command_bar && command_bar->IsShowing();
++#if BUILDFLAG(IS_MAC)
++  if (command_bar_showing_on_press_ && command_bar->IsTabSearchShowing()) {
++    command_bar_showing_on_press_ = false;
++  }
++#endif
+   return TabStripFlatEdgeButton::OnMousePressed(event);
+ }
+ 
+@@ -154,6 +159,13 @@ void NewTabButton::NotifyClick(const ui:
+   const bool was_showing =
+       event.IsMouseEvent() && command_bar_showing_on_press_;
+   command_bar_showing_on_press_ = false;
++#if BUILDFLAG(IS_MAC)
++  if (command_bar && was_showing && !event.IsAltDown()) {
++    NotifyWillInvokeAction();
++    command_bar->HandleSecondNewTab(/*from_button=*/true);
++    return;
++  }
++#endif
+   if (command_bar && (was_showing || command_bar->IsShowing())) {
+     command_bar->Hide();
+     NotifyWillInvokeAction();
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -38,6 +38,8 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/common/webui_url_constants.h"
++#include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/history/core/browser/history_service.h"
+ #include "components/keyed_service/core/service_access_type.h"
+@@ -337,6 +339,25 @@ void HeliumCommandBarController::Show(gf
+                commands_only ? Mode::kCommands : Mode::kNavigation);
+ }
+ 
++void HeliumCommandBarController::HandleSecondNewTab(bool from_button) {
++  // Mouse release can follow focus-loss dismissal. Use the destination
++  // captured by this invocation, even if the popup has already closed.
++  const bool private_tab = private_destination_;
++  Hide();
++  if (!browser_->GetProfile()->GetPrefs()->GetBoolean(
++          tabs::kNewTabOnSecondCommandT) ||
++      !chrome::IsCommandEnabled(browser_, IDC_NEW_TAB)) {
++    return;
++  }
++  // Dispatching IDC_NEW_TAB would present the palette again.
++  if (private_tab && browser_->GetProfile()->IsRegularProfile()) {
++    OpenPrivateTab(browser_, chrome::ChromeUINewTabURLAsGURL());
++    return;
++  }
++  chrome::NewTab(browser_, from_button ? NewTabTypes::kNewTabButton
++                                       : NewTabTypes::kNewTabCommand);
++}
++
+ void HeliumCommandBarController::ShowForNewTab(int command) {
+   auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
+   if (!contents || !chrome::IsCommandEnabled(browser_, command)) {
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.h
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.h
+@@ -82,6 +82,7 @@ class HeliumCommandBarController : publi
+             const std::u16string& initial_query = {},
+             bool commands_only = false);
+   void ShowForNewTab(int command);
++  void HandleSecondNewTab(bool from_button);
+   void Hide();
+ #if BUILDFLAG(IS_MAC)
+   static constexpr char kTabSearchButtonIdentifier[] = "LuneTabSearchButton";
