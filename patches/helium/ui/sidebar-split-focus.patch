@@ -1,0 +1,124 @@
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.cc
+@@ -331,7 +331,12 @@
+   }
+ 
+   std::optional<split_tabs::SplitTabId> split_id = tab_interface->GetSplit();
+-  if (split_id.has_value()) {
++  // Sidebar halves are individual mouse targets. Keep the last-active
++  // behavior for selection that targets the split as a whole.
++  const bool clicked_half =
++      root_node_->orientation() == TabStripOrientation::kVertical &&
++      gesture_detail.type == TabStripUserGestureDetails::GestureType::kMouse;
++  if (split_id.has_value() && !clicked_half) {
+     tab_index = split_tabs::GetIndexOfLastActiveTab(model_, split_id.value());
+   }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -37,7 +37,9 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+-#include "components/omnibox/browser/location_bar_model.h"
++#include "chrome/browser/ui/toolbar/chrome_location_bar_model_delegate.h"
++#include "components/omnibox/browser/location_bar_model_impl.h"
++#include "content/public/common/content_constants.h"
+ #include "components/prefs/pref_service.h"
+ #include "ui/views/controls/image_view.h"
+ #include "chrome/common/pref_names.h"
+@@ -538,9 +540,23 @@
+ 
+ namespace {
+ constexpr int kSidebarInfoIcon = 0x6c756e;
++// A split's other visible pane has its own URL and security state.
++// Read both without changing activation or the window's location bar.
++class TabAddressPreview final : public ChromeLocationBarModelDelegate {
++ public:
++  explicit TabAddressPreview(const TabView& tab) : tab_(tab) {}
++
++  content::WebContents* GetActiveWebContents() const override {
++    return tab_->GetTabInterface()->GetContents();
++  }
++
++ private:
++  const raw_ref<const TabView> tab_;
++};
++
+ BrowserView* AddressOwner(const TabView* tab) {
+   const auto* item = tab->GetTabInterface();
+-  if (!item || !item->IsActivated() ||
++  if (!item || !item->IsVisible() ||
+       !item->GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar"))
+     return nullptr;
+   auto* view = BrowserView::GetBrowserViewForBrowser(item->GetBrowserWindowInterface());
+@@ -731,8 +747,7 @@
+       info->SetID(kSidebarInfoIcon);
+       info->SetCanProcessEventsWithinSubtree(false);
+     }
+-    auto* model = owner ? LocationBarModel::From(owner->browser()) : nullptr;
+-    const bool show = model && model->ShouldDisplayURL();
++    const bool show = owner && TabAddressPreview(*this).ShouldDisplayURL();
+     if (show) {
+       if (info->GetImageModel().IsEmpty())
+         info->SetImage(ui::ImageModel::FromImageSkia(
+@@ -927,7 +942,7 @@
+   // Keep the mouse-down target through small movements across the icon edge.
+   const bool site_info = site_info_pressed_;
+   ResetAddressPress();
+-  if (edit) {
++  if (edit && GetTabInterface()->IsActivated()) {
+     if (auto* view = AddressOwner(this)) {
+       shift_pressed_on_mouse_down_ = false;
+       if (site_info)
+@@ -973,6 +988,11 @@
+   if (address_hover_ == AddressHover::kIdle)
+     UpdateHoverCard(this, HoverCardUpdateType::kHover);
+ 
++  // The parent stays hovered when crossing the divider, but only the
++  // half under the pointer should replace its title with the URL.
++  if (split_ && address_hover_ == AddressHover::kReady)
++    InvalidateLayout();
++
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
+     return;
+@@ -988,6 +1008,8 @@
+ 
+ void TabView::OnMouseExited(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
++  if (split_ && address_hover_ == AddressHover::kReady)
++    InvalidateLayout();
+   address_hover_ = AddressHover::kIdle;
+ 
+   // Hover state is handled by the parent if it is split.
+@@ -1430,7 +1452,7 @@
+   int index = tab_strip_model->GetIndexOfTab(tab);
+   CHECK(index != TabStripModel::kNoTab);
+ 
+-  if (!tab->IsActivated())
++  if (!tab->IsVisible())
+     address_hover_ = AddressHover::kIdle;
+   active_ = tab_strip_model->IsTabInForeground(index);
+   split_ = tab->IsSplit();
+@@ -1561,13 +1583,13 @@
+   }
+   if (ShowsAddressPreview()) {
+     if (auto* view = AddressOwner(this)) {
+-      if (auto* model = LocationBarModel::From(view->browser())) {
+-        auto url = model->GetURLForDisplay(view->GetProfile()->GetPrefs()->GetBoolean(
+-            prefs::kHeliumMinimalLocationBar));
+-        if (!url.empty()) {
+-          auto warning = model->GetSecureDisplayText();
+-          title = warning.empty() ? url : warning + u" — " + url;
+-        }
++      TabAddressPreview delegate(*this);
++      LocationBarModelImpl model(&delegate, content::kMaxURLDisplayChars);
++      auto url = model.GetURLForDisplay(view->GetProfile()->GetPrefs()->GetBoolean(
++          prefs::kHeliumMinimalLocationBar));
++      if (!url.empty()) {
++        auto warning = model.GetSecureDisplayText();
++        title = warning.empty() ? url : warning + u" — " + url;
+       }
+     }
+   }
