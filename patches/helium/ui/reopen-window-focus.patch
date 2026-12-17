@@ -1,0 +1,72 @@
+--- a/chrome/browser/app_controller_mac.h
++++ b/chrome/browser/app_controller_mac.h
+@@ -236,6 +236,9 @@ class TabRestorer : public sessions::Tab
+   // |TabRestoreEntryService::Entry::original_id|.
+   static void RestoreByID(Profile* profile, SessionID session_id);
+ 
++  // Restore and focus the window selected in the Dock or File menu.
++  static void ReopenWindow(Profile* profile, SessionID session_id);
++
+   // When the app has no browser windows, reopen the newest closed window or
+   // open a new window if there isn't one to recover.
+   static void ReopenWindowOrCreate(Profile* profile);
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -137,6 +137,7 @@
+ #include "components/keep_alive_registry/scoped_keep_alive.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+ #include "components/prefs/pref_service.h"
++#include "components/sessions/content/content_live_tab.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ #include "content/public/browser/download_manager.h"
+@@ -2360,8 +2361,7 @@ class AppControllerProfileObserver : pub
+   const auto id = SessionID::FromSerializedValue([selection[1] intValue]);
+   for (const auto& entry : service->entries()) {
+     if (entry->id == id && GetReopenableWindow(profile, *entry)) {
+-      [NSApp activateIgnoringOtherApps:YES];
+-      app_controller_mac::TabRestorer::RestoreByID(profile, id);
++      app_controller_mac::TabRestorer::ReopenWindow(profile, id);
+       return;
+     }
+   }
+@@ -3066,6 +3066,39 @@ void TabRestorer::RestoreByID(Profile* p
+ }
+ 
+ // static
++void TabRestorer::ReopenWindow(Profile* profile, SessionID session_id) {
++  auto* service = TabRestoreServiceFactory::GetForProfile(profile);
++  if (!service) {
++    return;
++  }
++  RunWhenLoaded(service, base::BindOnce(
++      [](Profile* profile, sessions::TabRestoreService* service, SessionID id) {
++        auto tabs = service->RestoreEntryById(
++            nullptr, id, ui::mojom::WindowOpenDisposition::kUnknown);
++        if (!tabs || tabs->empty()) {
++          return;
++        }
++
++        // A Dock action can run while another app is active. Make the
++        // restored window key before activation so the old key window
++        // doesn't come forward instead. All tabs share the same window.
++        auto* tab = static_cast<sessions::ContentLiveTab*>(tabs->front());
++        auto* browser = ProfileBrowserCollection::GetForProfile(profile)
++                            ->FindBrowserWithTab(&tab->GetWebContents());
++        if (!browser || !browser->GetWindow()) {
++          return;
++        }
++        NSWindow* window =
++            browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
++        if (window) {
++          [window makeKeyAndOrderFront:nil];
++          [NSApp activateIgnoringOtherApps:YES];
++        }
++      },
++      profile, base::Unretained(service), session_id));
++}
++
++// static
+ void TabRestorer::ReopenWindowOrCreate(Profile* profile) {
+   if (!profile) {
+     return;
