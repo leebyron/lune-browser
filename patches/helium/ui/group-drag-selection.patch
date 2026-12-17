@@ -1,0 +1,68 @@
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -1009,6 +1009,12 @@ void TabDragHandler::StoppedDragging() {
+     }
+   }
+ 
++  // Restore expansion above even when the source selection stays put.
++  if (drag_data.group_header_drag_data_->started_in_background &&
++      TabDragController::GetSourceContext() == this) {
++    return;
++  }
++
+   // Offset by 1 to account for the group header.
+   const int drag_data_index =
+       1 + drag_data.group_header_drag_data_->active_tab_index_within_group;
+--- a/chrome/browser/ui/views/tabs/dragging/drag_session_data.h
++++ b/chrome/browser/ui/views/tabs/dragging/drag_session_data.h
+@@ -33,10 +33,13 @@ struct GroupHeaderDragData final {
+   tab_groups::TabGroupId group;
+ 
+   // The index of the tab within the group, if any, that was active when the
+-  // drag began. Defaults to 0 if the active tab was outside the group, as we
+-  // should fall back on activating the first tab during/after the drag.
++  // drag began. Zero also supplies a thumbnail and new-window fallback
++  // when the active tab was outside the group.
+   int active_tab_index_within_group;
+ 
++  // Reordering a background group must leave the source selection alone.
++  bool started_in_background = false;
++
+   // True if the group was programmatically collapsed when starting the drag.
+   bool was_collapsed_from_drag = false;
+ 
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -557,6 +557,8 @@ TabDragController::Liveness TabDragContr
+     ref->drag_data_.group_header_drag_data_ =
+         std::make_optional<GroupHeaderDragData>(group_id,
+                                                 active_tab_index_within_group);
++    ref->drag_data_.group_header_drag_data_->started_in_background =
++        active_group_id != group_id;
+   }
+ 
+   for (views::View* dragging_view : dragging_views) {
+@@ -2393,6 +2395,12 @@ void TabDragController::RevertDrag() {
+ 
+ void TabDragController::ResetSelection(TabStripModel* model) {
+   CHECK(model, base::NotFatalUntil::M162);
++  // Header moves use MoveGroupTo and do not require selected members.
++  if (drag_data_.group_header_drag_data_ &&
++      drag_data_.group_header_drag_data_->started_in_background &&
++      source_context_ && model == source_context_->GetTabStripModel()) {
++    return;
++  }
+   // In focus mode, dragging the focused group header moves the entire window.
+   // Avoid selecting all tabs in the group so they do not visually highlight
+   // during the drag.
+@@ -2760,7 +2768,9 @@ void TabDragController::CompleteDrag() {
+     TabStripModel* model = attached_context_
+                                ? attached_context_->GetTabStripModel()
+                                : source_context_->GetTabStripModel();
+-    if (model->GetFocusedGroup() == drag_data_.group_header_id()) {
++    if ((drag_data_.group_header_drag_data_->started_in_background &&
++         source_context_ && model == source_context_->GetTabStripModel()) ||
++        model->GetFocusedGroup() == drag_data_.group_header_id()) {
+       return;
+     }
+     const tab_groups::TabGroupId group =
