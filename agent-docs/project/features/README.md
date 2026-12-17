@@ -59,6 +59,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 - [Themed unpinned sidebar and default width](themed-unpinned-sidebar.md)
 - [Sidebar density and top-edge reveal](sidebar-ui-polish.md)
 - [Scroll to the current tab](active-tab-reveal.md)
+- [Private tabs](private-tabs.md)
 - [Automatic Older Tabs](older-tabs.md)
 - [Neutral sidebar groups](sidebar-groups.md)
 - [Leading emoji in group titles](tab-group-emoji.md)

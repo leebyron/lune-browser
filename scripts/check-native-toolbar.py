@@ -59,12 +59,14 @@ header_button = highlight_helpers + glass_button + frame[start:end + len('\n@end
 start = frame.index('static NSRect HeliumAddressEditingFrame(')
 end = frame.index('\n}', start) + 2
 address_editing_frame = frame[start:end] + '\n'
-start = frame.index('  NSRect address_frame = _addressContainer.frame;')
+start = frame.index('  const CGFloat trailing = NSWidth(_controls.bounds) - 18')
 end = frame.index('\n', frame.index('editing ? HeliumAddressEditingFrame(field_bounds)', start))
 address_layout = address_editing_frame + (
     'void ApplyAddressLayout(NSView* _controls, NSView* _addressContainer, '
     'NSTextField* _address, bool show_reload, bool editing, CGFloat outset = 0, '
-    'LayoutHost* self = nil, NSRect site_frame = NSZeroRect) {\n' +
+    'LayoutHost* self = nil, NSRect site_frame = NSZeroRect, '
+    'NSView* _privateIndicator = nil, NSView* _privatePill = nil, NSView* _reload = nil) {\n' +
+    '  const bool is_private = _privateIndicator != nil;\n' +
     '  bool _tabPanel = self != nil; CGFloat reduction = self.pinnedSource ? 4 : 0;\n' +
     frame[start:end] + '\n}\n')
 avatar_source = (args.source / 'chrome/browser/ui/views/profiles/avatar_toolbar_button.cc').read_text()
@@ -248,6 +250,19 @@ int main() {
   ApplyAddressLayout(controls, container, address, false, true);
   assert(NSMinX(container.frame) == 38 && NSMinX(address.frame) == 2 &&
          NSWidth(address.frame) == 430);
+  NSView* eye = [[NSView alloc] init];
+  NSView* pill = [[NSView alloc] initWithFrame:NSMakeRect(390,6,84,24)];
+  NSView* reload = [[NSView alloc] initWithFrame:NSMakeRect(0,2,32,32)];
+  for (bool visible : {true, false}) {
+    ApplyAddressLayout(controls, container, address, visible, false, 0, nil,
+                       NSZeroRect, eye, pill, reload);
+    assert(NSMaxX(container.frame) + 8 <= NSMinX(eye.frame));
+    assert(NSMidX(reload.frame) - NSMidX(eye.frame) == (visible ? 28 : 0));
+  }
+  ApplyAddressLayout(controls, container, address, false, true, 0, nil,
+                     NSZeroRect, eye, pill, reload);
+  assert(NSMaxX(container.frame) + 8 == NSMinX(pill.frame));
+  puts("PASS: private eye precedes Reload and editing leaves room for the pill");
   controls.frame = NSMakeRect(0,0,504,36);
   ApplyAddressLayout(controls, container, address, false, true, 12);
   const NSRect expanded = [controls convertRect:address.frame fromView:container];

@@ -89,6 +89,14 @@ the top toolbar. Selecting an inactive tab or dismissing the editor with
 Escape keeps the favicon and title until the pointer leaves and reenters.
 Escape that only clears a search scope keeps the editor open.
 
+In Split View, clicking either sidebar half activates that pane, including
+when returning from another tab. This also applies with the top toolbar.
+With the sidebar toolbar enabled, hover over either visible half to see
+that pane’s URL and Site Settings. Moving between halves leaves focus
+unchanged. Click the label to activate its pane and edit its address in
+one click. Keep the usual first-click selection behavior when returning
+from another tab.
+
 Use the press location to choose between Site Settings and editing on
 release. Defer drag detection to Chromium. A long hold or a drag restores
 the title and favicon and cancels the click. Preserve multi-selection.

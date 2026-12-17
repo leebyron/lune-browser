@@ -28,6 +28,12 @@ Pinned groups are protected from automatic Older Tabs cleanup even when **Move i
 
 ## Separator and dragging
 
+In the [group drag preview](../builds/2026-12-16-group-drag-selection.md),
+reordering a group by its header within a window preserves the active tab.
+A background group stays in the background through automatic collapse and
+re-expansion. If the active tab belongs to the group, it moves with the group
+and stays active.
+
 The separator is present whenever pinned groups exist, whether New Tab is shown or hidden. It reuses the edge scroll hairline rendering and aligns to the inner contents of a normal tab: the tab background's horizontal bounds inset by the actual left and right content padding. The last group's existing trailing margin is retained, with no additional margin above the rule and 8 DIP below it to New Tab or the first regular row.
 
 During an eligible whole-group tab drag, the separator follows the groups in the pinned portion. When there are no pinned groups, the drop area uses the existing top edge and contributes zero height, margin, or rule to the layout. A first pinned group has no extra top margin when no pinned tiles precede it.

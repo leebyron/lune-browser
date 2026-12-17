@@ -100,6 +100,9 @@ struct BrowserView {
   auto& GetFavicon() { return favicon; }
   GURL GetVirtualURL() { return {}; }
   Profile* GetProfile() { return &profile; }
+  bool private_page = false;
+  BrowserView* GetBrowserContext() { return this; }
+  bool IsOffTheRecord() const { return private_page; }
   BrowserView* GetActiveWebContents() { return this; }
   void Focus() { ++focused; }
 };
@@ -169,6 +172,7 @@ struct HeliumAddressResult {
 @interface Address : NSView {
  @public
   BrowserView* _browserView;
+  std::unique_ptr<BrowserView> _editingPage;
   HeliumNativeTextField* _address;
   NSArray<HeliumNativeResultRow*>* _suggestions;
   NSView* _addressContainer;
@@ -214,13 +218,16 @@ int main() {
       styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
   Address* owner = [[Address alloc] initWithFrame:window.contentView.bounds];
   window.contentView = owner;
-  BrowserView browser;
+  owner->_editingPage = std::make_unique<BrowserView>();
+  auto& browser = *owner->_editingPage;
   owner->_browserView = &browser;
   owner->_autocomplete = std::make_unique<AutocompleteController>();
   owner->_addressContainer = [[NSView alloc] initWithFrame:NSMakeRect(40,8,400,20)];
   [owner addSubview:owner->_addressContainer];
   owner->_address = [[HeliumNativeTextField alloc] initWithFrame:owner->_addressContainer.bounds];
   [owner->_addressContainer addSubview:owner->_address];
+  owner->_focusedIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(2,2,32,32)];
+  [owner addSubview:owner->_focusedIcon];
   owner->_scopePill = [[HeliumNativeScopePill alloc] init];
   [owner addSubview:owner->_scopePill];
   [window makeKeyAndOrderFront:nil];
@@ -232,11 +239,29 @@ int main() {
   assert(owner->_scopeKeyword == "!w" && owner->_scopeWasTyped);
   assert([owner->_scopePill.label.stringValue isEqualToString:@"Wikipedia"]);
   assert([owner->_address.placeholderString isEqualToString:@"Search Wikipedia"]);
-  assert(!owner->_scopePill.hidden && NSMinX(owner->_address.frame) > 0);
+  assert(!owner->_scopePill.hidden && owner->_focusedIcon.hidden);
+  const NSRect pill = owner->_scopePill.frame;
+  assert(NSMinX(pill) == 6 && NSMinY(pill) == 6 && NSHeight(pill) == 24);
+  assert(owner->_scopePill.cornerRadius == 12);
+  // A scoped editor can straddle the sidebar and the page. Its dark pill
+  // must not inherit the backdrop, even across live appearance changes.
+  assert(owner->_scopePill.wantsLayer);
+  owner.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  [window displayIfNeeded];
+  assert(owner->_scopePill.fillColor.alphaComponent == 1);
+  owner.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+  [window displayIfNeeded];
+  assert(owner->_scopePill.fillColor.alphaComponent < 1);
+  owner.appearance = nil;
+  assert(NSMinX(owner->_addressContainer.frame) + NSMinX(owner->_address.frame)
+         == NSMaxX(pill) + 10);
+  [owner->_scopePill layoutSubtreeIfNeeded];
+  assert(NSMinY(owner->_scopePill.label.frame) == 4);
   assert(owner->_address.currentEditor);
   owner->_address.currentEditor.selectedRange = NSMakeRange(0,0);
   assert(key(@selector(deleteBackward:)));
   assert(owner->_scopeKeyword.empty() && owner->_scopePill.hidden);
+  assert(!owner->_focusedIcon.hidden);
   assert([owner->_address.stringValue isEqualToString:@"!w Cats and Dogs 🐈"]);
   assert(owner->_address.currentEditor.selectedRange.location == 2);
   for (auto query : {u"", u"Cats and Dogs 🐈"}) {
@@ -314,7 +339,6 @@ int main() {
   check(@"ex", 2, 0);
   owner.resultsAbove = NO;
   owner->_initialAddress.emplace();
-  owner->_focusedIcon = [NSImageView new];
   owner->_searchSymbol = [NSImage new];
   owner->_defaultPageSymbol = [NSImage new];
   browser.favicon.image.image = [NSImage new];
@@ -356,6 +380,16 @@ int main() {
   assert(key(@selector(moveDown:)) && owner->_selected == -1);
   [owner controlTextDidChange:nil];
   assert(!owner->_initialAddress && owner->_selected == 0);
+  // A private page suppresses autocomplete even outside bang scope.
+  assert(owner->_scopeKeyword.empty());
+  browser.private_page = true;
+  starts = owner->_autocomplete->starts;
+  const int stops = owner->_autocomplete->stops;
+  owner->_address.stringValue = @"private unscoped query";
+  [owner controlTextDidChange:nil];
+  assert(owner->_autocomplete->starts == starts);
+  assert(owner->_autocomplete->stops > stops);
+  puts("PASS: unscoped private address input suppresses autocomplete");
   puts("PASS: initial address, favicon fallback, late result, selection, restoration, reversed arrows");
   puts("PASS: production native scope entry, retained Unicode terms, provider pill, placeholder, narrow layout, typed/completed Backspace and caret, selection deletion, Escape, stale provider, Tab and Enter dispatch, exact-Space scope, scoped provider cancellation and zero suggestion starts, unknown-trigger fallback");
  }

@@ -204,6 +204,7 @@ struct TemplateURLServiceFactory {
   static TemplateURLService* GetForProfile(Profile*) { return service; }
 };
 struct Activation {
+  bool private_destination_ = false;
   Browser browser;
   Browser* browser_ = &browser;
   struct View {
@@ -360,6 +361,13 @@ int main() {
   action.SubmitBangSearch();
   assert(action.opened.value == "!wiki|Cats and Dogs" && action.closed);
   assert(action.browser.profile.prefs.usage.FindDict("!wiki")->FindInt("count") == 1);
+  // A private destination in a mixed window still has a non-OTR host profile.
+  action.opened = {}; action.closed = false;
+  action.private_destination_ = true;
+  action.SubmitBangSearch();
+  assert(action.opened.value == "!wiki|Cats and Dogs" && action.closed);
+  assert(action.browser.profile.prefs.usage.FindDict("!wiki")->FindInt("count") == 1);
+  action.private_destination_ = false;
   action.opened = {}; action.closed = false;
   action.scope_keyword_ = "!missing";
   action.SubmitBangSearch();

@@ -21,6 +21,9 @@ sets.
   window uses its name. An unnamed multi-tab window uses its selected page
   title or host. Private windows, entries for live windows, and startup
   snapshots are excluded. A window leaves the list once restored.
+  Selecting a window brings it to the front and gives it keyboard focus,
+  including when another app was active. The menu handler locates the browser
+  containing the restored tabs and makes its window key before activating Lune.
 - With Lune running and its browser windows closed, a Dock click or ⌘N restores
   the most recently closed window that qualifies for **Reopen Window**. They
   open a fresh window when the list is empty. With an existing browser window,
@@ -67,3 +70,11 @@ Named alerts put the name and tab count in their title. Layout checks compared
 pin, group, split and selection behavior with the previous main build. The
 Older Tabs regression verified metadata and order after whole-window restore.
 [Paired build and native validation](../builds/2026-11-30-window-recovery.json)
+
+## Reopen Window focus check
+
+Close a two-tab Main window, leave Scratch open, and activate Finder.
+Select Main from Lune’s Dock → Reopen Window menu. Verify both tabs return,
+Lune becomes frontmost, and Main has keyboard focus. Repeat with three
+surviving windows. Both cases passed in the arm64 preview and its baseline.
+The reported failure did not reproduce in these runs.
