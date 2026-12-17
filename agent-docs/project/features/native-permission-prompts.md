@@ -35,14 +35,17 @@ See the [adoption validation record](../builds/2026-12-02-native-permission-prom
 
 ## Opening an external app
 
-When a site asks to open an installed app, the requesting pane shows the
-same upper-trailing card. The heading reads “{site} wants to open {app}”.
+When a link asks to open an installed app, macOS centers a modal sheet in
+the requesting browser window. The sheet blocks page input and tab switching
+in that window until dismissed. Other windows remain usable. The heading
+reads “{site} wants to open {app}”.
 **Open {app}** opens this link once. **Always Allow** opens it and remembers
 the decision for this origin and protocol. It appears only when Chromium
 permits a remembered approval. **Not Now** dismisses without saving a choice.
 
-The page keeps keyboard focus. Switching tabs hides the request, returning
-restores it, and navigating away cancels it. The browser checks the initiating
-document and protects against unintended clicks before launching the app.
+Escape cancels the request. Navigating away or closing the initiating tab
+also cancels it. The browser checks the initiating document and protects
+against unintended clicks before launching the app.
 
-[External app validation](../builds/2026-12-10-native-external-app.json) covers reopening after dismissal on both architectures.
+The [original external app checks](../builds/2026-12-10-native-external-app.json)
+cover reopening after dismissal and the scope of remembered approvals.
