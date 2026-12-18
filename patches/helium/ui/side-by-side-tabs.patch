@@ -1,0 +1,4236 @@
+--- a/components/tabs/impl/tab_strip_collection.cc
++++ b/components/tabs/impl/tab_strip_collection.cc
+@@ -105,4 +105,17 @@ void TabStripCollection::MoveTabRecursiv
+   const std::optional<tab_groups::TabGroupId> old_group = tab->GetGroup();
+ 
++  if (auto id = tab->GetSplit(); id && final_index < TabCountRecursive() &&
++      old_group == new_group_id &&
++      tab->IsPinned() == new_pinned_state &&
++      GetTabAtIndexRecursive(final_index)->GetSplit() == id) {
++    auto* split = GetSplitTabCollection(*id);
++    // MoveTabImpl accepts the insertion point before removing the source.
++    size_t slot = split->GetIndexOfTab(GetTabAtIndexRecursive(final_index)).value();
++    TabCollection::Position position{split->GetHandle(),
++                                     slot + (initial_index < final_index)};
++    MoveTabImpl(tab, position);
++    return;
++  }
++
+   const std::vector<int> tab_indices = {static_cast<int>(initial_index)};
+ 
+--- a/chrome/app/bookmarks_strings.grdp
++++ b/chrome/app/bookmarks_strings.grdp
+@@ -117,5 +117,5 @@
+     </message>
+     <message name="IDS_BOOKMARK_BAR_OPEN_IN_SPLIT_VIEW" desc="Menu description for opening bookmark in a split view">
+-      Open in &amp;split view
++      Open in &amp;Side by Side Tab
+     </message>
+     <message name="IDS_BOOKMARK_BAR_EDIT" desc="Title of the bookmark context menu item that brings up the bookmark editor">
+@@ -193,5 +193,5 @@
+     </message>
+     <message name="IDS_BOOKMARK_BAR_OPEN_IN_SPLIT_VIEW" desc="In Title Case: Menu description for opening bookmark in a split view">
+-      Open in &amp;Split View
++      Open in &amp;Side by Side Tab
+     </message>
+     <message name="IDS_BOOKMARK_BAR_EDIT" desc="In Title Case: Title of the bookmark context menu item that brings up the bookmark editor">
+@@ -491,5 +491,5 @@
+   </message>
+   <message name="IDS_BOOKMARK_MANAGER_MENU_OPEN_IN_SPLIT_VIEW" desc="Menu description for opening a bookmark in a split view">
+-    Open in split view
++    Open in Side by Side Tab
+   </message>
+   <message name="IDS_BOOKMARK_MANAGER_MENU_RENAME" desc="Title of the bookmark list dropdown menu item that renames folders.">
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -818,5 +818,5 @@
+           </message>
+           <message name="IDS_CONTENT_CONTEXT_OPENLINKSPLITVIEW" desc="The name of the open a link in split view command">
+-            Open link in split view
++            Open Link in Side by Side
+           </message>
+           <message name="IDS_CONTENT_CONTEXT_OPENLINKLEFTVIEW" desc="The name of the open a link in left side of a split view command">
+@@ -1137,5 +1137,5 @@
+           </message>
+           <message name="IDS_CONTENT_CONTEXT_OPENLINKSPLITVIEW" desc="In Title Case: The name of the open a link in split view command">
+-            Open Link in Split View
++            Open Link in Side by Side
+           </message>
+           <message name="IDS_CONTENT_CONTEXT_OPENLINKLEFTVIEW" desc="In Title Case: The name of the open a link in left side of a split view command">
+@@ -1697,5 +1697,5 @@
+            variants). -->
+       <message name="IDS_RESTORE_SPLIT" desc="The text label of the Restore Split View menu item.">
+-        R&amp;estore split view
++        R&amp;estore Side by Side Tabs
+       </message>
+       <message name="IDS_RESTORE_TAB" desc="The text label of the Restore Tab menu item">
+@@ -1709,5 +1709,5 @@
+       </message>
+       <message name="IDS_REOPEN_SPLIT" desc="The text label of the Reopen Closed Split menu item">
+-        Reopen closed split view
++        Reopen closed Side by Side Tabs
+       </message>
+       <message name="IDS_RESTORE_WINDOW" desc="The text label of the Restore Window menu item">
+@@ -1740,5 +1740,5 @@
+         </message>
+         <message name="IDS_REOPEN_SPLIT_MAC" desc="In Title Case: The text label of the Reopen Closed Split menu item">
+-          Reopen Closed Split View
++          Reopen Closed Side by Side Tabs
+         </message>
+         <message name="IDS_CHROMELABS" desc="In Title Case: The text label of the Chrome Labs menu item">
+@@ -1842,5 +1842,5 @@
+       </message>
+       <message name="IDS_SHORTCUT_COMMAND_NEW_SPLIT_TAB" desc="Command name shown on the Settings shortcuts page for opening a new split tab.">
+-        New split tab
++        Add Side by Side Tab
+       </message>
+       <message name="IDS_SHORTCUT_COMMAND_SELECT_LAST_TAB" desc="Command name shown on the Settings shortcuts page for selecting the last tab.">
+@@ -9697,5 +9697,5 @@ Keep your key file in a safe place. You
+       <!-- Strings for split view -->
+       <message name="IDS_SPLIT_VIEW_NTP_EMPTY_TITLE" desc="The title of the split view new tab page in its empty state.">
+-        Complete your split view
++        Choose a Side by Side Tab
+       </message>
+       <message name="IDS_SPLIT_VIEW_NTP_EMPTY_BODY" desc="The body text of the split view new tab page in its empty state.">
+@@ -9703,5 +9703,5 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_SPLIT_VIEW_NTP_TITLE" desc="The title of the split view new tab page.">
+-        Choose a tab to add to split view
++        Choose a tab to add to Side by Side Tabs
+       </message>
+       <message name="IDS_SPLIT_VIEW_NTP_TAB_TITLE" desc="The title of the split view new tab page as displayed in the tab strip.">
+@@ -9715,18 +9715,18 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_SPLIT_VIEW_BODY_IPH" desc="The body text of the IPH describing pinning split view.">
+-        Quickly create a split view when you need it
++        View tabs side by side
+       </message>
+       <if expr="use_titlecase">
+         <message name="IDS_SPLIT_VIEW_PIN_ACTION_2_IPH" desc="In Title Case: The pin confirmation button of the IPH describing split view.">
+-          Pin Split View
++          Pin Side by Side Tabs
+         </message>
+       </if>
+       <if expr="not use_titlecase">
+         <message name="IDS_SPLIT_VIEW_PIN_ACTION_2_IPH" desc="The pin confirmation button of the IPH describing split view.">
+-          Pin split view
++          Pin Side by Side Tabs
+         </message>
+       </if>
+       <message name="IDS_SPLIT_VIEW_TAB_SWITCH_ENTRY_IPH_TITLE" desc="The title for intro of quick tab switch split view IPH tutorial.">
+-        Split view makes it easier to multitask
++        Side by Side Tabs make it easier to multitask
+       </message>
+       <message name="IDS_SPLIT_VIEW_TAB_SWITCH_ENTRY_IPH_BODY" desc="The body for intro of quick tab switch split view IPH tutorial.">
+@@ -9734,14 +9734,14 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_SPLIT_VIEW_TAB_SWITCH_STEP_IPH_BODY" desc="The body for first step of quick tab switch split view IPH tutorial.">
+-        Right-click on this tab and select “New split view with current tab”
++        Right-click on this tab and select “Move Tab to Side by Side”
+       </message>
+       <message name="IDS_SPLIT_VIEW_TAB_SWITCH_COMPLETION_IPH_BODY" desc="The body for completion of quick tab switch split view IPH tutorial.">
+-        You can now use split view to compare, multitask, and more
++        You can now use Side by Side Tabs to compare, multitask, and more
+       </message>
+       <message name="IDS_SPLIT_VIEW_TOOLBAR_BUTTON_STEP_IPH_BODY" desc="The body for second step of quick tab switch split view IPH tutorial.">
+-        Click here to separate or arrange the split view
++        Click here to separate or arrange the Side by Side Tabs
+       </message>
+       <message name="IDS_SPLIT_VIEW_DRAG_ENTRYPOINT_LABEL" desc="A label for the drag entrypoint indicating it can create a split view.">
+-        Create split view
++        Create Side by Side Tabs
+       </message>
+       <message name="IDS_SPLIT_VIEW_RESIZE_ACCESSIBLE_ALERT" is_accessibility_with_no_ui="true" desc="Accessible alert announced after resizing a split view.">
+@@ -9764,8 +9764,8 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_SPLIT_VIEW_HORIZONTAL_INDIRECT_ACCESS_IPH_TITLE" desc="The title for horizontal split view indirect access snooze IPH.">
+-        Try stacked split view
++        Arrange Tabs Vertically
+       </message>
+       <message name="IDS_SPLIT_VIEW_HORIZONTAL_INDIRECT_ACCESS_IPH_BODY" desc="The body for horizontal split view indirect access snooze IPH.">
+-        Use the split view menu to switch between side by side and stacked layouts.
++        Use the Side by Side Tabs menu to switch between side by side and stacked layouts.
+       </message>
+ 
+@@ -10035,5 +10035,5 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_ORGANIZER_PANEL_SPLIT_VIEW" desc="The title for a split view item in an organizer panel list section.">
+-        Split view
++        Side by Side Tabs
+       </message>
+       <message name="IDS_ORGANIZER_PANEL_TAB_GROUPS" desc="The label on the organizer panel list section corresponding to tab groups.">
+@@ -10062,5 +10062,5 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_ORGANIZER_PANEL_CLOSE_SPLIT_VIEW" desc="Spoken by screen readers and not visually rendered: accessibility label for the close ('X') button on the right side of a hovered or focused 'Split view' item under 'Recently visited' in the organizer panel.">
+-        Close split view: <ph name="FIRST_TAB_TITLE">$1<ex>Docs</ex></ph>, <ph name="SECOND_TAB_TITLE">$2<ex>Sheets</ex></ph>
++        Close Side by Side Tabs: <ph name="FIRST_TAB_TITLE">$1<ex>Docs</ex></ph>, <ph name="SECOND_TAB_TITLE">$2<ex>Sheets</ex></ph>
+       </message>
+       <message name="IDS_ORGANIZER_PANEL_SECTION_OPTIONS" desc="Spoken by screen readers and not visually rendered: accessibility label for the three-dot options icon button on the right side of an expanded section header (such as 'Recently visited' or 'Tab groups') next to the collapse arrow in the organizer panel.">
+@@ -10339,17 +10339,17 @@ Keep your key file in a safe place. You
+       </message>
+       <message name="IDS_ACCNAME_SPLIT_TABS_TOOLBAR_BUTTON_PINNED" desc="The accessible name for the toolbar button for the split tabs feature, when it is pinned and disabled.">
+-        Open tab in split view
++        Move Tab to Side by Side
+       </message>
+       <message name="IDS_ACCNAME_SPLIT_TABS_TOOLBAR_BUTTON_ENABLED_LEFT_ACTIVE" desc="The accessible name for the toolbar button for the split tabs feature, when it is enabled while the left view is active.">
+-        Arrange split view - left view active
++        Arrange Side by Side Tabs - left view active
+       </message>
+       <message name="IDS_ACCNAME_SPLIT_TABS_TOOLBAR_BUTTON_ENABLED_RIGHT_ACTIVE" desc="The accessible name for the toolbar button for the split tabs feature, when it is enabled while the right view is active.">
+-        Arrange split view - right view active
++        Arrange Side by Side Tabs - right view active
+       </message>
+       <message name="IDS_ACCNAME_SPLIT_TABS_TOOLBAR_BUTTON_ENABLED_TOP_ACTIVE" desc="The accessible name for the toolbar button for the split tabs feature, when it is enabled while the top view is active.">
+-        Arrange split view - top view active
++        Arrange Side by Side Tabs - top view active
+       </message>
+       <message name="IDS_ACCNAME_SPLIT_TABS_TOOLBAR_BUTTON_ENABLED_BOTTOM_ACTIVE" desc="The accessible name for the toolbar button for the split tabs feature, when it is enabled while the bottom view is active.">
+-        Arrange split view - bottom view active
++        Arrange Side by Side Tabs - bottom view active
+       </message>
+       <message name="IDS_ACCNAME_FIND" desc="The accessible name for the find button.">
+@@ -11536,14 +11536,14 @@ Check your passwords anytime in <ph name
+         </message>
+         <message name="IDS_TAB_CXMENU_ADD_TAB_TO_NEW_SPLIT" desc="The label of the tab context menu submenu for creating a split view between the selected tab and the active tab.">
+-          Add tab to new split view
++          Add Side by Side Tab
+         </message>
+         <message name="IDS_TAB_CXMENU_NEW_SPLIT_WITH_CURRENT" desc="The label of the tab context menu submenu for creating a split view between the selected tab and the active tab.">
+-          New split view with current tab
++          Move Tab to Side by Side
+         </message>
+         <message name="IDS_TAB_CXMENU_ARRANGE_SPLIT" desc="The label of the tab context menu submenu for exiting split view.">
+-          Arrange split view
++          Arrange Side by Side Tabs
+         </message>
+         <message name="IDS_TAB_CXMENU_SWAP_WITH_ACTIVE_SPLIT" desc="The label of the tab context menu item for swapping a tab with the current view in the split.">
+-          Move tab into split view
++          Move Tab to Side by Side
+         </message>
+         <message name="IDS_TAB_CXMENU_SUBMENU_NEW_GROUP" desc="The label of the tab context menu sub-menu item for adding one more tabs to a new group.">
+@@ -11693,14 +11693,14 @@ Check your passwords anytime in <ph name
+         </message>
+         <message name="IDS_TAB_CXMENU_ADD_TAB_TO_NEW_SPLIT" desc="In Title Case: The label of the tab context menu submenu for creating a split view between the selected tab and the active tab.">
+-          Add Tab to New Split View
++          Add Side by Side Tab
+         </message>
+         <message name="IDS_TAB_CXMENU_NEW_SPLIT_WITH_CURRENT" desc="In Title Case: The label of the tab context menu submenu for creating a split view between the selected tab and the active tab.">
+-          New Split View with Current Tab
++          Move Tab to Side by Side
+         </message>
+         <message name="IDS_TAB_CXMENU_ARRANGE_SPLIT" desc="In Title Case: The label of the tab context menu submenu for exiting split view.">
+-          Arrange Split View
++          Arrange Side by Side Tabs
+         </message>
+         <message name="IDS_TAB_CXMENU_SWAP_WITH_ACTIVE_SPLIT" desc="In Title Case: The label of the tab context menu item for swapping a tab with the current view in the split.">
+-          Move Tab into Split View
++          Move Tab to Side by Side
+         </message>
+         <message name="IDS_TAB_CXMENU_SUBMENU_NEW_GROUP" desc="In Title Case: The label of the tab context menu sub-menu item for adding one more tabs to a new group.">
+@@ -11754,9 +11754,9 @@ Check your passwords anytime in <ph name
+       <!-- Side By Side -->
+       <message name="IDS_ACCNAME_SPLIT_TABS_RESIZE" desc="Screen reader announcement when the side by side resize handle is focused.">
+-        Split View Resize Handle (draggable)
++        Side by Side Tab Resize Handle (draggable)
+       </message>
+       <if expr="not use_titlecase">
+         <message name="IDS_PIN_SPLIT_TAB_TOGGLE" desc="Pins the split tabs button to the toolbar when toggled on.">
+-          Open in split view
++          Open in Side by Side Tab
+         </message>
+         <message name="IDS_SPLIT_TAB_REVERSE_VIEWS" desc="The label for a menu item that swaps the inactive split tab to the other side when clicked.">
+@@ -11829,5 +11829,5 @@ Check your passwords anytime in <ph name
+       <if expr="use_titlecase">
+         <message name="IDS_PIN_SPLIT_TAB_TOGGLE" desc="In title case: pins the split tabs button to the toolbar when toggled on.">
+-          Open In Split View
++          Open in Side by Side Tab
+         </message>
+         <message name="IDS_SPLIT_TAB_REVERSE_VIEWS" desc="In title case: the label for a menu item that swaps the inactive split tab to the other side when clicked.">
+@@ -11913,5 +11913,5 @@ Check your passwords anytime in <ph name
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_SPLIT_VIEW_CLOSED" is_accessibility_with_no_ui="true" desc="A11y message after user clicks on the close button of a split view row in the list item.">
+-        Split View Closed
++        Side by Side Tabs Closed
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_FOUND_TAB" desc="Singular form of a11y message after user changes search field when search filed is empty.">
+@@ -11931,5 +11931,5 @@ Check your passwords anytime in <ph name
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_OPEN_SPLIT_VIEW" is_accessibility_with_no_ui="true" desc="Singular form of a11y message announced after user selects an open split view.">
+-        Open split view
++        Open Side by Side Tabs
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_RECENTLY_CLOSED_TAB" desc="Singular form of a11y message announced after user selects a recently closed tab.">
+@@ -11940,8 +11940,8 @@ Check your passwords anytime in <ph name
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_RECENTLY_CLOSED_SPLIT_VIEW" is_accessibility_with_no_ui="true" desc="Singular form of a11y message announced after user selects a recently closed split view.">
+-        Recently closed split view
++        Recently closed Side by Side Tabs
+       </message>
+       <message name="IDS_TAB_SEARCH_A11Y_SPLIT_VIEW" is_accessibility_with_no_ui="true" desc="A11y label prefix for a split view row in the tab search list.">
+-        Split view
++        Side by Side Tabs
+       </message>
+       <message name="IDS_TAB_SEARCH_MEDIA_TABS" desc="The label on the tab search list section corresponding to tabs that access audio or video.">
+@@ -14122,5 +14122,5 @@ Please help our engineers fix this probl
+         </message>
+         <message name="IDS_RECENTLY_CLOSED_SPLIT" desc="In Title Case: Title of recently closed split views in Recent Tabs menu.">
+-          Split View
++          Side by Side Tabs
+         </message>
+       </if>
+@@ -14136,5 +14136,5 @@ Please help our engineers fix this probl
+         </message>
+         <message name="IDS_RECENTLY_CLOSED_SPLIT" desc="Title of recently closed split views in Recent Tabs menu.">
+-          Split view
++          Side by Side Tabs
+         </message>
+       </if>
+@@ -14945,5 +14945,5 @@ Please help our engineers fix this probl
+         </message>
+         <message name="IDS_HISTORY_CLOSED_RESTORE_SPLIT_MAC" desc="In Title Case: The Mac menu item for restoring a recently closed split.">
+-          Restore Split View
++          Restore Side by Side Tabs
+         </message>
+         <!-- Window menu -->
+@@ -15096,5 +15096,5 @@ Please help our engineers fix this probl
+         </message>
+         <message name="IDS_HISTORY_CLOSED_RESTORE_SPLIT_LINUX" desc="The Linux menu item for restoring a recently closed split.">
+-          Restore split view
++          Restore Side by Side Tabs
+         </message>
+       </if>
+@@ -18319,5 +18319,5 @@ Please help our engineers fix this probl
+     </message>
+     <message name="IDS_OVERFLOW_MENU_ITEM_TEXT_SPLIT_VIEW" desc="Text of overflow menu item of split tabs button">
+-      Split View
++      Side by Side Tabs
+     </message>
+     <message name="IDS_OVERFLOW_MENU_ITEM_TEXT_CONTEXTUAL_TASKS" desc="Text of overflow menu item of contextual tasks button">
+@@ -19214,5 +19214,5 @@ Please help our engineers fix this probl
+     </message>
+     <message name="IDS_COMMAND_BAR_NEW_SPLIT_VIEW" desc="Command palette action: New Split View.">
+-      New Split View
++      Add Side by Side Tab
+     </message>
+     <message name="IDS_COMMAND_BAR_OPEN_SETTINGS" desc="Command palette action: Open Settings.">
+@@ -19378,6 +19378,6 @@ Please help our engineers fix this probl
+     <message name="IDS_TAB_CXMENU_ADD_TABS_TO_SPLIT_VIEW" desc="Tab context menu action to add one or more tabs to a new split view. [ICU Syntax]">
+       {NUM_TABS, plural,
+-      =1 {Add Tab to New Split View}
+-      other {Add Tabs to New Split View}}
++      =1 {Add Side by Side Tab}
++      other {Move Tabs to Side by Side}}
+     </message>
+     <message name="IDS_COMMAND_BAR_NEW_TAB_GROUP" desc="Command palette action: New Tab Group.">
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -534,5 +534,5 @@
+     </message>
+     <message name="IDS_SETTINGS_ALLOW_SPLIT_VIEW_DRAG_AND_DROP" desc="Label for the checkbox which enables or disables drag and drop for split view.">
+-      Allow split view drag-and-drop on left, right, or bottom edge of window
++      Allow Side by Side Tabs drag-and-drop on left, right, or bottom edge of window
+     </message>
+     <message name="IDS_SETTINGS_SHOW_TAB_GROUPS_IN_BOOKMARKS_BAR" desc="Label for the checkbox which enables or disables showing saved tab groups in bookmarks bar.">
+--- a/chrome/browser/resources/tab_search/tab_data.ts
++++ b/chrome/browser/resources/tab_search/tab_data.ts
+@@ -78,5 +78,5 @@ export class SplitViewData extends ItemD
+ 
+   get title(): string {
+-    return 'Split View';
++    return 'Side by Side Tabs';
+   }
+ 
+--- a/chrome/browser/sessions/session_restore.cc
++++ b/chrome/browser/sessions/session_restore.cc
+@@ -1147,12 +1147,11 @@ class SessionRestoreImpl : public Browse
+ 
+     for (const auto& [split_id, tabs] : tabs_by_split_id) {
+-      // Only pairs are supported. A tab may have been skipped during restore.
+-      if (tabs.size() != 2) {
++      if (tabs.size() < 2 || tabs.size() > 4) {
+         continue;
+       }
+-      std::vector<int> tab_indices = {
+-          browser->GetTabStripModel()->GetIndexOfTab(tabs[0]),
+-          browser->GetTabStripModel()->GetIndexOfTab(tabs[1]),
+-      };
++      std::vector<int> tab_indices;
++      for (auto* tab : tabs) {
++        tab_indices.push_back(browser->GetTabStripModel()->GetIndexOfTab(tab));
++      }
+       // RestoreSplit() needs tab-strip order, not restoration order.
+       std::ranges::sort(tab_indices);
+--- a/chrome/browser/sessions/tab_restore_service_unittest.cc
++++ b/chrome/browser/sessions/tab_restore_service_unittest.cc
+@@ -180,7 +180,6 @@ class MockLiveTabContext : public sessio
+               ((const sessions::tab_restore::Tab&)),
+               (override));
+-  MOCK_METHOD4(ReconstructSplit,
+-               void(sessions::LiveTab* leading_tab,
+-                    sessions::LiveTab* trailing_tab,
++  MOCK_METHOD3(ReconstructSplit,
++               void(const std::vector<sessions::LiveTab*>& members,
+                     split_tabs::SplitTabId split_id,
+                     const split_tabs::SplitTabVisualData& visual_data));
+@@ -1658,5 +1657,5 @@ TEST_F(TabRestoreServiceImplWithMockClie
+   // Now verify that restoring the split passes the correct visual data.
+   EXPECT_CALL(mock_live_tab_context,
+-              ReconstructSplit(_, _, split_id, testing::Eq(visual_data)))
++              ReconstructSplit(testing::SizeIs(2), split_id, testing::Eq(visual_data)))
+       .Times(1);
+ 
+@@ -1707,5 +1706,5 @@ TEST_F(TabRestoreServiceImplWithMockClie
+   // Now verify that restoring the window passes the correct visual data.
+   EXPECT_CALL(mock_live_tab_context,
+-              ReconstructSplit(_, _, split_id, testing::Eq(visual_data)))
++              ReconstructSplit(testing::SizeIs(2), split_id, testing::Eq(visual_data)))
+       .Times(1);
+ 
+@@ -1758,5 +1757,5 @@ TEST_F(TabRestoreServiceImplWithMockClie
+   // data.
+   EXPECT_CALL(mock_live_tab_context,
+-              ReconstructSplit(_, _, split_id, testing::Eq(visual_data)))
++              ReconstructSplit(testing::SizeIs(2), split_id, testing::Eq(visual_data)))
+       .Times(1);
+ 
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -943,8 +943,6 @@ void BrowserCommandController::HandleCom
+       break;
+     case IDC_NEW_SPLIT_TAB:
+-      if (!browser_->tab_strip_model()->GetActiveTab()->IsSplit()) {
+-        NewSplitTab(browser_, split_tabs::SplitTabLayout::kSideBySide,
+-                    split_tabs::SplitTabCreatedSource::kKeyboardShortcut);
+-      }
++      NewSplitTab(browser_, split_tabs::SplitTabLayout::kSideBySide,
++                  split_tabs::SplitTabCreatedSource::kKeyboardShortcut);
+       break;
+     case IDC_NAME_WINDOW:
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -4,4 +4,5 @@
+ 
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/helium/helium_command_bar_controller.h"
+ 
+ #include <algorithm>
+@@ -1842,4 +1843,29 @@ void NewSplitTab(BrowserWindowInterface*
+   TabStripModel* const tab_strip_model = browser->GetTabStripModel();
+   const int active_index = tab_strip_model->active_index();
++#if BUILDFLAG(IS_MAC)
++  auto* palette = HeliumCommandBarController::From(browser);
++  if (auto id = tab_strip_model->GetActiveTab()->GetSplit()) {
++    auto* data = tab_strip_model->GetSplitData(*id);
++    auto members = data->ListTabs();
++    if (members.size() >= split_tabs::kMaxPanes || !palette) {
++      return;
++    }
++    const int next = tab_strip_model->GetIndexOfTab(members.back()) + 1;
++    auto* group_peer = members.front();
++    tab_strip_model->delegate()->AddTabAt(
++        GURL(url::kAboutBlankURL), next, true, group_peer->GetGroup(),
++        group_peer->IsPinned());
++    if (tab_strip_model->count() <= next ||
++        tab_strip_model->active_index() != next) {
++      return;
++    }
++    split_tabs::PlaceTab(tab_strip_model, tab_strip_model->GetActiveTab(),
++                         group_peer);
++    palette->ShowForSplit();
++    return;
++  }
++  const GURL new_tab_url = palette ? GURL(url::kAboutBlankURL)
++                                   : chrome::ChromeUINewTabURLAsGURL();
++#else
+   // In Incognito or Enterprise Isolated modes, we can't show the regular Split
+   // View NTP so default to the regular NTP which renders special content.
+@@ -1849,4 +1875,5 @@ void NewSplitTab(BrowserWindowInterface*
+           ? GURL(chrome::kChromeUISplitViewNewTabPageURL)
+           : chrome::ChromeUINewTabURLAsGURL();
++#endif
+   tab_strip_model->delegate()->AddTabAt(
+       new_tab_url, active_index + 1, true,
+@@ -1857,4 +1884,9 @@ void NewSplitTab(BrowserWindowInterface*
+ 
+   tab_strip_model->ActivateTabAt(active_index + 1);
++#if BUILDFLAG(IS_MAC)
++  if (palette) {
++    palette->ShowForSplit();
++  }
++#endif
+ }
+ 
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -37,4 +37,5 @@
+ #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
++#include "chrome/browser/ui/tabs/split_tab_util.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_selection_state.h"
+@@ -522,22 +523,24 @@ sessions::LiveTab* BrowserLiveTabContext
+ 
+ void BrowserLiveTabContext::ReconstructSplit(
+-    sessions::LiveTab* leading_tab,
+-    sessions::LiveTab* trailing_tab,
++    const std::vector<sessions::LiveTab*>& members,
+     split_tabs::SplitTabId split_id,
+     const split_tabs::SplitTabVisualData& visual_data) {
+-  auto* leading_content_tab =
+-      static_cast<sessions::ContentLiveTab*>(leading_tab);
+-  auto* trailing_content_tab =
+-      static_cast<sessions::ContentLiveTab*>(trailing_tab);
+-
+-  const int leading_index = tab_strip_model_->GetIndexOfWebContents(
+-      &leading_content_tab->GetWebContents());
+-  const int trailing_index = tab_strip_model_->GetIndexOfWebContents(
+-      &trailing_content_tab->GetWebContents());
+-
+-  if (leading_index != TabStripModel::kNoTab &&
+-      trailing_index != TabStripModel::kNoTab) {
+-    tab_strip_model_->RestoreSplit(split_id, {leading_index, trailing_index},
+-                                   visual_data);
++  if (members.size() < 2 || members.size() > split_tabs::kMaxPanes ||
++      tab_strip_model_->ContainsSplit(split_id)) {
++    return;
++  }
++  std::vector<int> indices;
++  for (auto* member : members) {
++    auto* tab = static_cast<sessions::ContentLiveTab*>(member);
++    const int index = tab_strip_model_->GetIndexOfWebContents(
++        &tab->GetWebContents());
++    if (index == TabStripModel::kNoTab || tab_strip_model_->GetSplitForTab(index)) {
++      return;
++    }
++    indices.push_back(index);
++  }
++  std::ranges::sort(indices);
++  if (std::ranges::adjacent_find(indices) == indices.end()) {
++    tab_strip_model_->RestoreSplit(split_id, indices, visual_data);
+   }
+ }
+--- a/chrome/browser/ui/browser_live_tab_context.h
++++ b/chrome/browser/ui/browser_live_tab_context.h
+@@ -112,6 +112,5 @@ class BrowserLiveTabContext : public ses
+       const sessions::tab_restore::Tab& tab) override;
+   void ReconstructSplit(
+-      sessions::LiveTab* leading_tab,
+-      sessions::LiveTab* trailing_tab,
++      const std::vector<sessions::LiveTab*>& members,
+       split_tabs::SplitTabId split_id,
+       const split_tabs::SplitTabVisualData& visual_data) override;
+--- a/chrome/browser/ui/helium/helium_command_bar_commands.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_commands.cc
+@@ -16,4 +16,7 @@
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/ui/tabs/private_tab_commands.h"
++#include "chrome/browser/ui/helium/helium_command_bar_controller.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "components/split_tabs/split_tab_visual_data.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -62,4 +65,7 @@ struct Entry {
+   const char* symbol;
+ };
++constexpr int kSeparateTabs = -17;
++constexpr int kArrangeTabs = -18;
++constexpr int kMoveSideBySide = -19;
+ constexpr Entry kCommands[] = {
+     {IDC_NEW_DEFAULT_TAB, "IDC_NEW_TAB", IDS_COMMAND_BAR_NEW_TAB, "new tab",
+@@ -88,5 +94,12 @@ constexpr Entry kCommands[] = {
+      "rectangle.portrait.and.arrow.right"},
+     {IDC_NEW_SPLIT_TAB, "IDC_NEW_SPLIT_TAB", IDS_COMMAND_BAR_NEW_SPLIT_VIEW,
+-     "new split view|split tab|split screen", "rectangle.split.2x1"},
++     "split|split view|new split view|split tab|split screen|side by side tabs",
++     "rectangle.split.2x1"},
++    {kSeparateTabs, "SeparateTabs", 0, "unsplit|exit split view|side by side",
++     "rectangle.split.2x1"},
++    {kArrangeTabs, "ArrangeTabs", 0, "split orientation|side by side",
++     "rectangle.split.1x2"},
++    {kMoveSideBySide, "MoveSideBySide", 0, "split with tab|side by side",
++     "rectangle.split.2x1"},
+     {IDC_OPTIONS, "IDC_OPTIONS", IDS_COMMAND_BAR_OPEN_SETTINGS,
+      "open settings|preferences|settings", "gearshape"},
+@@ -664,5 +677,30 @@ std::optional<HeliumCommandBarItem> Comm
+   item.type = HeliumCommandBarItem::Type::kCommand;
+   item.command = command;
+-  if (command == kGroupTabs) {
++  if (command == kSeparateTabs || command == kArrangeTabs) {
++    auto id = strip->GetActiveTab()->GetSplit();
++    if (!id) {
++      return std::nullopt;
++    }
++    auto orientation = strip->GetSplitData(*id)->visual_data()->split_layout();
++    item.title = command == kSeparateTabs ? u"Separate All Tabs"
++        : orientation == split_tabs::SplitTabLayout::kSideBySide
++            ? u"Arrange Tabs Vertically" : u"Arrange Tabs Horizontally";
++  } else if (command == IDC_NEW_SPLIT_TAB || command == kMoveSideBySide) {
++    if (!strip->IsContextMenuCommandEnabled(active,
++                                            TabStripModel::CommandAddToSplit)) {
++      return std::nullopt;
++    }
++    if (command == kMoveSideBySide) {
++      bool available = false;
++      for (int i = 0; i < strip->count(); ++i) {
++        available |= i != active && !strip->GetSplitForTab(i);
++      }
++      if (!available) {
++        return std::nullopt;
++      }
++    }
++    item.title = command == IDC_NEW_SPLIT_TAB ? u"Add Side by Side Tab"
++                                             : u"Move Tab to Side by Side";
++  } else if (command == kGroupTabs) {
+     const auto tabs =
+         strip->GetTabsForCommand(strip->GetActiveTab()->GetHandle());
+@@ -803,4 +841,22 @@ bool ExecutePaletteCommand(BrowserWindow
+   const int active = strip->active_index();
+   switch (item.command) {
++    case kMoveSideBySide: {
++      auto* palette = HeliumCommandBarController::From(browser);
++      if (!palette) {
++        return false;
++      }
++      auto weak = palette->GetWeakPtr();
++      strip->ExecuteContextMenuCommand(active, TabStripModel::CommandAddToSplit);
++      if (weak) {
++        weak->ScopeToSplitTabs();
++      }
++      return true;
++    }
++    case kSeparateTabs:
++      strip->RemoveSplit(*strip->GetActiveTab()->GetSplit());
++      return true;
++    case kArrangeTabs:
++      strip->ExecuteContextMenuCommand(active, TabStripModel::CommandArrangeSplit);
++      return true;
+     case kGroupTabs:
+       strip->ExecuteContextMenuCommand(active,
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.cc
+@@ -4,4 +4,7 @@
+ 
+ #include "chrome/browser/ui/helium/helium_command_bar_controller.h"
++#include "chrome/browser/ui/tabs/split_tab_util.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "components/split_tabs/split_tab_visual_data.h"
+ 
+ #include <algorithm>
+@@ -38,4 +41,6 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+@@ -333,4 +338,69 @@ void HeliumCommandBarController::Toggle(
+ }
+ 
++namespace {
++
++void SetPendingPane(BrowserWindowInterface* browser,
++                    content::WebContents* contents,
++                    bool pending) {
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser)) {
++    if (auto* pane = view->GetContentsContainerViewFor(contents)) {
++      pane->contents_view()->SetSplitPlaceholder(pending);
++    }
++  }
++}
++
++}  // namespace
++
++void HeliumCommandBarController::ShowForSplit() {
++  auto* placeholder = browser_->GetTabStripModel()->GetActiveWebContents();
++  SetPendingPane(browser_, placeholder, true);
++  split_placeholder_ = placeholder->GetWeakPtr();
++  Show(placeholder->GetNativeView());
++}
++
++void HeliumCommandBarController::ScopeToSplitTabs() {
++  if (split_placeholder_ && view_) {
++    EnterScope("tab", {}, false);
++  }
++}
++
++void HeliumCommandBarController::CancelSplit() {
++  if (!split_placeholder_) {
++    return;
++  }
++  // Widget close can run inside a tab strip notification.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++          [](base::WeakPtr<HeliumCommandBarController> self,
++             base::WeakPtr<content::WebContents> blank) {
++            if (!self || !blank) {
++              return;
++            }
++            SetPendingPane(self->browser_, blank.get(), false);
++            if (!blank->GetVisibleURL().IsAboutBlank()) {
++              return;
++            }
++            auto* strip = self->browser_->GetTabStripModel();
++            int index = strip->GetIndexOfWebContents(blank.get());
++            if (index != TabStripModel::kNoTab && strip->GetSplitForTab(index)) {
++              auto id = *strip->GetSplitForTab(index);
++              auto* data = strip->GetSplitData(id);
++              auto visual = *data->visual_data();
++              auto members = data->ListTabs();
++              std::erase(members, strip->GetTabAtIndex(index));
++              if (strip->active_index() == index && !members.empty()) {
++                strip->ActivateTabAt(strip->GetIndexOfTab(members.front()));
++              }
++              strip->RemoveSplit(id);
++              strip->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
++              if (members.size() > 1) {
++                strip->RestoreSplit(
++                    id, split_tabs::MemberIndices(strip, members), visual);
++              }
++            }
++          }, weak_factory_.GetWeakPtr(), *split_placeholder_));
++  split_placeholder_.reset();
++}
++
+ void HeliumCommandBarController::Show(gfx::NativeView parent,
+                                       const std::u16string& initial_query,
+@@ -835,4 +905,21 @@ void HeliumCommandBarController::Activat
+       const int index = strip->GetIndexOfTab(tab);
+       if (index != TabStripModel::kNoTab) {
++        if (split_placeholder_) {
++          auto* blank = split_placeholder_->get();
++          if (target != browser_ || !blank || tab->IsSplit() ||
++              strip->GetActiveWebContents() != blank ||
++              !blank->GetVisibleURL().IsAboutBlank() ||
++              !strip->GetSplitForTab(strip->active_index())) {
++            Hide();
++            return;
++          }
++          auto handle = strip->GetTabAtIndex(strip->active_index())->GetHandle();
++          SetPendingPane(browser_, blank, false);
++          split_placeholder_.reset();
++          Hide();
++          strip->UpdateTabInSplit(handle, tab->GetHandle(),
++                                  TabStripModel::SplitUpdateType::kReplace);
++          return;
++        }
+         Hide();
+         strip->ActivateTabAt(index);
+@@ -884,4 +971,10 @@ std::vector<HeliumCommandBarItem> Helium
+       for (auto& item : matches) {
+         auto* tab = strip->GetTabAtIndex(item.tab_index);
++        if (split_placeholder_) {
++          if (window != browser_ || tab->IsSplit()) {
++            continue;
++          }
++          item.split_with_tab = true;
++        }
+         item.tab_search_id = tab->GetHandle().raw_value();
+         items.push_back(std::move(item));
+@@ -962,4 +1055,10 @@ void HeliumCommandBarController::OnHisto
+ void HeliumCommandBarController::PushItems(
+     std::vector<HeliumCommandBarItem> items) {
++  if (split_placeholder_) {
++    std::erase_if(items, [](const auto& item) {
++      return item.type == HeliumCommandBarItem::Type::kCommand ||
++             item.type == HeliumCommandBarItem::Type::kRecentlyClosedTab;
++    });
++  }
+   const bool same = SameItems(items_, items);
+   items_ = std::move(items);
+@@ -1481,6 +1580,15 @@ void HeliumCommandBarController::OpenUrl
+     return;
+   }
+-  if (contents && contents->GetBrowserContext() == browser_->GetProfile() &&
+-      IsNewTabUrl(contents->GetVisibleURL())) {
++  if (split_placeholder_) {
++    if (!contents || contents != split_placeholder_->get() ||
++        !contents->GetVisibleURL().IsAboutBlank() ||
++        !tab_strip->GetSplitForTab(tab_strip->active_index())) {
++      return;
++    }
++    SetPendingPane(browser_, contents, false);
++    split_placeholder_.reset();
++    params.disposition = WindowOpenDisposition::kCurrentTab;
++  } else if (contents && contents->GetBrowserContext() == browser_->GetProfile() &&
++             IsNewTabUrl(contents->GetVisibleURL())) {
+     params.disposition = WindowOpenDisposition::kCurrentTab;
+   }
+--- a/chrome/browser/ui/helium/helium_command_bar_controller.h
++++ b/chrome/browser/ui/helium/helium_command_bar_controller.h
+@@ -31,4 +31,7 @@
+ #include "ui/views/focus/focus_manager.h"
+ 
++namespace content {
++class WebContents;
++}
+ class BrowserWindowInterface;
+ 
+@@ -84,4 +87,6 @@ class HeliumCommandBarController : publi
+   void ShowForNewTab(int command);
+   void HandleSecondNewTab(bool from_button);
++  void ShowForSplit();
++  void ScopeToSplitTabs();
+   void Hide();
+ #if BUILDFLAG(IS_MAC)
+@@ -144,5 +149,10 @@ class HeliumCommandBarController : publi
+   void OnTemplateURLServiceShuttingDown() override;
+ 
++  // An engaged optional with a dead weak pointer is a stale picker.
++  std::optional<base::WeakPtr<content::WebContents>> split_placeholder_;
++  void CancelSplit();
++
+   void OnWidgetClosed() {
++    CancelSplit();
+     StopSuggestions();
+     command_state_timer_.Stop();
+--- a/chrome/browser/ui/helium/helium_command_bar_model.h
++++ b/chrome/browser/ui/helium/helium_command_bar_model.h
+@@ -77,4 +77,5 @@ struct HeliumCommandBarItem {
+   // recently closed tab.
+   int32_t tab_search_id = 0;
++  bool split_with_tab = false;
+ };
+ 
+--- a/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
++++ b/chrome/browser/ui/helium/helium_command_bar_view_mac.mm
+@@ -99,5 +99,5 @@ NSString* TagForItem(const HeliumCommand
+     case HeliumCommandBarItem::Type::kOpenTab:
+     case HeliumCommandBarItem::Type::kTab:
+-      return @"Switch to Tab";
++      return item.split_with_tab ? @"Split with Tab" : @"Switch to Tab";
+     case HeliumCommandBarItem::Type::kBookmark:
+       return @"Bookmark";
+--- a/chrome/browser/ui/helium/helium_hover_link_peek_mac.mm
++++ b/chrome/browser/ui/helium/helium_hover_link_peek_mac.mm
+@@ -25,4 +25,7 @@
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/helium/helium_link_peek_controller.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -53,5 +56,11 @@
+ namespace {
+ 
+-enum class PeekCommand { kOpenTab, kOpenSplit, kToggle, kSize, kScale };
++enum class Destination { kTab, kSideBySide };
++constexpr NSEventModifierFlags kSideBySideFlags =
++    NSEventModifierFlagCommand | NSEventModifierFlagOption;
++constexpr NSEventModifierFlags kAlternateFlags =
++    kSideBySideFlags | NSEventModifierFlagControl;
++
++enum class PeekCommand { kAccept, kOpenTab, kOpenSplit, kToggle, kSize, kScale };
+ using CommandCallback = base::RepeatingCallback<void(PeekCommand, int)>;
+ 
+@@ -339,4 +348,5 @@ void SlidePopoverArrow(NSWindow* window,
+ @property(nonatomic) BOOL menuOpen;
+ @property(nonatomic) BOOL hoverEnabled;
++@property(nonatomic) BOOL canOpenSideBySide;
+ @property(nonatomic) int hoverSize;
+ @property(nonatomic) int hoverScale;
+@@ -353,4 +363,5 @@ void SlidePopoverArrow(NSWindow* window,
+ @synthesize menuOpen = _menuOpen;
+ @synthesize hoverEnabled = _hoverEnabled;
++@synthesize canOpenSideBySide = _canOpenSideBySide;
+ @synthesize hoverSize = _hoverSize;
+ @synthesize hoverScale = _hoverScale;
+@@ -388,5 +399,5 @@ void SlidePopoverArrow(NSWindow* window,
+                                          fromView:nil],
+                                 self.bounds)) {
+-    [self runCommand:PeekCommand::kOpenTab percent:0];
++    [self runCommand:PeekCommand::kAccept percent:0];
+   }
+ }
+@@ -447,7 +458,9 @@ void SlidePopoverArrow(NSWindow* window,
+        command:PeekCommand::kOpenTab
+         toMenu:menu];
+-  [self addItem:IDS_CONTENT_CONTEXT_OPENLINKSPLITVIEW
+-       command:PeekCommand::kOpenSplit
+-        toMenu:menu];
++  if (self.canOpenSideBySide) {
++    [self addItem:IDS_CONTENT_CONTEXT_OPENLINKSPLITVIEW
++         command:PeekCommand::kOpenSplit
++          toMenu:menu];
++  }
+   [menu addItem:NSMenuItem.separatorItem];
+   [self addItem:IDS_SETTINGS_HOVER_LINK_PEEK
+@@ -719,9 +732,9 @@ class NativeHoverLinkPeek final : public
+     NSView* page = preview.GetNativeView().GetNativeNSView();
+     NSWindow* parent = anchor.window;
+-    const NSSize viewport = anchor.bounds.size;
+-    if (!parent || !parent.screen || !page || viewport.width <= 0 ||
+-        viewport.height <= 0) {
++    if (!parent || !parent.screen || !page || NSIsEmptyRect(anchor.bounds)) {
+       return false;
+     }
++    displayed_ = std::exchange(candidate_, std::nullopt);
++    const NSSize viewport = DestinationBounds().size;
+ 
+     const NSPoint cursor = NSEvent.mouseLocation;
+@@ -756,4 +769,6 @@ class NativeHoverLinkPeek final : public
+                                            weak_factory_.GetWeakPtr())];
+     input_.pageHost = page_host;
++    auto* tab = tabs::TabInterface::MaybeGetFromContents(&source);
++    input_.canOpenSideBySide = tab && !tab->IsSplit();
+     input_.hoverEnabled = controller_->HoverEnabled();
+     root_.inputView = input_;
+@@ -781,5 +796,4 @@ class NativeHoverLinkPeek final : public
+     page.hidden = NO;
+     preview.UpdateWebContentsVisibility(content::Visibility::VISIBLE);
+-    displayed_ = std::exchange(candidate_, std::nullopt);
+     over_displayed_link_ = true;
+     dwell_.reset();
+@@ -793,4 +807,7 @@ class NativeHoverLinkPeek final : public
+       repeat_until_ = base::TimeTicks::Now() + kRepeatWindow;
+     }
++    if (reserving_width_) {
++      ReserveWidth(0);
++    }
+     weak_factory_.InvalidateWeakPtrs();
+     promotion_.Stop();
+@@ -861,4 +878,27 @@ class NativeHoverLinkPeek final : public
+   }
+ 
++  NSRect DestinationBounds() const {
++    gfx::Rect bounds = controller_->GetHoverPromotionBounds();
++    if (destination_ == Destination::kSideBySide) {
++      // MultiContentsView rounds the first pane up on odd widths.
++      bounds.Inset(gfx::Insets::TLBR(0, (bounds.width() + 1) / 2, 0, 0));
++    }
++    return gfx::ScreenRectToNSRect(bounds);
++  }
++
++  MultiContentsView* GetPaneHost() const {
++    auto* browser = parent_ ? BrowserView::GetBrowserViewForNativeWindow(
++                                  gfx::NativeWindow(parent_))
++                            : nullptr;
++    return browser ? browser->multi_contents_view() : nullptr;
++  }
++
++  void ReserveWidth(int width) {
++    if (auto* host = GetPaneHost()) {
++      host->SetPeekReservedWidth(width);
++    }
++    reserving_width_ = width > 0;
++  }
++
+   bool ApplySizing() {
+     NSView* anchor = anchor_;
+@@ -876,5 +916,5 @@ class NativeHoverLinkPeek final : public
+       }
+     }
+-    const NSSize viewport = anchor.bounds.size;
++    const NSSize viewport = DestinationBounds().size;
+     if (viewport.width <= 0 || viewport.height <= 0) {
+       return false;
+@@ -882,6 +922,8 @@ class NativeHoverLinkPeek final : public
+     input_.hoverSize = controller_->GetHoverSize();
+     input_.hoverScale = controller_->GetHoverScale();
+-    root_.scale = input_.hoverScale / 100.0;
+-    input_.pageScale = root_.scale;
++    // Wait for AppKit to measure the arrow margins before laying out
++    // the live page. The initial safe area can be 26 points narrower.
++    root_.scale = 0;
++    input_.pageScale = input_.hoverScale / 100.0;
+     root_.screenAnchor = cursor;
+     // Reserve two points for AppKit rounding the content and the window frame.
+@@ -899,4 +941,7 @@ class NativeHoverLinkPeek final : public
+                         screen.visibleFrame, parent_bounds);
+       if (WindowFraction(input_.window.frame, parent.frame) >= kMinimumWindowFraction) {
++        root_.scale = input_.pageScale;
++        [root_ setNeedsLayout:YES];
++        [root_ layoutSubtreeIfNeeded];
+         placement_parent_frame_ = parent.frame;
+         return true;
+@@ -1014,17 +1059,23 @@ class NativeHoverLinkPeek final : public
+     const NSEventModifierFlags modifiers = NSEvent.modifierFlags;
+     const bool shift_held = modifiers & NSEventModifierFlagShift;
+-    if (NSEvent.pressedMouseButtons ||
+-        (modifiers & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+-                      NSEventModifierFlagOption)) ||
+-        (!candidate_->opens_new_context && !shift_held)) {
++    const auto alternate = modifiers & kAlternateFlags;
++    const bool side_by_side = alternate == kSideBySideFlags && !shift_held;
++    auto* tab = side_by_side ? tabs::TabInterface::MaybeGetFromContents(source)
++                             : nullptr;
++    if (NSEvent.pressedMouseButtons || (alternate && !side_by_side) ||
++        (side_by_side && (!tab || tab->IsSplit())) ||
++        (!candidate_->opens_new_context && !shift_held && !side_by_side)) {
+       dwell_.reset();
+       return;
+     }
++    const auto destination = side_by_side ? Destination::kSideBySide
++                                          : Destination::kTab;
+     const base::TimeTicks now = base::TimeTicks::Now();
+-    if (!dwell_ || dwell_->uses_shift != shift_held) {
++    if (!dwell_ || dwell_->uses_shift != shift_held ||
++        dwell_->destination != destination) {
+       const auto delay = popover_ || now < repeat_until_
+                              ? kRepeatDwell
+-                             : shift_held ? kShiftDwell : kDwell;
+-      dwell_ = Dwell{now + delay, shift_held, nullptr};
++                             : (shift_held || side_by_side) ? kShiftDwell : kDwell;
++      dwell_ = Dwell{now + delay, shift_held, destination, nullptr};
+       return;
+     }
+@@ -1044,4 +1095,5 @@ class NativeHoverLinkPeek final : public
+       controller_->Close();
+     }
++    destination_ = destination;
+     if (!controller_->ShowOnHover(source, url, std::move(preload))) {
+       ClearCandidate();
+@@ -1084,10 +1136,12 @@ class NativeHoverLinkPeek final : public
+       }
+       if (event.window != weak->input_.window) {
+-        constexpr NSEventModifierFlags kAlternateClick =
+-            NSEventModifierFlagCommand | NSEventModifierFlagControl |
+-            NSEventModifierFlagOption;
++        const auto alternate = event.modifierFlags & kAlternateFlags;
++        const bool accept = !alternate ||
++            (weak->destination_ == Destination::kSideBySide &&
++             alternate == kSideBySideFlags &&
++             !(event.modifierFlags & NSEventModifierFlagShift));
+         if (!weak->opening_ && !weak->dismissing_ && event.type == NSEventTypeLeftMouseDown &&
+             event.window == weak->parent_ && weak->over_displayed_link_ &&
+-            !(event.modifierFlags & kAlternateClick) &&
++            accept &&
+             NSPointInRect([event.window convertPointToScreen:event.locationInWindow],
+                           ScreenBounds(weak->anchor_))) {
+@@ -1107,5 +1161,9 @@ class NativeHoverLinkPeek final : public
+     }
+     switch (command) {
++      case PeekCommand::kAccept:
++        AnimateOpen();
++        return;
+       case PeekCommand::kOpenTab:
++        destination_ = Destination::kTab;
+         AnimateOpen();
+         return;
+@@ -1132,12 +1190,26 @@ class NativeHoverLinkPeek final : public
+   }
+ 
++  void AdoptPreview() {
++    if (destination_ == Destination::kSideBySide) {
++      // A recycled WebView can still have the size of a previous three-
++      // or four-pane row. Set its bounds before attaching the renderer.
++      auto* host = GetPaneHost();
++      if (host && !host->IsInSplitView() && !NSIsEmptyRect(end_frame_)) {
++        host->GetInactiveContentsView()->SetSize(
++            gfx::ScreenRectFromNSRect(end_frame_).size());
++      }
++      controller_->OpenInSplit();
++    } else {
++      controller_->OpenInNewTab(true);
++    }
++  }
++
+   void AnimateOpen() {
+     ClearCandidate();
+     opening_ = true;
+-    end_frame_ =
+-        gfx::ScreenRectToNSRect(controller_->GetHoverPromotionBounds());
++    end_frame_ = DestinationBounds();
+     if (!parent_ || NSIsEmptyRect(end_frame_) ||
+         !gfx::Animation::ShouldRenderRichAnimation()) {
+-      controller_->OpenInNewTab(true);
++      AdoptPreview();
+       return;
+     }
+@@ -1243,5 +1315,5 @@ class NativeHoverLinkPeek final : public
+     auto surface = preview ? content::CreateWebContentsSurface(*preview) : nullptr;
+     if (!surface || !anchor_.window) {
+-      controller_->OpenInNewTab(true);
++      AdoptPreview();
+       return;
+     }
+@@ -1298,9 +1370,9 @@ class NativeHoverLinkPeek final : public
+     auto* preview = controller_->GetHoverPreview();
+     if (!preview || !handoff_ || handoff_->widget.IsClosed()) {
+-      controller_->OpenInNewTab(true);
++      AdoptPreview();
+       return;
+     }
+     auto adopted = preview->GetWeakPtr();
+-    // OpenInNewTab closes the preview and its transition window. Keep the
++    // Adoption closes the preview and its transition window. Keep the
+     // live mirror until the tab's own compositor presents the same page.
+     auto dismiss = base::BindRepeating(
+@@ -1309,5 +1381,5 @@ class NativeHoverLinkPeek final : public
+     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+         FROM_HERE, dismiss, kHandoffTimeout);
+-    controller_->OpenInNewTab(true);
++    AdoptPreview();
+     if (adopted) {
+       WaitForVisibleFrame(
+@@ -1319,4 +1391,7 @@ class NativeHoverLinkPeek final : public
+ 
+   void UpdatePromotion(double progress) {
++    if (destination_ == Destination::kSideBySide) {
++      ReserveWidth(std::round(end_frame_.size.width * progress));
++    }
+     const CGFloat scale = std::lerp(start_scale_, 1.0, progress);
+     const NSSize start_viewport = PageViewport(start_frame_.size, start_scale_);
+@@ -1341,4 +1416,5 @@ class NativeHoverLinkPeek final : public
+     base::TimeTicks deadline;
+     bool uses_shift;
++    Destination destination;
+     std::unique_ptr<content::WebContents> preload;
+   };
+@@ -1346,4 +1422,6 @@ class NativeHoverLinkPeek final : public
+   base::TimeTicks repeat_until_;
+   std::optional<NSPoint> menu_selection_point_;
++  Destination destination_ = Destination::kTab;
++  bool reserving_width_ = false;
+   bool opening_ = false;
+   bool showing_handoff_ = false;
+--- a/chrome/browser/ui/helium/helium_link_peek_controller.cc
++++ b/chrome/browser/ui/helium/helium_link_peek_controller.cc
+@@ -224,5 +224,6 @@ gfx::Rect HeliumLinkPeekController::GetH
+   gfx::Rect bounds = source->GetViewBounds();
+   auto* tabs = browser_->GetTabStripModel();
+-  const int index = GetSourceTabIndex();
++  const int index =
++      tabs ? tabs->GetIndexOfWebContents(source) : TabStripModel::kNoTab;
+   if (index == TabStripModel::kNoTab) {
+     return {};
+@@ -432,5 +433,9 @@ void HeliumLinkPeekController::OpenInNew
+     return;
+   }
+-  const int index = source_index + 1;
++  int index = source_index + 1;
++  if (const auto split = tab_strip->GetSplitForTab(source_index)) {
++    index = tab_strip->GetIndexOfTab(
++                tab_strip->GetSplitData(*split)->ListTabs().back()) + 1;
++  }
+   const int add_types =
+       foreground ? AddTabTypes::ADD_ACTIVE : AddTabTypes::ADD_NONE;
+@@ -456,14 +461,26 @@ void HeliumLinkPeekController::OpenInSpl
+     return;
+   }
++  if (tab_strip->GetSplitForTab(source_index)) {
++    // A source may have joined another row while the popover was open.
++    OpenInNewTab(true);
++    return;
++  }
+   auto group = tab_strip->GetTabGroupForTab(source_index);
+   StopObservingPreview(preview_contents_.get());
+-  DetachPreview();
++  DetachPreview(/*keep_visible=*/true);
+   auto contents = std::move(preview_contents_);
++  // Activate only after the pair exists so the renderer never has to
++  // lay out a full-width foreground tab between the popover and its pane.
++  auto* adopted = contents.get();
+   const int new_index = tab_strip->InsertWebContentsAt(
+-      source_index + 1, std::move(contents), AddTabTypes::ADD_ACTIVE, group);
++      source_index + 1, std::move(contents), AddTabTypes::ADD_NONE, group);
+   tab_strip->AddToNewSplit(
+       {source_index, new_index},
+       split_tabs::SplitTabVisualData(split_tabs::SplitTabLayout::kSideBySide),
+       split_tabs::SplitTabCreatedSource::kLinkClick);
++  const int index = tab_strip->GetIndexOfWebContents(adopted);
++  if (index != TabStripModel::kNoTab) {
++    tab_strip->ActivateTabAt(index);
++  }
+   Close();
+ }
+--- a/chrome/browser/ui/helium/helium_link_peek_view.cc
++++ b/chrome/browser/ui/helium/helium_link_peek_view.cc
+@@ -194,5 +194,5 @@ HeliumLinkPeekView::HeliumLinkPeekView(
+                    },
+                    base::Unretained(this)));
+-  ActionButton(kSplitSceneIcon, u"Open in split view", header,
++  ActionButton(kSplitSceneIcon, u"Open Link in Side by Side", header,
+                base::BindRepeating(
+                    [](HeliumLinkPeekView* view) { view->on_open_split_.Run(); },
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -1018,58 +1018,16 @@ void HeliumPinsService::Reconcile(Browse
+   }
+ 
+-  // Splits that the pin list no longer has are taken apart first, so that their
+-  // pins are put in place one by one below.
+-  RemoveStaleSplits(browser);
+-
+-  // Add missing pins and restore the shared order. Splits are moved as a whole,
+-  // so that they aren't broken up.
+-  int next_index = 0;
++  std::vector<tabs::TabInterface*> ordered;
+   for (const Pin& pin : pins_) {
+-    const auto it = present.find(pin.id);
+-    if (it == present.end()) {
+-      // Pins that are being dragged around get their copy after the drag.
+-      if (drag_tracker_.HasDetachedPin(pin.id)) {
+-        continue;
+-      }
+-
+-      const int index = std::min(next_index, model->IndexOfFirstNonPinnedTab());
+-      InsertHibernatedPin(browser, index, pin);
+-      next_index = index + 1;
+-      continue;
+-    }
+-
+-    tabs::TabInterface* const tab = &it->second->tab();
+-    const int index = model->GetIndexOfTab(tab);
+-
+-    // The tab's split was already put in place with another of its pins.
+-    if (index < next_index) {
+-      continue;
+-    }
+-
+-    if (const std::optional<split_tabs::SplitTabId> split = tab->GetSplit()) {
+-      const std::vector<tabs::TabInterface*> split_tabs =
+-          model->GetSplitData(*split)->ListTabs();
+-      if (model->GetIndexOfTab(split_tabs.front()) != next_index) {
+-        model->MoveSplitTo(*split, next_index, /*pinned=*/true,
+-                           /*group_id=*/std::nullopt);
+-      }
+-
+-      // The tabs inside the split are in the order of their pins, too.
+-      if (split_tabs.front() != tab) {
+-        model->ReverseTabsInSplit(*split);
+-      }
+-
+-      next_index += split_tabs.size();
++    if (auto it = present.find(pin.id); it != present.end()) {
++      ordered.push_back(&it->second->tab());
++    } else if (drag_tracker_.HasDetachedPin(pin.id)) {
++      ordered.push_back(nullptr);
+     } else {
+-      if (index != next_index) {
+-        model->MoveWebContentsAt(index, next_index,
+-                                 /*select_after_move=*/false);
+-      }
+-
+-      ++next_index;
++      ordered.push_back(InsertHibernatedPin(
++          browser, model->IndexOfFirstNonPinnedTab(), pin));
+     }
+   }
+-
+-  ReconcileSplits(browser);
++  ApplyPinOrder(model, pins_, ordered, 0);
+ 
+   if (model->SupportsTabGroups() && !profile_->IsOffTheRecord()) {
+@@ -1086,42 +1044,4 @@ void HeliumPinsService::Reconcile(Browse
+ }
+ 
+-void HeliumPinsService::RemoveStaleSplits(BrowserWindowInterface* browser) {
+-  TabStripModel* const model = browser->GetTabStripModel();
+-  const auto find_pin = [this](tabs::TabInterface* tab) -> const Pin* {
+-    HeliumPinsTabController* const controller =
+-        HeliumPinsTabController::From(tab);
+-    const auto it = pins_.Find(controller->pin_id());
+-    return it == pins_.end() ? nullptr : &*it;
+-  };
+-
+-  // Unsplit pinned splits that aren't in the pin list, and update the others.
+-  for (const split_tabs::SplitTabId& split_id : model->ListSplits()) {
+-    split_tabs::SplitTabData* const data = model->GetSplitData(split_id);
+-    const std::vector<tabs::TabInterface*> members = data->ListTabs();
+-    if (!members.front()->IsPinned()) {
+-      continue;
+-    }
+-
+-    const Pin* const pin = find_pin(members.front());
+-    if (!pin || pin->split.empty() ||
+-        std::ranges::any_of(members, [&](tabs::TabInterface* tab) {
+-          const Pin* const member_pin = find_pin(tab);
+-          return !member_pin || member_pin->split != pin->split;
+-        })) {
+-      model->RemoveSplit(split_id);
+-      continue;
+-    }
+-
+-    const split_tabs::SplitTabVisualData& visual_data = pin->split_visual_data;
+-    if (data->visual_data()->split_layout() != visual_data.split_layout()) {
+-      model->UpdateSplitLayout(split_id, visual_data.split_layout());
+-    }
+-
+-    if (data->visual_data()->split_ratio() != visual_data.split_ratio()) {
+-      model->UpdateSplitRatio(split_id, visual_data.split_ratio());
+-    }
+-  }
+-}
+-
+ bool HeliumPinsService::UpdateSplits(BrowserWindowInterface* browser) {
+   TabStripModel* const model = browser->GetTabStripModel();
+@@ -1154,36 +1074,4 @@ bool HeliumPinsService::UpdateSplits(Bro
+ }
+ 
+-void HeliumPinsService::ReconcileSplits(BrowserWindowInterface* browser) {
+-  TabStripModel* const model = browser->GetTabStripModel();
+-  std::map<std::string, tabs::TabInterface*> pin_tabs;
+-  for (HeliumPinsTabController* controller : GetPinnedTabControllers(browser)) {
+-    pin_tabs[controller->pin_id()] = &controller->tab();
+-  }
+-
+-  // Split the pins that are split in the pin list.
+-  for (size_t i = 0; i + 1 < pins_.size(); ++i) {
+-    const Pin& first = pins_[i];
+-    const Pin& second = pins_[i + 1];
+-    if (first.split != first.id || second.split != first.id) {
+-      continue;
+-    }
+-
+-    tabs::TabInterface* const first_tab =
+-        base::FindPtrOrNull(pin_tabs, first.id);
+-    tabs::TabInterface* const second_tab =
+-        base::FindPtrOrNull(pin_tabs, second.id);
+-    if (!first_tab || !second_tab || first_tab->IsSplit() ||
+-        second_tab->IsSplit()) {
+-      continue;
+-    }
+-
+-    std::vector<int> indices = {model->GetIndexOfTab(first_tab),
+-                                model->GetIndexOfTab(second_tab)};
+-    std::ranges::sort(indices);
+-    model->RestoreSplit(split_tabs::SplitTabId::GenerateNew(), indices,
+-                        first.split_visual_data);
+-  }
+-}
+-
+ bool HeliumPinsService::ImportLegacySplits(
+     BrowserWindowInterface* browser,
+@@ -1244,5 +1132,5 @@ bool HeliumPinsService::ImportLegacySpli
+ }
+ 
+-void HeliumPinsService::InsertHibernatedPin(BrowserWindowInterface* browser,
++tabs::TabInterface* HeliumPinsService::InsertHibernatedPin(BrowserWindowInterface* browser,
+                                             int index,
+                                             const Pin& pin) {
+@@ -1268,4 +1156,5 @@ void HeliumPinsService::InsertHibernated
+   // Without a copy to take it from, the title comes from history.
+   RequestHibernatedTitle(tab, pin.url);
++  return tab;
+ }
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -152,16 +152,8 @@ class HeliumPinsService : public KeyedSe
+   void Reconcile(BrowserWindowInterface* browser);
+ 
+-  // Unsplits the pinned splits of browser that the pin list doesn't have, and
+-  // updates the layout of the others.
+-  void RemoveStaleSplits(BrowserWindowInterface* browser);
+-
+   // Takes the pinned splits of browser into the pin list. Returns whether
+   // the pin list changed.
+   bool UpdateSplits(BrowserWindowInterface* browser);
+ 
+-  // Splits the pins of browser that are split in the pin list, once
+-  // RemoveStaleSplits() took the stale splits apart.
+-  void ReconcileSplits(BrowserWindowInterface* browser);
+-
+   // Takes the pinned splits made of restored tabs, which had no pin ids, into
+   // the pin list. Returns whether the pin list changed.
+@@ -171,5 +163,5 @@ class HeliumPinsService : public KeyedSe
+ 
+   // Adds a hibernated copy of pin at index of browser.
+-  void InsertHibernatedPin(BrowserWindowInterface* browser,
++  tabs::TabInterface* InsertHibernatedPin(BrowserWindowInterface* browser,
+                            int index,
+                            const Pin& pin);
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -22,7 +22,9 @@
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/helium_pins_list.h"
+ #include "chrome/browser/ui/tabs/helium_pins_service.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+ #include "chrome/browser/ui/tabs/pinned_tab_service_factory.h"
++#include "chrome/browser/ui/tabs/split_tab_util.h"
+ #include "chrome/browser/ui/tabs/tab_close_types_data.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+@@ -258,4 +260,75 @@ bool ActivateReplacementTab(BrowserWindo
+ }
+ 
++void ApplyPinOrder(TabStripModel* model,
++                   const PinList& pins,
++                   const std::vector<tabs::TabInterface*>& tabs,
++                   int target) {
++  CHECK(pins.size() == tabs.size());
++  for (size_t begin = 0, end; begin < pins.size(); begin = end) {
++    const Pin& first = pins[begin];
++    end = begin + 1;
++    if (first.split == first.id) {
++      while (end < pins.size() && pins[end].split == first.id) {
++        ++end;
++      }
++    }
++
++    // Preserve a live split only if its entire membership still matches.
++    // Wait for missing pins instead of creating a partial split during drag.
++    bool complete = end - begin >= 2 && end - begin <= split_tabs::kMaxPanes;
++    auto* tab = tabs[begin];
++    auto split = tab ? tab->GetSplit() : std::nullopt;
++    for (size_t i = begin; i < end; ++i) {
++      if (!tabs[i]) {
++        complete = false;
++      }
++      if (!tabs[i] || tabs[i]->GetSplit() != split) {
++        split.reset();
++      }
++    }
++    if (split && (!complete ||
++                  model->GetSplitData(*split)->ListTabs().size() != end - begin)) {
++      split.reset();
++    }
++
++    if (split) {
++      auto* data = model->GetSplitData(*split);
++      if (model->GetIndexOfTab(data->ListTabs().front()) != target) {
++        model->MoveSplitTo(*split, target, tab->IsPinned(), tab->GetGroup());
++      }
++      const auto& visual = first.split_visual_data;
++      if (data->visual_data()->split_layout() != visual.split_layout()) {
++        model->UpdateSplitLayout(*split, visual.split_layout());
++      }
++      if (data->visual_data()->split_ratio() != visual.split_ratio()) {
++        model->UpdateSplitRatio(*split, visual.split_ratio());
++      }
++    }
++
++    std::vector<int> indices;
++    for (size_t i = begin; i < end; ++i) {
++      auto* member = tabs[i];
++      if (!member) {
++        continue;
++      }
++      if (!split && member->IsSplit()) {
++        model->RemoveSplit(*member->GetSplit());
++      }
++      const int from = model->GetIndexOfTab(member);
++      if (from != target) {
++        model->MoveWebContentsAt(from, target, false, member->GetGroup());
++      }
++      if (complete && !split) {
++        indices.push_back(target);
++      }
++      ++target;
++    }
++    if (!indices.empty()) {
++      model->RestoreSplit(split_tabs::SplitTabId::GenerateNew(), indices,
++                          first.split_visual_data);
++    }
++  }
++}
++
+ bool ArePersistentPinsEnabled(Profile* profile) {
+   return profile->GetPrefs()->GetBoolean(prefs::kHeliumPersistentPins);
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -27,4 +27,13 @@ namespace helium_pins {
+ class HeliumPinsTabController;
+ 
++class PinList;
++
++// The pinned grid and each pinned group share the same ordering rules.
++// Entries are in pin order, with nulls for pins still being dragged.
++void ApplyPinOrder(TabStripModel* model,
++                   const PinList& pins,
++                   const std::vector<tabs::TabInterface*>& tabs,
++                   int target);
++
+ bool ArePersistentPinsEnabled(Profile* profile);
+ 
+--- a/chrome/browser/ui/tabs/saved_tab_groups/tab_group_sync_delegate_desktop.cc
++++ b/chrome/browser/ui/tabs/saved_tab_groups/tab_group_sync_delegate_desktop.cc
+@@ -118,5 +118,6 @@ void RemoveExtraTabsFromLocalGroupBefore
+ // otherwise returns nullptr.
+ tabs::TabInterface* MaybeOpenTabFromSavedTab(const SavedTabGroupTab& saved_tab,
+-                                             BrowserWindowInterface* browser) {
++                                             BrowserWindowInterface* browser,
++                                             std::optional<int> index) {
+   if (!saved_tab.url().is_valid()) {
+     return nullptr;
+@@ -126,5 +127,5 @@ tabs::TabInterface* MaybeOpenTabFromSave
+       SavedTabGroupUtils::OpenTabInBrowser(
+           saved_tab.url(), browser, browser->GetProfile(),
+-          ui::mojom::WindowOpenDisposition::kNewBackgroundTab);
++          ui::mojom::WindowOpenDisposition::kNewBackgroundTab, index);
+   if (!navigation_handle) {
+     return nullptr;
+@@ -364,8 +365,12 @@ TabGroupSyncDelegateDesktop::OpenTabsAnd
+     const SavedTabGroup& saved_group) {
+   std::map<tabs::TabInterface*, base::Uuid> tab_guid_mapping;
++  // Let the sidebar place the first tab. Inserting every tab at its
++  // default position would reverse the group and its restored panes.
++  std::optional<int> next_index;
+   for (const SavedTabGroupTab& saved_tab : saved_group.saved_tabs()) {
+     tabs::TabInterface* const tab =
+-        MaybeOpenTabFromSavedTab(saved_tab, browser);
++        MaybeOpenTabFromSavedTab(saved_tab, browser, next_index);
+     if (tab) {
++      next_index = browser->GetTabStripModel()->GetIndexOfTab(tab) + 1;
+       tab_guid_mapping.emplace(tab, saved_tab.saved_tab_guid());
+     }
+--- a/chrome/browser/ui/tabs/shared_pinned_groups.cc
++++ b/chrome/browser/ui/tabs/shared_pinned_groups.cc
+@@ -131,57 +131,9 @@ void ApplyMembers(BrowserWindowInterface
+   auto* model = browser->GetTabStripModel();
+   auto* tab_group = model->group_model()->GetTabGroup(group);
+-  // Detach only splits whose membership changed. Resizing an existing split or
+-  // moving it within a group must retain its local selection and live pages.
++  std::vector<Tab*> ordered;
+   for (const Pin& pin : members) {
+-    Tab* tab = present.at(pin.id);
+-    if (auto split = tab->GetSplit()) {
+-      const auto actual = model->GetSplitData(*split)->ListTabs();
+-      const auto* first = Controller::From(actual.front());
+-      const auto* second = Controller::From(actual.back());
+-      const auto anchor = std::ranges::find(members, pin.split, &Pin::id);
+-      if (actual.size() != 2 || !first || !second || anchor == members.end() ||
+-          first->group_member_id() != pin.split ||
+-          std::next(anchor) == members.end() ||
+-          std::next(anchor)->split != pin.split ||
+-          second->group_member_id() != std::next(anchor)->id) {
+-        model->RemoveSplit(*split);
+-      }
+-    }
+-  }
+-  for (size_t i = 0; i < members.size(); ++i) {
+-    const Pin& pin = members[i];
+-    Tab* tab = present.at(pin.id);
+-    const int target = static_cast<int>(tab_group->ListTabs().start() + i);
+-    if (model->GetIndexOfTab(tab) != target) {
+-      if (auto split = tab->GetSplit()) {
+-        if (model->GetSplitData(*split)->ListTabs().front() == tab) {
+-          model->MoveSplitTo(*split, target, false, group);
+-        }
+-      } else {
+-        model->MoveWebContentsAt(model->GetIndexOfTab(tab), target, false,
+-                                 group);
+-      }
+-    }
+-    if (i > 0 && !pin.split.empty() && members[i - 1].id == pin.split &&
+-        members[i - 1].split == pin.split) {
+-      Tab* first = present.at(pin.split);
+-      if (!tab->GetSplit() && !first->GetSplit()) {
+-        model->RestoreSplit(
+-            split_tabs::SplitTabId::GenerateNew(),
+-            {model->GetIndexOfTab(first), model->GetIndexOfTab(tab)},
+-            pin.split_visual_data);
+-      } else if (auto split = tab->GetSplit();
+-                 split && first->GetSplit() == split) {
+-        auto* visual = model->GetSplitData(*split)->visual_data();
+-        if (visual->split_layout() != pin.split_visual_data.split_layout()) {
+-          model->UpdateSplitLayout(*split,
+-                                   pin.split_visual_data.split_layout());
+-        }
+-        if (visual->split_ratio() != pin.split_visual_data.split_ratio()) {
+-          model->UpdateSplitRatio(*split, pin.split_visual_data.split_ratio());
+-        }
+-      }
+-    }
++    ordered.push_back(present.at(pin.id));
+   }
++  ApplyPinOrder(model, members, ordered, tab_group->ListTabs().start());
+ }
+ }  // namespace
+--- a/chrome/browser/ui/tabs/split_tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/split_tab_menu_model.cc
+@@ -239,5 +239,5 @@ void SplitTabMenuModel::ExecuteCommand(i
+       tab_strip_model_->GetSplitData(split_id);
+   std::vector<tabs::TabInterface*> tabs_in_split = split_tab_data->ListTabs();
+-  CHECK_EQ(tabs_in_split.size(), 2U);
++  CHECK_GE(tabs_in_split.size(), 2U);
+   CommandId split_command_id = GetCommandIdEnum(command_id);
+   const bool reverse_close_indices =
+--- a/chrome/browser/ui/tabs/split_tab_metrics.cc
++++ b/chrome/browser/ui/tabs/split_tab_metrics.cc
+@@ -95,5 +95,7 @@ void LogSplitViewCreatedUKM(const TabStr
+   SplitTabData* split_data = tab_strip_model->GetSplitData(split_id);
+   std::vector<tabs::TabInterface*> split_tabs = split_data->ListTabs();
+-  CHECK(split_tabs.size() == 2);
++  if (split_tabs.size() != 2) {
++    return;  // The UKM schema describes a pair.
++  }
+ 
+   int64_t split_event_id = base::RandUint64();
+@@ -113,5 +115,7 @@ void LogSplitViewUpdatedUKM(const TabStr
+   SplitTabData* split_data = tab_strip_model->GetSplitData(split_id);
+   std::vector<tabs::TabInterface*> split_tabs = split_data->ListTabs();
+-  CHECK(split_tabs.size() == 2);
++  if (split_tabs.size() != 2) {
++    return;  // The UKM schema describes a pair.
++  }
+ 
+   int64_t split_event_id = base::RandUint64();
+--- a/chrome/browser/ui/tabs/split_tab_mute_menu_model.cc
++++ b/chrome/browser/ui/tabs/split_tab_mute_menu_model.cc
+@@ -171,5 +171,5 @@ tabs::TabHandle SplitTabMuteMenuModel::G
+   const std::vector<tabs::TabInterface*> tabs_in_split =
+       tab_strip_model_->GetSplitData(split_id_)->ListTabs();
+-  CHECK_EQ(tabs_in_split.size(), 2U);
++  CHECK_GE(tabs_in_split.size(), 2U);
+   return tabs_in_split[id == CommandId::kToggleStartSiteMuted ? 0 : 1]
+       ->GetHandle();
+--- a/chrome/browser/ui/tabs/split_tab_swap_menu_model.cc
++++ b/chrome/browser/ui/tabs/split_tab_swap_menu_model.cc
+@@ -111,5 +111,5 @@ void SplitTabSwapMenuModel::ExecuteComma
+       tab_strip_model_->GetSplitData(*split_id);
+   std::vector<tabs::TabInterface*> tabs_in_split = split_tab_data->ListTabs();
+-  CHECK_EQ(tabs_in_split.size(), 2U);
++  CHECK_GE(tabs_in_split.size(), 2U);
+ 
+   if (id == CommandId::kSwapStartTab) {
+--- a/chrome/browser/ui/tabs/split_tab_util.cc
++++ b/chrome/browser/ui/tabs/split_tab_util.cc
+@@ -10,4 +10,5 @@
+ #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
+ #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_source.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/split_tabs/split_tab_id.h"
+@@ -16,4 +17,61 @@
+ namespace split_tabs {
+ 
++void MoveTab(TabStripModel* model, tabs::TabInterface* source,
++             tabs::TabInterface* peer, int to) {
++  int from = model->GetIndexOfTab(source);
++  if (from != to || source->GetGroup() != peer->GetGroup()) {
++    model->MoveWebContentsAt(from, to, true, peer->GetGroup());
++  }
++}
++
++std::vector<int> MemberIndices(TabStripModel* model,
++                               const std::vector<tabs::TabInterface*>& tabs) {
++  std::vector<int> indices;
++  for (auto* tab : tabs) {
++    indices.push_back(model->GetIndexOfTab(tab));
++  }
++  std::ranges::sort(indices);
++  return indices;
++}
++
++void PlaceTab(TabStripModel* model, tabs::TabInterface* source,
++              tabs::TabInterface* destination) {
++  auto id = destination->GetSplit();
++  auto* data = id ? model->GetSplitData(*id) : nullptr;
++  auto members = data ? data->ListTabs()
++                      : std::vector<tabs::TabInterface*>{destination};
++  if (source->IsSplit() || source == destination || members.size() >= kMaxPanes) {
++    return;
++  }
++  const int last = model->GetIndexOfTab(members.back());
++  const int to = last + (model->GetIndexOfTab(source) > last);
++  members.push_back(source);
++  auto visual = data ? *data->visual_data() : SplitTabVisualData();
++  if (id) {
++    model->RemoveSplit(*id);
++  }
++  MoveTab(model, source, destination, to);
++  auto indices = MemberIndices(model, members);
++  if (id) {
++    model->RestoreSplit(*id, indices, visual);
++  } else {
++    model->AddToNewSplit(indices, visual, SplitTabCreatedSource::kDragAndDropTab);
++  }
++}
++
++void ExtractTab(TabStripModel* model, tabs::TabInterface* source) {
++  auto id = source->GetSplit().value();
++  auto* data = model->GetSplitData(id);
++  auto peers = data->ListTabs();
++  auto visual = *data->visual_data();
++  const int last = model->GetIndexOfTab(peers.back());
++  std::erase(peers, source);
++  model->RemoveSplit(id);
++  MoveTab(model, source, peers.front(), last);
++  if (peers.size() > 1) {
++    model->RestoreSplit(id, MemberIndices(model, peers), visual);
++  }
++}
++
+ int GetIndexOfLastActiveTab(TabStripModel* tab_strip_model,
+                             split_tabs::SplitTabId split_id) {
+@@ -52,5 +110,5 @@ SplitTabActiveLocation GetLastActiveTabL
+       tab_strip_model->GetSplitData(split_id);
+   std::vector<tabs::TabInterface*> tabs_in_split = split_tab_data->ListTabs();
+-  CHECK_EQ(tabs_in_split.size(), 2U);
++  CHECK_GE(tabs_in_split.size(), 2U);
+ 
+   const int last_active_index =
+--- a/chrome/browser/ui/tabs/split_tab_util.h
++++ b/chrome/browser/ui/tabs/split_tab_util.h
+@@ -6,5 +6,10 @@
+ #define CHROME_BROWSER_UI_TABS_SPLIT_TAB_UTIL_H_
+ 
++#include <vector>
++
+ class TabStripModel;
++namespace tabs {
++class TabInterface;
++}
+ 
+ namespace split_tabs {
+@@ -12,4 +17,18 @@ namespace split_tabs {
+ class SplitTabId;
+ 
++inline constexpr int kMaxPanes = 4;
++
++std::vector<int> MemberIndices(TabStripModel* model,
++                               const std::vector<tabs::TabInterface*>& tabs);
++void MoveTab(TabStripModel* model, tabs::TabInterface* source,
++             tabs::TabInterface* peer, int to);
++
++// Append an independent tab, preserving the destination group and layout.
++void PlaceTab(TabStripModel* model, tabs::TabInterface* source,
++              tabs::TabInterface* destination);
++
++// Move one pane after its former peers without separating the other panes.
++void ExtractTab(TabStripModel* model, tabs::TabInterface* source);
++
+ enum class SplitTabActiveLocation {
+   // In LTR languages, the starting location will be on the left half
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -365,4 +365,15 @@ void TabMenuModel::AppendAiModeItems(tab
+ void TabMenuModel::Build(tabs::TabHandle context_tab) {
+   tabs::TabInterface* context_tab_ptr = context_tab.Get();
++  if (auto id = context_tab_ptr->GetSplit()) {
++    auto* data = tab_strip_->GetSplitData(*id);
++    AddItem(TabStripModel::CommandSwapWithActiveSplit, u"Separate All Tabs");
++    AddItem(TabStripModel::CommandArrangeSplit,
++            data->visual_data()->split_layout() ==
++                    split_tabs::SplitTabLayout::kSideBySide
++                ? u"Arrange Tabs Vertically" : u"Arrange Tabs Horizontally");
++    AddItem(TabStripModel::CommandAddToSplit, u"Add Side by Side Tab");
++    SetEnabledAt(GetItemCount() - 1, data->ListTabs().size() < 4);
++    AddSeparator(ui::NORMAL_SEPARATOR);
++  }
+   if (tab_strip_->older_tabs_controller()->IsEnabled() &&
+       tabs::OlderTabsController::IsOlder(context_tab_ptr->GetContents())) {
+@@ -432,42 +443,13 @@ void TabMenuModel::Build(tabs::TabHandle
+ 
+   if (!context_tab_ptr->IsSplit()) {
+-    if (tab_strip_->GetActiveTab()->IsSplit()) {
+-      swap_with_split_submenu_ =
+-          std::make_unique<SplitTabSwapMenuModel>(tab_strip_, context_tab);
+-      AddSubMenuWithStringIdAndIcon(
+-          TabStripModel::CommandSwapWithActiveSplit,
+-          IDS_TAB_CXMENU_SWAP_WITH_ACTIVE_SPLIT, swap_with_split_submenu_.get(),
+-          ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
+-                                             ? kSplitSceneIcon
+-                                             : kSplitSceneOldIcon,
+-                                         ui::kColorMenuIcon, kTabMenuIconSize));
+-      const int swap_with_split_index = GetItemCount() - 1;
+-      SetEnabledAt(swap_with_split_index, num_tabs == 1);
+-      SetElementIdentifierAt(swap_with_split_index, kSwapSplitTabsMenuItem);
+-    } else {
+-      AddItemWithIcon(
+-          TabStripModel::CommandAddToSplit,
+-          l10n_util::GetPluralStringFUTF16(
+-              IDS_TAB_CXMENU_ADD_TABS_TO_SPLIT_VIEW, num_tabs),
+-          ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
+-                                             ? kSplitSceneIcon
+-                                             : kSplitSceneOldIcon,
+-                                         ui::kColorMenuIcon, kTabMenuIconSize));
+-      const int add_to_split_index = GetItemCount() - 1;
+-      SetEnabledAt(add_to_split_index, num_tabs == 1 || num_tabs == 2);
+-      SetElementIdentifierAt(add_to_split_index, kSplitTabsMenuItem);
+-    }
+-  } else {
+-    arrange_split_view_submenu_ = std::make_unique<SplitTabMenuModel>(
+-        tab_strip_, SplitTabMenuModel::MenuSource::kTabContextMenu,
+-        context_tab);
+-    AddSubMenuWithStringIdAndIcon(
+-        TabStripModel::CommandArrangeSplit, IDS_TAB_CXMENU_ARRANGE_SPLIT,
+-        arrange_split_view_submenu_.get(),
++    AddItemWithIcon(
++        TabStripModel::CommandAddToSplit,
++        context_tab_ptr->IsActivated() ? u"Add Side by Side Tab"
++                                       : u"Move Tab to Side by Side",
+         ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
+                                            ? kSplitSceneIcon
+                                            : kSplitSceneOldIcon,
+                                        ui::kColorMenuIcon, kTabMenuIconSize));
+-    SetElementIdentifierAt(GetItemCount() - 1, kArrangeSplitTabsMenuItem);
++    SetElementIdentifierAt(GetItemCount() - 1, kSplitTabsMenuItem);
+   }
+ 
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -70,4 +70,5 @@
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/older_tabs_controller.h"
++#include "chrome/browser/ui/tabs/split_tab_util.h"
+ #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+@@ -1899,5 +1900,6 @@ void TabStripModel::DeselectTabAt(int in
+     return;
+   } else if (selection_model_.size() == 1 ||
+-             (selection_model_.size() == 2 && tab->GetSplit().has_value())) {
++             (tab->GetSplit() && selection_model_.size() ==
++                 GetSplitData(*tab->GetSplit())->ListTabs().size())) {
+     // One tab must be selected and this tab is currently selected so we can't
+     // unselect it.
+@@ -2333,5 +2335,7 @@ void TabStripModel::ReverseTabsInSplit(s
+   const int index_of_first_tab_in_split = GetIndexOfTab(first_tab);
+   MoveTabToIndexImpl(index_of_first_tab_in_split,
+-                     index_of_first_tab_in_split + 1, first_tab->GetGroup(),
++                     index_of_first_tab_in_split +
++                         GetSplitData(split_id)->ListTabs().size() - 1,
++                     first_tab->GetGroup(),
+                      first_tab->IsPinned(), false);
+ }
+@@ -2343,5 +2347,5 @@ split_tabs::SplitTabId TabStripModel::Ad
+   ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+ 
+-  CHECK(indices.size() == 1u || indices.size() == 2u)
++  CHECK(!indices.empty() && indices.size() <= split_tabs::kMaxPanes)
+       << "Invalid index count: " << indices.size();
+ 
+@@ -2390,5 +2394,5 @@ void TabStripModel::RestoreSplit(split_t
+   ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+   CHECK(std::ranges::is_sorted(indices));
+-  CHECK_EQ(indices.size(), 2u);
++  CHECK(indices.size() >= 2 && indices.size() <= split_tabs::kMaxPanes);
+ 
+   // Ideally these are consecutive indices from the restore flow and the pivot
+@@ -3296,5 +3300,11 @@ bool TabStripModel::IsContextMenuCommand
+       return SupportsTabGroups();
+ 
+-    case CommandAddToSplit:
++    case CommandAddToSplit: {
++      auto split = context_tab_ptr->GetSplit();
++      if (!split) {
++        split = GetActiveTab()->GetSplit();
++      }
++      return !split || GetSplitData(*split)->ListTabs().size() < split_tabs::kMaxPanes;
++    }
+     case CommandSwapWithActiveSplit:
+       return GetActiveTab() &&
+@@ -3745,24 +3755,32 @@ void TabStripModel::ExecuteContextMenuCo
+ 
+     case CommandAddToSplit: {
+-      ExecuteAddToNewSplitCommand(context_tab,
+-                                  split_tabs::SplitTabLayout::kSideBySide);
++      if (!IsContextMenuCommandEnabled(context_tab, command_id)) {
++        return;
++      }
++      if (context_tab_ptr->IsSplit() || context_tab_ptr == GetActiveTab()) {
++        ActivateTabAt(GetIndexOfTab(context_tab_ptr));
++        delegate_->NewSplitTab({}, split_tabs::SplitTabLayout::kSideBySide,
++                               split_tabs::SplitTabCreatedSource::kTabContextMenu);
++      } else if (GetActiveTab()->IsSplit()) {
++        split_tabs::PlaceTab(this, context_tab_ptr, GetActiveTab());
++      } else {
++        ExecuteAddToNewSplitCommand(context_tab,
++                                    split_tabs::SplitTabLayout::kSideBySide);
++      }
+       break;
+     }
+-
+     case CommandSwapWithActiveSplit: {
+-      base::UmaHistogramCounts1000(
+-          "Tab.ContextMenu.SwapWithActiveSplit.SelectedTabsCount",
+-          selection_model_.size());
+-      // Do nothing. The submenu's delegate will invoke the correct subcommand
+-      // later.
++      if (auto id = context_tab_ptr->GetSplit()) {
++        RemoveSplit(*id);
++      }
+       break;
+     }
+-
+     case CommandArrangeSplit: {
+-      base::UmaHistogramCounts1000(
+-          "Tab.ContextMenu.ArrangeSplit.SelectedTabsCount",
+-          selection_model_.size());
+-      // Do nothing. The submenu's delegate will invoke the correct subcommand
+-      // later.
++      if (auto id = context_tab_ptr->GetSplit()) {
++        using Layout = split_tabs::SplitTabLayout;
++        const auto layout = GetSplitData(*id)->visual_data()->split_layout();
++        UpdateSplitLayout(*id, layout == Layout::kSideBySide
++                                   ? Layout::kStacked : Layout::kSideBySide);
++      }
+       break;
+     }
+@@ -6019,13 +6037,7 @@ void TabStripModel::MoveTabToIndexImpl(
+   }
+ 
+-  // TODO(crbug.com/469501104): Make MoveTabRecursive support splits, then
+-  // replace ReverseSplit with it.
+   TabStripSelectionChange selection(GetActiveTab(),
+                                     selection_model().GetListSelectionModel());
+-  if (move_within_split) {
+-    contents_data_->ReverseSplit(tab->GetSplit().value());
+-  } else {
+-    contents_data_->MoveTabRecursive(initial_index, final_index, group, pin);
+-  }
++  contents_data_->MoveTabRecursive(initial_index, final_index, group, pin);
+ 
+   UpdateSelectionModelForMove(initial_index, final_index, select_after_move);
+@@ -7132,5 +7144,5 @@ void TabStripModel::CreateHistoricalSpli
+     }
+     for (const auto& [split_id, count] : split_closing_counts) {
+-      if (count == 2) {
++      if (count == 2 && GetSplitData(split_id)->ListTabs().size() == 2) {
+         delegate_->CreateHistoricalSplit(split_id);
+       }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -3464,6 +3464,8 @@ void BrowserView::OnActiveTabChanged(con
+     }
+ 
+-    multi_contents_view_->GetInactiveContentsView()->SetWebContents(nullptr);
+-    active_contents_view->SetWebContents(nullptr);
++    multi_contents_view_->ExecuteOnEachVisibleContentsView(
++        base::BindRepeating([](ContentsWebView* view) {
++          view->SetWebContents(nullptr);
++        }));
+   }
+ 
+@@ -5990,4 +5992,5 @@ void BrowserView::ShowSplitView(bool foc
+   std::vector<tabs::TabInterface*> split_tabs = split_data->ListTabs();
+ 
++  multi_contents_view_->SetPaneCount(split_tabs.size());
+   for (size_t i = 0; tabs::TabInterface* tab : split_tabs) {
+     multi_contents_view_->SetWebContentsAtIndex(tab->GetContents(), i++);
+@@ -6039,5 +6042,9 @@ void BrowserView::UpdateActiveTabInSplit
+   // focus change e.g. using tab shortcuts and in these cases update focus.
+   if (GetWidget()->IsActive() &&
+-      multi_contents_view_->GetInactiveContentsView()->HasFocus()) {
++      std::ranges::any_of(multi_contents_view_->contents_container_views(),
++                          [](const auto& pane) {
++                            return pane->contents_view()->HasFocus();
++                          }) &&
++      !multi_contents_view_->GetActiveContentsView()->HasFocus()) {
+     multi_contents_view_->GetActiveContentsView()->RequestFocus();
+   }
+@@ -6049,6 +6056,6 @@ bool BrowserView::IsTabChangeInSplitView
+          multi_contents_view_->GetActiveContentsView()->web_contents() ==
+              old_contents &&
+-         multi_contents_view_->GetInactiveContentsView()->web_contents() ==
+-             new_contents;
++         new_contents && old_contents != new_contents &&
++         multi_contents_view_->GetContentsContainerViewFor(new_contents);
+ }
+ 
+@@ -6097,10 +6104,8 @@ void BrowserView::MaybeUpdateStoredFocus
+ std::vector<ContentsWebView*> BrowserView::GetAllVisibleContentsWebViews() {
+   std::vector<ContentsWebView*> contents_views;
+-  contents_views.push_back(multi_contents_view_->GetActiveContentsView());
+-  ContentsWebView* inactive_contents_view =
+-      multi_contents_view_->GetInactiveContentsView();
+-  if (multi_contents_view_->IsInSplitView()) {
+-    contents_views.push_back(inactive_contents_view);
+-  }
++  multi_contents_view_->ExecuteOnEachVisibleContentsView(
++      base::BindRepeating([](std::vector<ContentsWebView*>* views,
++                             ContentsWebView* view) { views->push_back(view); },
++                          &contents_views));
+   return contents_views;
+ }
+--- a/chrome/browser/ui/views/frame/contents_web_view.cc
++++ b/chrome/browser/ui/views/frame/contents_web_view.cc
+@@ -64,4 +64,17 @@ WebContentsCloseHandler* ContentsWebView
+ }
+ 
++void ContentsWebView::SetSplitPlaceholder(bool placeholder) {
++  if (split_placeholder_ == placeholder) {
++    return;
++  }
++  split_placeholder_ = placeholder;
++  // Blink can replace the base color of about:blank in dark mode.
++  // Paint the native background while the command bar owns the pane.
++  holder()->SetVisible(!placeholder);
++  if (GetWidget()) {
++    UpdateBackgroundColor();
++  }
++}
++
+ void ContentsWebView::SetBackgroundVisible(bool background_visible) {
+   background_visible_ = background_visible;
+@@ -158,4 +171,7 @@ void ContentsWebView::OnLetterboxingChan
+ 
+ void ContentsWebView::SetWebContents(content::WebContents* web_contents) {
++  if (web_contents != this->web_contents()) {
++    SetSplitPlaceholder(false);
++  }
+   views::WebView::SetWebContents(web_contents);
+   if (web_contents == nullptr) {
+@@ -209,4 +225,9 @@ void ContentsWebView::DidGetUserInteract
+ 
+ void ContentsWebView::UpdateBackgroundColor() {
++  if (split_placeholder_) {
++    layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
++        GetColorProvider()->GetColor(kColorNewTabPageBackground)));
++    return;
++  }
+   const SkColor color = GetColorProvider()->GetColor(
+       is_letterboxing() ? kColorWebContentsBackgroundLetterboxing
+--- a/chrome/browser/ui/views/frame/contents_web_view.h
++++ b/chrome/browser/ui/views/frame/contents_web_view.h
+@@ -43,4 +43,7 @@ class ContentsWebView : public views::We
+   void SetBackgroundVisible(bool background_visible);
+ 
++  // Show the theme behind the temporary blank tab during tab selection.
++  void SetSplitPlaceholder(bool placeholder);
++
+   const gfx::RoundedCornersF& GetBackgroundRadii() const;
+   void SetBackgroundRadii(const gfx::RoundedCornersF& radii);
+@@ -80,4 +83,5 @@ class ContentsWebView : public views::We
+   std::unique_ptr<WebContentsCloseHandler> web_contents_close_handler_;
+ 
++  bool split_placeholder_ = false;
+   bool background_visible_ = true;
+   bool is_animating_bounds_ = false;
+--- a/chrome/browser/ui/views/frame/multi_contents_resize_area.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_resize_area.cc
+@@ -8,5 +8,4 @@
+ #include "base/i18n/rtl.h"
+ #include "base/numerics/safe_conversions.h"
+-#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/tabs/split_tab_menu_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+@@ -21,5 +20,4 @@
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+-#include "ui/views/background.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+@@ -30,5 +28,4 @@
+ 
+ namespace {
+-constexpr int kHandleCornerRadius = 2;
+ constexpr int kHandleOffAxisSize = 24;
+ constexpr int kResizeIncrement = 50;
+@@ -42,6 +39,6 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(Mu
+ 
+ MultiContentsResizeHandle::MultiContentsResizeHandle() {
+-  // Cannot use `SOLID_COLOR_LAYER`, since resize handle has rounded corners,
+-  // and applying layer based rounded corners will clip the focus ring.
++  // Mouse resizing uses the cursor alone. Retain the accessible slider
++  // and its focus ring for keyboard navigation.
+   SetPaintToLayer(ui::LAYER_TEXTURED);
+   layer()->SetFillsBoundsOpaquely(false);
+@@ -55,12 +52,8 @@ MultiContentsResizeHandle::MultiContents
+   SetProperty(views::kElementIdentifierKey,
+               kMultiContentsResizeHandleElementId);
+-
+-  SetBackground(views::CreateRoundedRectBackground(
+-      kColorSidePanelHoverResizeAreaHandle, kHandleCornerRadius));
+ }
+ 
+ void MultiContentsResizeHandle::UpdateVisibility() {
+-  layer()->SetVisible(parent()->GetVisible() &&
+-                      (HasFocus() || parent()->IsMouseHovered()));
++  layer()->SetVisible(parent()->GetVisible() && HasFocus());
+ }
+ 
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -41,4 +41,8 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/views/background.h"
+ #include "content/public/common/url_constants.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -69,6 +73,155 @@ bool IsTopChromeAttached(const BrowserVi
+ }
+ 
++// Paint a single device pixel over the trailing pane, independent of
++// the four-point hit target. Follow page changes, including dark mode.
++class PaneEdge : public views::Background, public content::WebContentsObserver {
++ public:
++  PaneEdge(views::View* handle, content::WebContents* page)
++      : WebContentsObserver(page), handle_(handle) {}
++
++  void OnBackgroundColorChanged() override { handle_->SchedulePaint(); }
++
++  void Paint(gfx::Canvas* canvas, views::View* view) const override {
++    const auto page_color = web_contents()
++        ? web_contents()->GetBackgroundColor().value_or(SK_ColorWHITE)
++        : SK_ColorWHITE;
++    const SkColor ink = color_utils::IsDark(page_color) ? SK_ColorWHITE
++                                                        : SK_ColorBLACK;
++    canvas->Save();
++    const float scale = canvas->UndoDeviceScaleFactor();
++    const int width = std::round(view->width() * scale);
++    const int height = std::round(view->height() * scale);
++    const gfx::Rect line = height > width
++        ? gfx::Rect(width / 2, 0, 1, height)
++        : gfx::Rect(0, height / 2, width, 1);
++    canvas->FillRect(line, SkColorSetA(ink, 0x33));
++    canvas->Restore();
++  }
++
++ private:
++  raw_ptr<views::View> handle_;
++};
++
++void SetPaneEdge(views::View* handle, content::WebContents* contents) {
++  if (!handle->layer()) {
++    handle->SetPaintToLayer();
++    handle->layer()->SetFillsBoundsOpaquely(false);
++  }
++  handle->SetBackground(std::make_unique<PaneEdge>(handle, contents));
++}
++
+ }  // namespace
+ 
++// Extra dividers keep normalized positions so window resizes retain the layout.
++class MultiContentsView::PaneDivider : public views::ResizeAreaDelegate,
++                                       public views::ResizeArea {
++ public:
++  PaneDivider(MultiContentsView* owner, int index)
++      : views::ResizeArea(this), owner_(owner), index_(index) {
++    SetVisible(false);
++  }
++
++  void OnResize(int amount, bool done) override {
++    const int n = owner_->pane_count_;
++    const int extent = owner_->GetResizeAxisComponent(owner_->size());
++    if (n < 3 || index_ >= n || !extent) {
++      return;
++    }
++    if (!start_) {
++      start_ = position_;
++    }
++    const auto& dividers = owner_->dividers_;
++    double left = index_ == 1 ? 0 : dividers[index_ - 2]->position_;
++    double right = index_ == n - 1 ? 1 : dividers[index_]->position_;
++    double limit = std::min(100.0 / extent, (right - left) / 3);
++    position_ = std::clamp(*start_ + double(amount) / extent,
++                           left + limit, right - limit);
++    if (done) {
++      start_.reset();
++    }
++    owner_->InvalidateLayout();
++  }
++
++  void Reset(int count) {
++    position_ = double(index_) / count;
++    start_.reset();
++    SetVisible(count > 2 && index_ < count);
++  }
++
++  double position() const { return position_; }
++
++ private:
++  raw_ptr<MultiContentsView> owner_;
++  int index_;
++  double position_ = 0;
++  std::optional<double> start_;
++};
++
++void MultiContentsView::ObservePane(ContentsContainerView* contents_container_view) {
++  auto& view_map = container_focusable_map_[contents_container_view];
++
++  auto* contents_view = contents_container_view->contents_view();
++  view_map[contents_view->GetClassName()] = contents_view;
++
++  contents_focused_subscriptions_.push_back(
++      contents_view->AddWebContentsFocusedCallback(base::BindRepeating(
++          &MultiContentsView::OnWebContentsFocused, base::Unretained(this))));
++
++  if (auto* footer = contents_container_view->new_tab_footer_view()) {
++    view_map[footer->GetClassName()] = footer;
++    contents_focused_subscriptions_.push_back(
++        footer->AddWebContentsFocusedCallback(base::BindRepeating(
++            &MultiContentsView::OnNtpFooterFocused, base::Unretained(this))));
++  }
++
++  if (auto* actor_overlay =
++          contents_container_view->actor_overlay_web_view()) {
++    view_map[actor_overlay->GetClassName()] = actor_overlay;
++    contents_focused_subscriptions_.push_back(
++        actor_overlay->AddWebContentsFocusedCallback(
++            base::BindRepeating(&MultiContentsView::OnActorOverlayFocused,
++                                base::Unretained(this))));
++  }
++
++  if (auto* read_anything_overlay =
++          contents_container_view->read_anything_immersive_overlay_view()) {
++    view_map[read_anything_overlay->GetClassName()] = read_anything_overlay;
++    contents_focused_subscriptions_.push_back(
++        read_anything_overlay->AddWebViewFocusedCallback(base::BindRepeating(
++            &MultiContentsView::OnReadAnythingOverlayFocused,
++            base::Unretained(this), base::Unretained(contents_container_view))));
++  }
++}
++
++void MultiContentsView::SetPaneCount(int count) {
++  CHECK_GE(count, 1);
++  CHECK_LE(count, 4);
++  if (count == pane_count_) {
++    return;
++  }
++  pane_count_ = count;
++  while (static_cast<int>(contents_container_views_.size()) < count) {
++    auto* pane = AddChildViewAt(
++        std::make_unique<ContentsContainerView>(browser_view_),
++        GetIndexOf(dividers_.front()).value());
++    contents_container_views_.push_back(pane);
++    ObservePane(pane);
++  }
++  for (size_t i = 2; i < contents_container_views_.size(); ++i) {
++    auto* pane = contents_container_views_[i].get();
++    if (i >= static_cast<size_t>(count)) {
++      pane->contents_view()->SetWebContents(nullptr);
++    }
++    pane->SetVisible(i < static_cast<size_t>(count));
++  }
++  resize_area_->SetBackground(nullptr);
++  for (auto& divider : dividers_) {
++    divider->SetBackground(nullptr);
++    divider->Reset(count);
++  }
++  resize_area_->SetVisible(count == 2);
++  InvalidateLayout();
++}
++
+ void MultiContentsView::ContentsSeparators::Reset() {
+   top_separator = nullptr;
+@@ -100,12 +253,19 @@ MultiContentsView::MultiContentsView(
+       ->set_is_primary_web_contents_for_window(true);
+ 
+-  resize_area_ = AddChildView(std::make_unique<MultiContentsResizeArea>(
+-      this, browser_view_->browser()->GetTabStripModel()));
+-  resize_area_->SetVisible(false);
+-
+   contents_container_views_.push_back(
+       AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
+   contents_container_views_[1]->SetVisible(false);
+ 
++  for (int i = 1; i < 4; ++i) {
++    auto divider = std::make_unique<PaneDivider>(this, i);
++    dividers_.push_back(divider.get());
++    AddChildView(std::unique_ptr<views::ResizeArea>(std::move(divider)));
++  }
++
++  // Keep the hit target above both web views even after swapping panes.
++  resize_area_ = AddChildView(std::make_unique<MultiContentsResizeArea>(
++      this, browser_view_->browser()->GetTabStripModel()));
++  resize_area_->SetVisible(false);
++
+   drop_target_view_ =
+       AddChildView(std::make_unique<MultiContentsDropTargetView>());
+@@ -143,38 +303,6 @@ MultiContentsView::MultiContentsView(
+   lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
+ 
+-  for (auto& contents_container_view : contents_container_views_) {
+-    auto& view_map = container_focusable_map_[contents_container_view];
+-
+-    auto* contents_view = contents_container_view->contents_view();
+-    view_map[contents_view->GetClassName()] = contents_view;
+-
+-    contents_focused_subscriptions_.push_back(
+-        contents_view->AddWebContentsFocusedCallback(base::BindRepeating(
+-            &MultiContentsView::OnWebContentsFocused, base::Unretained(this))));
+-
+-    if (auto* footer = contents_container_view->new_tab_footer_view()) {
+-      view_map[footer->GetClassName()] = footer;
+-      contents_focused_subscriptions_.push_back(
+-          footer->AddWebContentsFocusedCallback(base::BindRepeating(
+-              &MultiContentsView::OnNtpFooterFocused, base::Unretained(this))));
+-    }
+-
+-    if (auto* actor_overlay =
+-            contents_container_view->actor_overlay_web_view()) {
+-      view_map[actor_overlay->GetClassName()] = actor_overlay;
+-      contents_focused_subscriptions_.push_back(
+-          actor_overlay->AddWebContentsFocusedCallback(
+-              base::BindRepeating(&MultiContentsView::OnActorOverlayFocused,
+-                                  base::Unretained(this))));
+-    }
+-
+-    if (auto* read_anything_overlay =
+-            contents_container_view->read_anything_immersive_overlay_view()) {
+-      view_map[read_anything_overlay->GetClassName()] = read_anything_overlay;
+-      contents_focused_subscriptions_.push_back(
+-          read_anything_overlay->AddWebViewFocusedCallback(base::BindRepeating(
+-              &MultiContentsView::OnReadAnythingOverlayFocused,
+-              base::Unretained(this), contents_container_view)));
+-    }
++  for (auto& pane : contents_container_views_) {
++    ObservePane(pane);
+   }
+ 
+@@ -201,4 +329,5 @@ MultiContentsView::~MultiContentsView()
+   // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
+   // dangling pointers.
++  dividers_.clear();
+   container_focusable_map_.clear();
+   contents_container_views_.clear();
+@@ -271,6 +400,15 @@ MultiContentsView::GetFocusableViewsMapF
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void MultiContentsView::SetPeekReservedWidth(int width) {
++  if (peek_reserved_width_ != width) {
++    peek_reserved_width_ = width;
++    InvalidateLayout();
++  }
++}
++#endif
++
+ bool MultiContentsView::IsInSplitView() const {
+-  return resize_area_->GetVisible();
++  return contents_container_views_[1]->GetVisible();
+ }
+ 
+@@ -278,11 +416,18 @@ void MultiContentsView::SetWebContentsAt
+     content::WebContents* web_contents,
+     int index) {
+-  CHECK(index >= 0 && index < 2);
++  CHECK(index >= 0 && index < 4);
+   contents_container_views_[index]->contents_view()->SetWebContents(
+       web_contents);
+ 
++  if (index > 0) {
++    if (pane_count_ > 2) {
++      SetPaneEdge(dividers_[index - 1], web_contents);
++    } else {
++      SetPaneEdge(resize_area_, web_contents);
++    }
++  }
+   if (index == 1 && !contents_container_views_[1]->GetVisible()) {
+     contents_container_views_[1]->SetVisible(true);
+-    resize_area_->SetVisible(true);
++    resize_area_->SetVisible(pane_count_ <= 2);
+     UpdateContentsBorderAndOverlay();
+   }
+@@ -302,5 +447,5 @@ void MultiContentsView::ShowSplitView(
+     visual_data_ = visual_data;
+     contents_container_views_[1]->SetVisible(true);
+-    resize_area_->SetVisible(true);
++    resize_area_->SetVisible(pane_count_ <= 2);
+     resize_area_->SetLayout(visual_data.split_layout());
+     UpdateContentsBorderAndOverlay();
+@@ -317,6 +462,9 @@ void MultiContentsView::CloseSplitView()
+ 
+   if (active_index_ != 0) {
+-    SwapContentsInSplitView();
++    std::swap(contents_container_views_[0],
++              contents_container_views_[active_index_]);
++    active_index_ = 0;
+   }
++  SetPaneCount(1);
+   contents_container_views_[1]->contents_view()->SetWebContents(nullptr);
+   contents_container_views_[1]->SetVisible(false);
+@@ -332,16 +480,30 @@ void MultiContentsView::CloseSplitView()
+ 
+ void MultiContentsView::SwapContentsInSplitView() {
+-  // Reorder the child views so that focus order will be consistent with
+-  // contents_container_views_.
+-  ContentsContainerView* start_view = contents_container_views_[0];
+-  ContentsContainerView* end_view = contents_container_views_[1];
+-  size_t start_view_child_index = GetIndexOf(start_view).value();
+-  size_t end_view_child_index = GetIndexOf(end_view).value();
+-  ReorderChildView(start_view, end_view_child_index);
+-  ReorderChildView(end_view, start_view_child_index);
+-
+-  std::swap(contents_container_views_[0], contents_container_views_[1]);
+-
+-  active_index_ = active_index_ == 0 ? 1 : 0;
++  // Keep each live page mounted in its container while moving it.
++  auto* model = browser_view_->browser()->GetTabStripModel();
++  auto* active = GetActiveContentsContainerView();
++  auto first = contents_container_views_.begin();
++  const int count = pane_count_;
++  std::ranges::sort(first, first + count, {}, [model](const auto& pane) {
++    return model->GetIndexOfWebContents(pane->contents_view()->web_contents());
++  });
++  const size_t start = GetIndexOf(background_view_).value() + 1;
++  for (int i = 0; i < count; ++i) {
++    auto* pane = contents_container_views_[i].get();
++    ReorderChildView(pane, start + i);
++    if (pane == active) {
++      active_index_ = i;
++    }
++  }
++  for (int i = 1; i < count; ++i) {
++    auto* page = contents_container_views_[i]->contents_view()->web_contents();
++    if (count == 2) {
++      SetPaneEdge(resize_area_, page);
++    } else {
++      SetPaneEdge(dividers_[i - 1], page);
++    }
++  }
++  UpdateContentsBorderAndOverlay();
++  InvalidateLayout();
+ }
+ 
+@@ -349,10 +511,14 @@ void MultiContentsView::SetActiveIndex(i
+   // Index should never be less than 0 or equal to or greater than the total
+   // number of contents views.
+-  CHECK(index >= 0 && index < 2);
++  CHECK(index >= 0 && index < 4);
+   // We will only activate a visible contents view.
+   CHECK(contents_container_views_[index]->GetVisible());
+   active_index_ = index;
+   GetActiveContentsView()->set_is_primary_web_contents_for_window(true);
+-  GetInactiveContentsView()->set_is_primary_web_contents_for_window(false);
++  for (auto& pane : contents_container_views_) {
++    if (pane->contents_view() != GetActiveContentsView()) {
++      pane->contents_view()->set_is_primary_web_contents_for_window(false);
++    }
++  }
+   UpdateContentsBorderAndOverlay();
+ }
+@@ -506,5 +672,5 @@ void MultiContentsView::OnWebContentsFoc
+     // Check whether the widget is visible as otherwise during browser hide,
+     // inactive web contents gets focus. See crbug.com/419335827
+-    if (GetInactiveContentsView()->web_contents() == web_view->web_contents() &&
++    if (GetActiveContentsView() != web_view &&
+         GetWidget()->IsVisible()) {
+       delegate_->WebContentsFocused(web_view->web_contents());
+@@ -518,8 +684,8 @@ void MultiContentsView::OnActorOverlayFo
+       if (contents_container_view->actor_overlay_web_view() &&
+           contents_container_view->actor_overlay_web_view() == web_view &&
+-          GetInactiveContentsView() ==
++          GetActiveContentsView() !=
+               contents_container_view->contents_view()) {
+         return delegate_->WebContentsFocused(
+-            GetInactiveContentsView()->web_contents());
++            contents_container_view->contents_view()->web_contents());
+       }
+     }
+@@ -532,8 +698,8 @@ void MultiContentsView::OnNtpFooterFocus
+       if (contents_container_view->new_tab_footer_view() &&
+           contents_container_view->new_tab_footer_view() == web_view &&
+-          GetInactiveContentsView() ==
++          GetActiveContentsView() !=
+               contents_container_view->contents_view()) {
+         return delegate_->WebContentsFocused(
+-            GetInactiveContentsView()->web_contents());
++            contents_container_view->contents_view()->web_contents());
+       }
+     }
+@@ -545,5 +711,5 @@ void MultiContentsView::OnReadAnythingOv
+     views::WebView* web_view) {
+   if (IsInSplitView() && GetWidget()->IsVisible()) {
+-    if (GetInactiveContentsContainerView() == container) {
++    if (GetActiveContentsContainerView() != container) {
+       delegate_->WebContentsFocused(container->contents_view()->web_contents());
+     }
+@@ -597,4 +763,43 @@ views::ProposedLayout MultiContentsView:
+ #endif
+   }
++  if (pane_count_ > 2) {
++    const bool across = GetSplitLayout() == split_tabs::SplitTabLayout::kSideBySide;
++    const int extent = GetResizeAxisComponent(available_space.size());
++    int start = 0;
++    for (int i = 0; i < pane_count_; ++i) {
++      int end = extent;
++      if (i + 1 < pane_count_) {
++        auto* divider = dividers_[i].get();
++        divider->set_axis(across ? views::ResizeArea::Axis::kHorizontal
++                                 : views::ResizeArea::Axis::kVertical);
++        end = std::round(extent * divider->position());
++        gfx::Rect hit = available_space;
++        if (across) {
++          hit.set_x(hit.x() + end - 2);
++          hit.set_width(4);
++        } else {
++          hit.set_y(hit.y() + end - 2);
++          hit.set_height(4);
++        }
++        layouts.child_layouts.emplace_back(divider, true, hit);
++      }
++      gfx::Rect pane = available_space;
++      if (across) {
++        pane.set_x(pane.x() + start);
++        pane.set_width(end - start);
++      } else {
++        pane.set_y(pane.y() + start);
++        pane.set_height(end - start);
++      }
++      layouts.child_layouts.emplace_back(contents_container_views_[i].get(),
++                                         true, pane);
++      start = end;
++    }
++    layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
++                                       lens_overlay_view_->GetVisible(),
++                                       gfx::Rect(width, height));
++    layouts.host_size = gfx::Size(width, height);
++    return layouts;
++  }
+   ViewSizes sizes = GetViewSizes(available_space);
+ 
+@@ -616,4 +821,17 @@ views::ProposedLayout MultiContentsView:
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (!is_in_split && peek_reserved_width_) {
++    start_rect.set_width(std::max(0, start_rect.width() - peek_reserved_width_));
++  }
++  // The divider occupies no layout space. Overlay two points on each pane.
++  if (IsInSplitView()) {
++    if (GetSplitLayout() == split_tabs::SplitTabLayout::kSideBySide) {
++      resize_rect.Outset(gfx::Outsets::VH(0, 2));
++    } else {
++      resize_rect.Outset(gfx::Outsets::VH(2, 0));
++    }
++  }
++#endif
+   layouts.child_layouts.emplace_back(contents_container_views_[0].get(),
+                                      contents_container_views_[0]->GetVisible(),
+@@ -834,7 +1052,9 @@ MultiContentsView::ViewSizes MultiConten
+     CHECK(contents_container_views_[0]->GetVisible() &&
+           contents_container_views_[1]->GetVisible());
++#if !BUILDFLAG(IS_MAC)
+     sizes.resize = GetSplitLayout() == split_tabs::SplitTabLayout::kSideBySide
+                        ? resize_area_->GetPreferredSize().width()
+                        : resize_area_->GetPreferredSize().height();
++#endif
+     sizes.start = std::round(visual_data_.split_ratio() *
+                              (available_size - sizes.resize));
+@@ -948,5 +1168,5 @@ void MultiContentsView::UpdateContentsBo
+     const bool is_last_view =
+         !is_in_split ||
+-        contents_container_view == contents_container_views_.back();
++        contents_container_view == contents_container_views_[pane_count_ - 1];
+     const bool is_single_contents_view =
+         !is_in_split && contents_container_view->GetVisible();
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -94,4 +94,8 @@ class MultiContentsView
+   // Returns true if more than one WebContents is displayed.
+   bool IsInSplitView() const;
++#if BUILDFLAG(IS_MAC)
++  // Reserve space for a link preview until it becomes a real second pane.
++  void SetPeekReservedWidth(int width);
++#endif
+ 
+   // Show the split view without set any WebContents and update the size and
+@@ -109,8 +113,5 @@ class MultiContentsView
+   void SwapContentsInSplitView();
+ 
+-  // Assigns the given |web_contents| to the ContentsContainerView's
+-  // ContentsWebView at |index| in contents_container_views_. |index| must be
+-  // either 0 or 1 as we currently only support two contents. If |index| is 1
+-  // and we are not currently in a split view, displays the split views.
++  void SetPaneCount(int count);
+   void SetWebContentsAtIndex(content::WebContents* web_contents, int index);
+ 
+@@ -230,4 +231,7 @@ class MultiContentsView
+ 
+  private:
++#if BUILDFLAG(IS_MAC)
++  int peek_reserved_width_ = 0;
++#endif
+   FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest, DropTargetLayout);
+   FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest,
+@@ -348,4 +352,8 @@ class MultiContentsView
+ 
+   // The index in contents_views_ of the active contents view.
++  void ObservePane(ContentsContainerView* pane);
++  class PaneDivider;
++  std::vector<raw_ptr<PaneDivider>> dividers_;
++  int pane_count_ = 1;
+   int active_index_ = 0;
+ 
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -19,5 +19,8 @@
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_header_view.h"
+@@ -183,4 +186,33 @@ void DraggedTabsContainer::ApplyUpdatesF
+ }
+ 
++views::View* DraggedTabsContainer::RowAtDragPoint(
++    gfx::Point point,
++    const views::View* source,
++    gfx::Rect* bounds) const {
++  for (const auto& child : GetLayoutForDrag().child_layouts) {
++    auto* view = child.child_view.get();
++    if (!child.visible || view == source || !view->IsDrawn()) {
++      continue;
++    }
++    const gfx::Rect row = host_view_->GetMirroredRect(child.bounds);
++    if (!row.Contains(point)) {
++      continue;
++    }
++    if (auto* group = views::AsViewClass<TabGroupView>(view)) {
++      auto* hit = group->RowAtDragPoint(point - row.OffsetFromOrigin(),
++                                        source, bounds);
++      if (hit) {
++        bounds->Offset(row.OffsetFromOrigin());
++        return hit;
++      }
++    } else if (views::IsViewClass<TabView>(view) ||
++               views::IsViewClass<SplitTabView>(view)) {
++      *bounds = row;
++      return view;
++    }
++  }
++  return nullptr;
++}
++
+ bool DraggedTabsContainer::CanPreviewIndividualTabDrop() const {
+   return collection_node_ && collection_node_->GetController() &&
+@@ -188,4 +220,11 @@ bool DraggedTabsContainer::CanPreviewInd
+ }
+ 
++// A whole split occupies one row but is not eligible for pinning.
++bool DraggedTabsContainer::CanPreviewRowDrop() const {
++  return CanPreviewIndividualTabDrop() ||
++         (drag_axes_ == DragAxes::kVerticalOnly && dragging_views_.size() == 1 &&
++          views::IsViewClass<SplitTabView>(dragging_views_.begin()->first.get()));
++}
++
+ void DraggedTabsContainer::SetDropPlaceholderBounds(
+     const gfx::Rect& bounds) const {
+@@ -196,6 +235,6 @@ void DraggedTabsContainer::PaintDropPlac
+   // Eligibility can expose an empty section's entry cue, but only the
+   // container currently handling the drag owns a highlighted tab-sized slot.
+-  if (!IsHandlingDrag() || !CanPreviewIndividualTabDrop() ||
+-      drop_placeholder_bounds_.IsEmpty()) {
++  if (!IsHandlingDrag() || !CanPreviewRowDrop() ||
++      GetDragHandler().HasSplitPreview() || drop_placeholder_bounds_.IsEmpty()) {
+     return;
+   }
+@@ -625,4 +664,7 @@ void DraggedTabsContainer::UpdateDraggin
+     const DraggedViewVisualData& visual_data,
+     const gfx::Rect& bounding_box_for_point) {
++  if (GetDragHandler().HasSplitPreview()) {
++    return;
++  }
+   if (visual_data.should_hide && !drag_start_animation_.is_animating()) {
+     return;
+@@ -633,6 +675,10 @@ void DraggedTabsContainer::UpdateDraggin
+   const gfx::Vector2d position = GetDraggingViewPositionForBounds(
+       dragged_view, bounding_box_for_point, visual_data.offset);
+-  transform.Translate(position.x() - dragged_view->GetMirroredX(),
+-                      position.y() - dragged_view->y());
++  // While a cell expands into a standalone row, the width tween also
++  // owns its x translation. Mouse and layout updates still supply y.
++  const float x = TabDragHandler::SplitPreviewWidth(dragged_view)
++                      ? dragged_view->GetTransform().To2dTranslation().x()
++                      : position.x() - dragged_view->GetMirroredX();
++  transform.Translate(x, position.y() - dragged_view->y());
+ 
+   dragged_view->SetTransform(transform);
+@@ -867,4 +913,15 @@ void DraggedTabsContainer::HandleTabDrag
+   if (CanPreviewIndividualTabDrop() && !drop_placeholder_bounds_.IsEmpty()) {
+     const auto& session = drag_handler.GetDragController()->GetSessionData();
++    // An off-center grab can carry the floating tab's center across a
++    // reorder threshold before the pointer reaches the adjacent split
++    // target. Keep the source slot until the pointer clears its row.
++    if (drag_axes_ == DragAxes::kVerticalOnly && drag_handler.HasSplitIntent() &&
++        point_in_container.x() >= drop_placeholder_bounds_.CenterPoint().x()) {
++      auto slot = drop_placeholder_bounds_;
++      slot.Outset(gfx::Outsets::VH(helium::kSidebarRowSpacing, 0));
++      if (slot.Contains(point_in_container)) {
++        return;
++      }
++    }
+     const gfx::Size size = drop_placeholder_bounds_.size();
+     target_bounds = gfx::Rect(
+@@ -895,5 +952,7 @@ void DraggedTabsContainer::HandleTabDrag
+   // Container entry may already have changed group membership before the
+   // reorder, so check the resulting destination even when `changed` is false.
+-  drag_handler.UpdateTabDragHaptics();
++  if (!drag_handler.HasSplitPreview()) {
++    drag_handler.UpdateTabDragHaptics();
++  }
+ #endif
+   if (changed) {
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+@@ -87,5 +87,12 @@ class DraggedTabsContainer : public TabD
+   bool IsNearPinnedTabGroupEntry(const gfx::Point& point_in_screen) const;
+ 
++  // Resolve nested groups in their final layout, independent of the
++  // transforms and temporary widths used for the floating presentation.
++  views::View* RowAtDragPoint(gfx::Point point,
++                              const views::View* source,
++                              gfx::Rect* bounds) const;
+   bool CanPreviewIndividualTabDrop() const;
++  bool CanPreviewRowDrop() const;
++  gfx::Rect DropPlaceholderBounds() const { return drop_placeholder_bounds_; }
+   void SetDropPlaceholderBounds(const gfx::Rect& bounds) const;
+   void PaintDropPlaceholder(gfx::Canvas* canvas) const;
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -42,5 +42,12 @@ SplitTabView::SplitTabView(TabCollection
+                                   TabView::kGlowHoverAnimationDuration)
+                             : nullptr) {
+-  SetLayoutManager(std::make_unique<views::DelegatingLayoutManager>(this));
++  auto layout = std::make_unique<views::DelegatingLayoutManager>(this);
++  if (orientation_ == TabStripOrientation::kVertical) {
++    SetLayoutManager(std::make_unique<TabCollectionAnimatingLayoutManager>(
++        std::move(layout), *this,
++        collection_node->GetController()->animation_coordinator()));
++  } else {
++    SetLayoutManager(std::move(layout));
++  }
+   if (orientation_ == TabStripOrientation::kHorizontal) {
+     SetEventTargeter(std::make_unique<views::ViewTargeter>(
+@@ -72,4 +79,16 @@ SplitTabView::SplitTabView(TabCollection
+ SplitTabView::~SplitTabView() = default;
+ 
++// During a reorder, animate the peers using the collection's normal
++// layout transition. The grabbed cell follows the pointer independently.
++bool SplitTabView::ShouldAnimateLayout() {
++  return std::ranges::any_of(children(), [](const auto& child) {
++    return TabDragHandler::IsSplitPreviewSource(child);
++  });
++}
++
++bool SplitTabView::IsViewDragging(const views::View& child) const {
++  return TabDragHandler::IsSplitPreviewSource(&child);
++}
++
+ void SplitTabView::OnThemeChanged() {
+   views::View::OnThemeChanged();
+@@ -160,5 +179,5 @@ std::optional<BrowserRootView::DropIndex
+   }
+ 
+-  CHECK_EQ(collection_node_->children().size(), 2ul);
++  CHECK_GE(collection_node_->children().size(), 2ul);
+ 
+   const auto& start_node = collection_node_->children()[0];
+@@ -166,5 +185,5 @@ std::optional<BrowserRootView::DropIndex
+       start_node->view(), this,
+       start_node->view()->GetLocalBounds().CenterPoint());
+-  const auto& end_node = collection_node_->children()[1];
++  const auto& end_node = collection_node_->children().back();
+   gfx::Point end_loc = views::View::ConvertPointToTarget(
+       end_node->view(), this, end_node->view()->GetLocalBounds().CenterPoint());
+@@ -189,5 +208,6 @@ void SplitTabView::ShowHover(TabStyle::S
+   for (views::View* child : children()) {
+     if (auto* tab_view = views::AsViewClass<TabView>(child)) {
+-      tab_view->UpdateHovered(true);
++      tab_view->UpdateHovered(orientation_ != TabStripOrientation::kVertical ||
++                              tab_view->IsMouseHovered());
+       tab_view->SchedulePaint();
+       radial_highlight_opacity = tab_view->radial_highlight_opacity();
+@@ -316,5 +336,5 @@ views::ProposedLayout SplitTabView::Calc
+   // Layout children horizontally side-by-side in order.
+   int x = 0;
+-  int first_child_width = 0;
++  const int count = children.size();
+   for (size_t i = 0; i < children.size(); ++i) {
+     views::View* child = children[i];
+@@ -328,10 +348,9 @@ views::ProposedLayout SplitTabView::Calc
+         bounds.set_width(size_bounds.width().value());
+       } else {
+-        const int available_width = size_bounds.width().value() + tab_overlap;
+-        bounds.set_width(i == 0 ? std::floor(available_width / 2)
+-                                : available_width - first_child_width);
++        const int step = size_bounds.width().value() - tab_overlap;
++        bounds.set_width(step * static_cast<int>(i + 1) / count - x +
++                         tab_overlap);
+       }
+     }
+-    first_child_width = bounds.width();
+     if (i < children.size() - 1) {
+       x += bounds.width() - tab_overlap;
+@@ -354,5 +373,5 @@ views::ProposedLayout SplitTabView::Calc
+   const auto children = collection_node_ ? collection_node_->GetDirectChildren()
+                                          : TabCollectionNode::ChildViews();
+-  if (children.size() != 2) {
++  if (children.size() < 2) {
+     layouts.host_size = gfx::Size(0, 0);
+     return layouts;
+@@ -367,28 +386,16 @@ views::ProposedLayout SplitTabView::Calc
+   // fill available width. If unbounded or uncollapsed and both children fit on
+   // one row they will share it, otherwise they will be stacked vertically.
+-  if (!size_bounds.width().is_bounded() ||
+-      (!collapsed_ &&
+-       size_bounds.width().value() >=
+-           static_cast<int>(
+-               GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth) *
+-               children.size()))) {
++  if (!size_bounds.width().is_bounded() || !collapsed_) {
+     int x = 0;
++    int remaining = children.size();
++    const int gap = kSplitViewGap - 2 * border_thickness;
+     for (auto* child : children) {
+-      bool is_first_child = x == 0;
+-      gfx::Rect bounds = gfx::Rect(child->GetPreferredSize());
++      gfx::Rect bounds(child->GetPreferredSize());
+       bounds.set_x(x);
+-      // Fill available width if bounded.
+       if (size_bounds.width().is_bounded()) {
+-        // Split available space between the two children. Once this calculation
+-        // is done for the first child, the second fills the remaining space.
+-        bounds.set_width(
+-            is_first_child ? (std::floor(size_bounds.width().value() +
+-                                         2 * border_thickness - kSplitViewGap) /
+-                              2)
+-                           : size_bounds.width().value() - x);
++        bounds.set_width(CellWidth(size_bounds.width().value() - x,
++                                   remaining, gap));
+       }
+-      // Advance x position by child width, accounting for any border and gap.
+-      x += bounds.width() - 2 * border_thickness +
+-           (is_first_child ? kSplitViewGap : 0);
++      x += bounds.width() + (--remaining ? gap : 0);
+       height = std::max(height, bounds.height());
+       layouts.child_layouts.emplace_back(child, child->GetVisible(), bounds);
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.h
+@@ -6,4 +6,6 @@
+ #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_SPLIT_TAB_VIEW_H_
+ 
++#include <algorithm>
++
+ #include "base/callback_list.h"
+ #include "base/functional/function_ref.h"
+@@ -11,4 +13,5 @@
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/views/frame/browser_root_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_z_order_manager.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+@@ -28,5 +31,6 @@ enum class VerticalTabStripCollapseState
+ // with tab views within the split.
+ class SplitTabView : public TabCollectionZOrderManager,
+-                     public views::LayoutDelegate {
++                     public views::LayoutDelegate,
++                     public TabCollectionAnimatingLayoutManager::Delegate {
+   METADATA_HEADER(SplitTabView, TabCollectionZOrderManager)
+ 
+@@ -36,4 +40,8 @@ class SplitTabView : public TabCollectio
+   static constexpr int kSplitViewGap = 2;
+ 
++  static int CellWidth(int width, int count, int gap = kSplitViewGap) {
++    return std::max(0, (width - gap * (count - 1)) / count);
++  }
++
+   explicit SplitTabView(TabCollectionNode* collection_node);
+   SplitTabView(const SplitTabView&) = delete;
+@@ -73,4 +81,6 @@ class SplitTabView : public TabCollectio
+ 
+  private:
++  bool ShouldAnimateLayout() override;
++  bool IsViewDragging(const views::View& child) const override;
+   void ResetCollectionNode();
+   void OnDataChanged();
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -4,4 +4,5 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
++#include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ 
+ #include <algorithm>
+@@ -36,4 +37,6 @@ DEFINE_UI_CLASS_PROPERTY_KEY(bool,
+ namespace {
+ 
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kSettlingDrag, false)
++
+ // Views of removed TabCollectionNodes may temporarily remain in the View tree
+ // to allow them to animate-out. This property is used to ensure these views
+@@ -488,4 +491,7 @@ void TabCollectionAnimatingLayoutManager
+         }
+       }
++      if (int width = TabDragHandler::SplitPreviewWidth(child.child_view)) {
++        child.bounds.set_width(width);
++      }
+     }
+     ApplyLayout(presentation);
+@@ -654,4 +660,8 @@ views::SizeBounds TabCollectionAnimating
+   }
+ 
++  if (int width = TabDragHandler::SplitPreviewWidth(host_view())) {
++    return views::SizeBounds(width, {});
++  }
++
+   // Calculate the target layout with unbounded height for vertical or
+   // horizontal-wrapping-vertically axes, or bounded by available parent width
+@@ -785,4 +795,33 @@ void TabCollectionAnimatingLayoutManager
+ }
+ 
++void TabCollectionAnimatingLayoutManager::AnimateFrom(
++    views::View* child, const gfx::Rect& screen_bounds, bool foreground) {
++  if (!target_layout_.GetLayoutFor(child) || screen_bounds.IsEmpty() ||
++      !gfx::Animation::ShouldRenderRichAnimation()) {
++    return;
++  }
++  animation_coordinator_->StartOrUpdateAnimation(this);
++  auto* start = starting_layout_.GetLayoutFor(child);
++  if (!start) {
++    starting_layout_.child_layouts.push_back(*target_layout_.GetLayoutFor(child));
++    start = &starting_layout_.child_layouts.back();
++  }
++  start->bounds = views::View::ConvertRectFromScreen(host_view(), screen_bounds);
++  SetStartingLayout(starting_layout_);
++  if (foreground) {
++    AcquireLayoutAnimationLayer(child);
++    child->SetProperty(kSettlingDrag, true);
++    if (auto* layer = child->layer(); layer && layer->parent()) {
++      layer->parent()->StackAtTop(layer);
++    }
++    child->SchedulePaint();
++  }
++  OnAnimationProgressed();
++}
++
++bool TabCollectionAnimatingLayoutManager::IsSettlingDrag(const views::View* child) {
++  return child->GetProperty(kSettlingDrag);
++}
++
+ void TabCollectionAnimatingLayoutManager::AnimateAndDestroyChildView(
+     views::View* child_view) {
+@@ -1248,4 +1287,8 @@ void TabCollectionAnimatingLayoutManager
+ void TabCollectionAnimatingLayoutManager::ClearViewAnimationMetadataForView(
+     views::View* view) {
++  if (IsSettlingDrag(view)) {
++    view->ClearProperty(kSettlingDrag);
++    view->SchedulePaint();
++  }
+   ReleaseLayoutAnimationLayer(view);
+   view->ClearProperty(kPreviousCollectionBounds);
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -154,4 +154,10 @@ class TabCollectionAnimatingLayoutManage
+       const std::vector<const views::View*>& views_to_snap);
+ 
++  // Seed a drop from the last painted bounds, even if committing the
++  // drag replaced the original view or moved it to a new collection.
++  void AnimateFrom(views::View* child, const gfx::Rect& screen_bounds,
++                   bool foreground);
++  static bool IsSettlingDrag(const views::View* child);
++
+   // Animates the removal of `child_view` from the `host_view()` associated with
+   // this layout manager. `child_view` will be destroyed by the layout manager
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -10,4 +10,12 @@
+ 
+ #include "base/check_deref.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "chrome/browser/ui/tabs/split_tab_util.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
++#include "ui/views/widget/widget.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/views/view_tracker.h"
+ #include "base/functional/bind.h"
+ #include "base/notreached.h"
+@@ -20,4 +28,5 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+@@ -36,4 +45,7 @@
+ #include "chrome/browser/ui/views/tabs/dragging/helium_pins_drag_util.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_haptics_mac.h"
++#endif
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "components/tab_groups/tab_group_id.h"
+@@ -52,4 +64,5 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/list_selection_model.h"
++#include "ui/compositor/layer.h"
+ #include "ui/events/event.h"
+ #include "ui/events/event_target.h"
+@@ -68,4 +81,6 @@ namespace {
+ // it should be, relative to the source dragged view's origin.
+ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(gfx::Vector2d, kOffsetAtTabDragStart)
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kSplitPreviewWidth, 0)
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kSplitPreviewSource, false)
+ 
+ ui::mojom::DragEventSource EventSourceFromEvent(const ui::LocatedEvent& event) {
+@@ -140,4 +155,738 @@ int GetInsertionIndexForNode(const TabCo
+ }  // namespace
+ 
++// A transient drag layout can span several native containers. Animate
++// positions in screen coordinates and let the free axis track the mouse.
++// The native layout remains the authority for hit testing and release.
++class TabDragHandler::DragPreview : public views::AnimationDelegateViews {
++ public:
++  enum class Axis { kFixed, kPointerX, kPointerY, kLayoutY, kNativeY };
++
++  explicit DragPreview(views::View* host) : views::AnimationDelegateViews(host) {
++    animation_.SetSlideDuration(
++        gfx::Animation::RichAnimationDuration(base::Milliseconds(140)));
++    animation_.SetTweenType(gfx::Tween::EASE_OUT);
++  }
++
++  bool empty() const { return items_.empty(); }
++  gfx::Rect destination() const { return items_.back().to; }
++
++  void Begin() {
++    animation_.Reset();
++    previous_.swap(items_);
++  }
++
++  // Carry shared views through reversals without exposing their original
++  // bounds between two targets.
++  void Add(views::View* view, gfx::Rect to, Axis axis = Axis::kFixed,
++           std::optional<gfx::Rect> from = std::nullopt) {
++    auto it = std::ranges::find_if(previous_, [view](const auto& item) {
++      return item.tracker->view() == view;
++    });
++    if (it == previous_.end()) {
++      items_.push_back({std::make_unique<views::ViewTracker>(view),
++                        view->GetTransform(), view->width(), {}, {}, axis});
++    } else {
++      items_.push_back(std::move(*it));
++      previous_.erase(it);
++    }
++    auto& item = items_.back();
++    item.axis = axis;
++    item.from = from.value_or(view->GetBoundsInScreen());
++    item.to = to;
++  }
++
++  void Show(int pointer = 0) {
++    Restore(previous_);
++    Follow(pointer);
++    animation_.Show();
++  }
++
++  void Follow(int pointer) {
++    pointer_ = pointer;
++    AnimationProgressed(&animation_);
++  }
++
++  void Clear() {
++    animation_.Reset();
++    Restore(items_);
++  }
++
++ private:
++  struct Item {
++    std::unique_ptr<views::ViewTracker> tracker;
++    gfx::Transform transform;
++    int width;
++    gfx::Rect from;
++    gfx::Rect to;
++    Axis axis;
++  };
++
++  static void Restore(std::vector<Item>& items) {
++    for (auto& item : items) {
++      if (auto* view = item.tracker->view()) {
++        view->ClearProperty(kSplitPreviewSource);
++        view->ClearProperty(kSplitPreviewWidth);
++        view->SetTransform(item.transform);
++        view->SchedulePaint();
++        if (view->parent()) {
++          view->SetSize(gfx::Size(item.width, view->height()));
++          view->parent()->InvalidateLayout();
++        }
++      }
++    }
++    items.clear();
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    for (auto& item : items_) {
++      auto* view = item.tracker->view();
++      if (!view || !view->parent()) {
++        continue;
++      }
++      auto frame = animation->CurrentValueBetween(item.from, item.to);
++      if (frame.width() != view->width()) {
++        view->SetProperty(kSplitPreviewWidth, frame.width());
++        view->SetSize(gfx::Size(frame.width(), view->height()));
++      }
++      auto origin = view->GetMirroredBounds().origin();
++      views::View::ConvertPointToScreen(view->parent(), &origin);
++      auto offset = frame.origin() - origin;
++      switch (item.axis) {
++        case Axis::kPointerX:
++          offset.set_x(pointer_ - origin.x());
++          break;
++        case Axis::kPointerY:
++          offset.set_y(pointer_ - origin.y());
++          break;
++        case Axis::kLayoutY:
++          offset.set_y(0);
++          break;
++        case Axis::kNativeY:
++          offset.set_y(view->GetTransform().To2dTranslation().y());
++          item.transform = gfx::Transform::MakeTranslation(0, offset.y());
++          break;
++        case Axis::kFixed:
++          break;
++      }
++      view->SetTransform(gfx::Transform::MakeTranslation(offset.x(), offset.y()));
++      if (auto* layer = view->layer()) {
++        // SetTransform can create a fresh layer for a displaced neighbor.
++        // Like ordinary dragged tabs, its background is translucent.
++        layer->SetFillsBoundsOpaquely(false);
++        if (layer->parent() && view->GetProperty(kSplitPreviewSource)) {
++          layer->parent()->StackAtTop(layer);
++        }
++      }
++    }
++  }
++
++  void AnimationEnded(const gfx::Animation*) override {
++    if (!empty() && items_.back().axis == Axis::kNativeY) {
++      Restore(items_);
++    }
++  }
++
++  gfx::SlideAnimation animation_{this};
++  int pointer_ = 0;
++  std::vector<Item> items_;
++  std::vector<Item> previous_;
++};
++
++// Keep cell gestures local to the row. Once a tab leaves its home slot,
++// extract it for native dragging. Only commit a new split on release.
++class TabDragHandler::SplitDrag {
++ public:
++  SplitDrag(TabDragHandler* handler,
++            tabs::TabHandle source,
++            gfx::Point press,
++            int grab_y)
++      : handler_(handler->weak_factory_.GetWeakPtr()),
++        source_(source),
++        press_(press),
++        grab_y_(grab_y),
++        preview_(handler) {}
++  ~SplitDrag() { Clear(); }
++
++  // Expansion changes only the painted width. The native drag still
++  // owns insertion, vertical movement, scrolling and release.
++  bool previewing() const {
++    return !preview_.empty() && action_ != Action::kExpand;
++  }
++
++  gfx::Rect DropBounds() const {
++    return previewing() ? preview_.destination() : gfx::Rect();
++  }
++
++  bool Update(gfx::Point point) {
++    auto* model = handler_->GetTabStripModel();
++    auto* source = source_.Get();
++    if (!source || model->GetIndexOfTab(source) < 0 || source->IsPinned()) {
++      Clear();
++      return false;
++    }
++    auto* view = handler_->GetTabForContents(source->GetContents());
++    if (!view || !view->parent() || !view->width()) {
++      Clear();
++      return false;
++    }
++    split_intent_ = false;
++    const auto delta = point - press_;
++    auto members = Members(model, source);
++    if (members.size() > 1) {
++      // Resolve click jitter once. Neither crossing a row boundary nor
++      // drifting back over the press point should switch drag modes.
++      if (axis_ == Axis::kPending) {
++        if (!handler_->drag_controller_->CanStartDrag(point)) {
++          return true;
++        }
++        axis_ = std::abs(delta.x()) > std::abs(delta.y())
++                    ? Axis::kHorizontal
++                    : Axis::kVertical;
++        initial_x_ = view->GetBoundsInScreen().x();
++      }
++      const gfx::Rect row = view->parent()->GetBoundsInScreen();
++      if (members.front() != source &&
++          !view->GetWidget()->GetWindowBoundsInScreen().Contains(point)) {
++        handoff_ = true;
++        return true;
++      }
++      if (axis_ == Axis::kHorizontal && row.width()) {
++        floating_x_ = std::clamp(initial_x_ + delta.x(), row.x(),
++                                 std::max(row.x(), row.right() - view->width()));
++        const int count = members.size();
++        int slot = std::clamp((point.x() - row.x()) * count / row.width(),
++                              0, count - 1);
++        const int current = std::ranges::find(members, source) - members.begin();
++        if (slot != current &&
++            point.x() >= row.x() + current * row.width() / count - kSlop &&
++            point.x() < row.x() + (current + 1) * row.width() / count + kSlop) {
++          slot = current;
++        }
++        if (!previewing()) {
++          // Escape moves only this tab back, even after several crossings.
++          handler_->drag_controller_->SetRevertCallback({}, base::BindOnce(
++              [](base::WeakPtr<TabDragHandler> handler, tabs::TabHandle handle,
++                 split_tabs::SplitTabId id, int original) {
++                auto* tab = handle.Get();
++                if (!handler || !tab || tab->GetSplit() != id) {
++                  return;
++                }
++                auto* strip = handler->GetTabStripModel();
++                if (strip->GetIndexOfTab(tab) < 0) {
++                  return;
++                }
++                auto peers = Members(strip, tab);
++                if (original < static_cast<int>(peers.size())) {
++                  split_tabs::MoveTab(strip, tab, tab,
++                                      strip->GetIndexOfTab(peers[original]));
++                }
++              }, handler_, source_, *source->GetSplit(), current));
++          TrackMembers(members);
++          view->SetProperty(kSplitPreviewSource, true);
++          view->SchedulePaint();
++        }
++        if (slot != current) {
++          split_tabs::MoveTab(model, source, source,
++                              model->GetIndexOfTab(members[slot]));
++          view->GetWidget()->LayoutRootViewIfNecessary();
++          SignalDestination();
++        }
++        if (previewing() && slot == current) {
++          preview_.Follow(floating_x_);
++          return true;
++        }
++        preview_.Begin();
++        auto drop = view->GetMirroredBounds();
++        views::View::ConvertRectToScreen(view->parent(), &drop);
++        ShowPreview(view, drop, Action::kReorder, false);
++        return true;
++      }
++      if (members.front() == source) {
++        return false;  // The native drag moves the entire collection.
++      }
++      if (std::abs(delta.y()) > (row.height() + helium::kSidebarRowSpacing) / 2 ||
++          OutsideHome(point.x(), press_.x(), row.CenterPoint().x())) {
++        handoff_ = true;
++        return true;
++      }
++      floating_y_ = point.y() - grab_y_;
++      if (previewing()) {
++        preview_.Follow(floating_y_);
++      } else {
++        PreviewMembers(view, row, members, Action::kHome, false);
++      }
++      return true;
++    }
++
++    floating_y_ = point.y() - grab_y_;
++    if (PreviewReturn(model, view, point)) {
++      return true;
++    }
++    if (previewing() && action_ == Action::kHome) {
++      expansion_start_ = view->GetBoundsInScreen();
++      Clear();
++    }
++    auto* host = Sidebar(view);
++    if (!host) {
++      Clear();
++      return false;
++    }
++    const auto local = views::View::ConvertPointFromScreen(host, point);
++    // A vertical drag can start on the right half of a tab. Require a
++    // deliberate rightward movement from the original press to enter a
++    // side-by-side target. Keep the active preview through minor drift.
++    constexpr int kSplitIntentDistance = 10;
++    split_intent_ = delta.x() >= kSplitIntentDistance - (previewing() ? kSlop : 0);
++    if (!split_intent_) {
++      ClearPreview();
++      return false;
++    }
++
++    // Keep the entry region stable while removing the insertion gap.
++    // Re-evaluate against the target layout on exit or scroll.
++    if (previewing() && target_.Get() && hit_region_.Contains(local) &&
++        host->GetVisibleBounds().Contains(local) &&
++        host->GetBoundsInScreen().origin() == host_origin_) {
++      // A stable destination still needs pointer updates after the
++      // horizontal animation ends. Don't restart the timer or haptics.
++      preview_.Follow(floating_y_);
++      return true;
++    }
++    gfx::Rect slot;
++    // Map the pointer to the compact layout without moving any hit
++    // regions. Crossing back into the former slot exits the preview.
++    auto lookup = local;
++    const int stride = view->height() + helium::kSidebarRowSpacing;
++    if (previewing() && local.y() >= source_y_) {
++      if (local.y() < source_y_ + stride) {
++        ClearPreview();
++        return false;
++      }
++      lookup.Offset(0, -stride);
++    }
++    auto* hit = host->RowAtDragPoint(lookup, view, &slot);
++    if (!hit || !host->GetVisibleBounds().Contains(local) ||
++        local.x() < slot.CenterPoint().x()) {
++      ClearPreview();
++      return false;
++    }
++    // The layout hit already identifies the row. Resolve one live cell
++    // instead of searching the entire tab strip for its view.
++    auto* first = hit;
++    if (auto* split = views::AsViewClass<SplitTabView>(hit)) {
++      const auto* node = split->collection_node();
++      first = node && !node->children().empty() ? node->children().front()->view()
++                                                : nullptr;
++    }
++    auto* cell = views::AsViewClass<TabView>(first);
++    auto* tab = cell && cell->GetTabInterface()
++                    ? cell->GetTabInterface()->GetHandle().Get()
++                    : nullptr;
++    if (!tab || tab == source || tab->IsPinned() ||
++        model->GetIndexOfTab(tab) < 0) {
++      ClearPreview();
++      return false;
++    }
++    auto peers = Members(model, tab);
++    if (peers.size() >= split_tabs::kMaxPanes) {
++      ClearPreview();
++      return false;
++    }
++    gfx::Rect row = slot;
++    views::View::ConvertRectToScreen(host, &row);
++    if (!previewing()) {
++      // Native dragging translates the source away from its placeholder.
++      // Measure the placeholder before the vertical layout omits it.
++      auto* group = views::AsViewClass<TabGroupView>(view->parent());
++      const auto gap = group ? group->DropPlaceholderBounds()
++                             : host->DropPlaceholderBounds();
++      gfx::Point origin = gap.IsEmpty() ? view->bounds().origin()
++                                        : gap.origin();
++      views::View::ConvertPointToTarget(view->parent(), host, &origin);
++      source_y_ = origin.y();
++      if (slot.y() > source_y_) {
++        row.Offset(0, -stride);
++      }
++    } else if (lookup != local) {
++      slot.Offset(0, stride);
++    }
++    const bool changed_target = !previewing() || target_.Get() != tab;
++    host_origin_ = host->GetBoundsInScreen().origin();
++    hit_region_ = slot;
++    hit_region_.set_x(slot.CenterPoint().x() - kSlop);
++    hit_region_.set_width(slot.right() - hit_region_.x());
++    hit_region_.Outset(gfx::Outsets::VH(kSlop, 0));
++    target_ = tab->GetHandle();
++    const auto drop = ReserveLastCell(row, peers.size());
++    peers.push_back(source);
++    TrackMembers(peers);
++    preview_.Begin();
++    preview_.Add(hit, row, DragPreview::Axis::kLayoutY);
++    ShowPreview(view, drop, Action::kAppend, changed_target);
++    return true;
++  }
++
++  bool split_intent() const { return split_intent_; }
++  bool left_original_slot() const { return left_original_slot_; }
++
++  // A commit may reparent or recreate the views. Capture the actual
++  // presentation at mouse-up, before restoring any preview transforms.
++  void CaptureRelease() {
++    for (auto& [handle, bounds] : release_) {
++      if (auto* tab = handle.Get()) {
++        if (auto* view = handler_->GetTabForContents(tab->GetContents())) {
++          bounds = view->GetBoundsInScreen();
++        }
++      }
++    }
++  }
++
++  void StartRelease() {
++    auto* tab = source_.Get();
++    if (release_.empty() || !tab || !tab->IsSplit() ||
++        handler_->GetTabStripModel()->GetIndexOfTab(tab) < 0) {
++      return;
++    }
++    auto* cell = handler_->GetTabForContents(tab->GetContents());
++    auto* row = cell ? cell->parent() : nullptr;
++    if (!row || !row->parent() ||
++        !row->GetProperty(kHasAnimatingLayoutManagerKey)) {
++      return;
++    }
++    // Only the cells should travel from the release point. The new row
++    // must not also animate from the old standalone insertion slot.
++    using Layout = TabCollectionAnimatingLayoutManager;
++    if (row->parent()->GetProperty(kHasAnimatingLayoutManagerKey)) {
++      static_cast<Layout*>(row->parent()->GetLayoutManager())
++          ->SnapViewsToTargetLayout({row});
++    }
++    if (auto* widget = handler_->GetWidget()) {
++      widget->LayoutRootViewIfNecessary();
++    }
++    auto* layout = static_cast<Layout*>(row->GetLayoutManager());
++    for (auto& [handle, bounds] : release_) {
++      auto* member = handle.Get();
++      if (member && member->GetSplit() == tab->GetSplit()) {
++        auto* view = handler_->GetTabForContents(member->GetContents());
++        if (view && view->parent() == row) {
++          layout->AnimateFrom(view, bounds, handle == source_);
++        }
++      }
++    }
++    if (auto* widget = handler_->GetWidget()) {
++      widget->LayoutRootViewIfNecessary();
++    }
++  }
++
++  bool handoff() const { return handoff_; }
++  bool returning() const { return native_home_ && action_ == Action::kHome; }
++
++  void AfterNativeUpdate(gfx::Point point) {
++    if (!native_home_ || previewing()) {
++      return;
++    }
++    auto start = std::exchange(expansion_start_, std::nullopt);
++    if (!start && !home_hit_.Contains(point)) {
++      return;
++    }
++    auto* tab = source_.Get();
++    if (!tab || tab->IsPinned() || tab->IsSplit()) {
++      return;
++    }
++    if (auto* view = handler_->GetTabForContents(tab->GetContents())) {
++      floating_y_ = point.y() - grab_y_;
++      // A single event can both unpin a tab and reach its home row.
++      if (home_hit_.Contains(point)) {
++        PreviewReturn(handler_->GetTabStripModel(), view, point);
++      } else if (start && view->width() > start->width() && Sidebar(view)) {
++        const auto row = view->GetBoundsInScreen();
++        action_ = Action::kExpand;
++        preview_.Begin();
++        preview_.Add(view, row, DragPreview::Axis::kNativeY, *start);
++        preview_.Show();
++      }
++    }
++  }
++
++  // The pending drag owns the entire collection. Cancel it before changing
++  // parentage, then start an ordinary one-tab drag at the original grab point.
++  bool StartNativeDrag() {
++    Clear();
++    handler_->drag_controller_->EndDrag(EndDragReason::kCancel);
++    auto* source = source_.Get();
++    if (!handler_ || !source || !source->IsSplit()) {
++      return false;
++    }
++    auto* model = handler_->GetTabStripModel();
++    const int original = model->GetIndexOfTab(source);
++    if (original < 0) {
++      return false;
++    }
++    const auto id = *source->GetSplit();
++    const auto visual = *model->GetSplitData(id)->visual_data();
++    const auto members = Members(model, source);
++    auto* view = handler_->GetTabForContents(source->GetContents());
++    if (!view || !view->parent()) {
++      return false;
++    }
++    expansion_start_ = view->GetBoundsInScreen();
++    native_home_ = view->parent()->GetBoundsInScreen();
++    // Use the same press-relative bounds when returning as when leaving.
++    const int radius = (native_home_->height() + helium::kSidebarRowSpacing) / 2;
++    const int left = std::max(native_home_->x(),
++        std::min(press_.x() - 9, native_home_->CenterPoint().x()));
++    home_hit_ = gfx::Rect(left, press_.y() - radius,
++                          native_home_->right() - left, radius * 2 + 1);
++    for (auto* tab : members) {
++      original_.push_back(tab->GetHandle());
++    }
++    // Establish the active pane before removing the model relationship.
++    // A click on an already selected sibling need not have activated it.
++    if (source != model->GetActiveTab()) {
++      model->ActivateTabAt(original);
++    }
++    split_tabs::ExtractTab(model, source);
++    if (!handler_ || !source_.Get() || source_.Get()->IsSplit()) {
++      return false;
++    }
++    handoff_ = false;
++    axis_ = Axis::kVertical;
++    view = handler_->GetTabForContents(source->GetContents());
++    if (!view || !view->parent()) {
++      return false;
++    }
++    view->SetBoundsRect(views::View::ConvertRectFromScreen(view->parent(), *native_home_));
++    const auto offset = views::View::ConvertPointFromScreen(view, press_);
++    handler_->drag_controller_ = std::make_unique<TabDragController>();
++    if (handler_->drag_controller_->Init(
++            handler_.get(), view, {view}, offset,
++            model->selection_model().GetListSelectionModel(),
++            ui::mojom::DragEventSource::kMouse) ==
++        TabDragController::Liveness::kDeleted) {
++      return false;
++    }
++    // Native cancellation puts the tab after its former peers. Restore the
++    // original cell only if they still form the same contiguous collection.
++    handler_->drag_controller_->SetRevertCallback(home_hit_, base::BindOnce(
++        [](base::WeakPtr<TabDragHandler> handler, std::vector<tabs::TabHandle> order,
++           tabs::TabHandle dragged, split_tabs::SplitTabId id,
++           split_tabs::SplitTabVisualData visual, int original) {
++          if (!handler) {
++            return;
++          }
++          auto* model = handler->GetTabStripModel();
++          Tabs tabs;
++          for (auto handle : order) {
++            auto* tab = handle.Get();
++            if (!tab || model->GetIndexOfTab(tab) < 0 || tab->IsPinned() ||
++                (tab->IsSplit() && tab->GetSplit() != id)) {
++              return;
++            }
++            tabs.push_back(tab);
++          }
++          const auto indices = split_tabs::MemberIndices(model, tabs);
++          if (indices.back() - indices.front() + 1 != static_cast<int>(tabs.size()) ||
++              original < indices.front() || original > indices.back()) {
++            return;
++          }
++          if (model->ContainsSplit(id)) {
++            model->RemoveSplit(id);
++          }
++          split_tabs::MoveTab(model, dragged.Get(), tabs.front(), original);
++          model->RestoreSplit(id, indices, visual);
++        }, handler_, original_, source_, id, visual, original));
++    return true;
++  }
++
++  void Commit() {
++    auto* model = handler_->GetTabStripModel();
++    auto* source = source_.Get();
++    auto* target = target_.Get();
++    if (!source || model->GetIndexOfTab(source) < 0 || source->IsPinned() ||
++        (target && target->IsPinned()) ||
++        (target && model->GetIndexOfTab(target) < 0)) {
++      return;
++    }
++    if (action_ == Action::kHome) {
++      return;
++    }
++    if (action_ == Action::kAppend && target) {
++      split_tabs::PlaceTab(model, source, target);
++    }
++    model->ActivateTabAt(model->GetIndexOfTab(source));
++  }
++
++  void ClearPreview() {
++    if (previewing()) {
++      Clear();
++    }
++  }
++
++  void Clear(bool keep_drop = false) {
++    if (previewing() && handler_) {
++      handler_->tab_strip_region_view_->SchedulePaint();
++    }
++    preview_.Clear();
++    if (!keep_drop) {
++      target_ = {};
++    }
++  }
++
++ private:
++  std::vector<std::pair<tabs::TabHandle, gfx::Rect>> release_;
++
++  static constexpr int kSlop = 3;
++  gfx::Rect hit_region_;
++  gfx::Point host_origin_;
++  int source_y_ = 0;
++  enum class Axis { kPending, kHorizontal, kVertical };
++  Axis axis_ = Axis::kPending;
++  int initial_x_ = 0;
++  int floating_x_ = 0;
++  enum class Action { kAppend, kReorder, kHome, kExpand };
++  std::vector<tabs::TabHandle> original_;
++
++  static UnpinnedTabContainerView* Sidebar(views::View* view) {
++    auto* host = view->parent();
++    while (host && !views::IsViewClass<UnpinnedTabContainerView>(host)) {
++      host = host->parent();
++    }
++    return views::AsViewClass<UnpinnedTabContainerView>(host);
++  }
++
++  using Tabs = std::vector<tabs::TabInterface*>;
++
++  // Both ordinary tabs and extracted cells join at the trailing edge.
++  static gfx::Rect ReserveLastCell(gfx::Rect& row, int peers) {
++    constexpr int gap = SplitTabView::kSplitViewGap;
++    const int width = (row.width() - gap * peers + peers) / (peers + 1);
++    const gfx::Rect last(row.right() - width, row.y(), width, row.height());
++    row.set_width(row.width() - width - gap);
++    return last;
++  }
++
++  void TrackMembers(const Tabs& members) {
++    release_.clear();
++    for (auto* tab : members) {
++      release_.emplace_back(tab->GetHandle(), gfx::Rect());
++    }
++  }
++
++  void ShowPreview(views::View* view, const gfx::Rect& drop, Action action,
++                   bool changed) {
++    action_ = action;
++    const bool horizontal = action == Action::kReorder;
++    preview_.Add(view, drop, horizontal ? DragPreview::Axis::kPointerX
++                                        : DragPreview::Axis::kPointerY);
++    if (!view->GetProperty(kSplitPreviewSource)) {
++      view->SetProperty(kSplitPreviewSource, true);
++      view->SchedulePaint();
++      view->parent()->InvalidateLayout();
++    }
++    left_original_slot_ = true;
++    if (changed) {
++      SignalDestination();
++    }
++    preview_.Show(horizontal ? floating_x_ : floating_y_);
++    handler_->tab_strip_region_view_->SchedulePaint();
++  }
++
++  void PreviewMembers(views::View* view, gfx::Rect row, const Tabs& members,
++                      Action action, bool changed) {
++    TrackMembers(members);
++    preview_.Begin();
++    gfx::Rect drop;
++    int remaining = members.size();
++    constexpr int gap = SplitTabView::kSplitViewGap;
++    for (auto* tab : members) {
++      const int width = SplitTabView::CellWidth(row.width(), remaining);
++      if (tab == source_.Get()) {
++        drop = gfx::Rect(row.origin(), gfx::Size(width, row.height()));
++      } else if (auto* pane = handler_->GetTabForContents(tab->GetContents())) {
++        preview_.Add(pane, gfx::Rect(row.x(), row.y(), width, row.height()));
++      }
++      row.Inset(gfx::Insets::TLBR(0, width + gap, 0, 0));
++      --remaining;
++    }
++    ShowPreview(view, drop, action, changed);
++  }
++
++  bool handoff_ = false;
++  std::optional<gfx::Rect> native_home_;
++  gfx::Rect home_hit_;
++  std::optional<gfx::Rect> expansion_start_;
++
++  bool PreviewReturn(TabStripModel* model, views::View* view, gfx::Point point) {
++    if (!native_home_ || !home_hit_.Contains(point)) {
++      return false;
++    }
++    if (previewing() && action_ == Action::kHome) {
++      preview_.Follow(floating_y_);
++      return true;
++    }
++    Tabs members;
++    for (auto handle : original_) {
++      auto* tab = handle.Get();
++      if (!tab || model->GetIndexOfTab(tab) < 0 || tab->IsPinned()) {
++        return false;
++      }
++      members.push_back(tab);
++    }
++    PreviewMembers(view, *native_home_, members, Action::kHome, true);
++    return true;
++  }
++
++  static bool OutsideHome(int x, int press_x, int midpoint) {
++    return x <= press_x - 10 && x < midpoint;
++  }
++
++  static Tabs Members(TabStripModel* model, tabs::TabInterface* tab) {
++    if (auto split = tab->GetSplit()) {
++      return model->GetSplitData(*split)->ListTabs();
++    }
++    return {tab};
++  }
++  void SignalDestination() {
++#if BUILDFLAG(IS_MAC)
++    // Previewing a split leaves the model selection unchanged. Signal
++    // the new slot here and let the next native insertion tick on exit,
++    // even when it has the same model index as before the preview.
++    handler_->last_tab_drop_destination_.reset();
++    PlaySidebarTabDragHaptic(*handler_->GetTabStripModel()->profile());
++#endif
++  }
++
++  base::WeakPtr<TabDragHandler> handler_;
++  tabs::TabHandle source_;
++  tabs::TabHandle target_;
++  gfx::Point press_;
++  const int grab_y_;
++  int floating_y_ = 0;
++  Action action_ = Action::kAppend;
++  bool split_intent_ = false;
++  bool left_original_slot_ = false;
++  DragPreview preview_;
++};
++
++bool TabDragHandler::IsSplitPreviewSource(const views::View* view) {
++  return view->GetProperty(kSplitPreviewSource);
++}
++
++int TabDragHandler::SplitPreviewWidth(const views::View* view) {
++  return view->GetProperty(kSplitPreviewWidth);
++}
++
++gfx::Rect TabDragHandler::SplitDropBoundsInScreen() const {
++  return split_drag_ ? split_drag_->DropBounds() : gfx::Rect();
++}
++
++bool TabDragHandler::HasSplitIntent() const {
++  return split_drag_ && split_drag_->split_intent();
++}
++
++bool TabDragHandler::HasSplitPreview() const {
++  return split_drag_ && split_drag_->previewing();
++}
++
+ TabDragHandler::TabDragHandler(
+     TabStripModel& tab_strip_model,
+@@ -194,4 +943,18 @@ void TabDragHandler::InitializeDrag(
+   const gfx::Point offset_from_source = located_event->location();
+ 
++  if (event.IsMouseEvent() && node.type() == TabCollectionNode::Type::TAB &&
++      root_node_->orientation() == TabStripOrientation::kVertical) {
++    auto* source = std::get<tabs::ConstDanglingUntriagedTabInterface>(
++        node.GetNodeData()).get();
++    const size_t count = source->IsSplit()
++        ? tab_strip_model_->GetSplitData(*source->GetSplit())->ListTabs().size()
++        : 1;
++    if (!source->IsPinned() && tab_strip_model_->selection_model().size() == count) {
++      auto press = offset_from_source;
++      ConvertPointToScreen(drag_init_data.source_dragged_view, &press);
++      split_drag_ = std::make_unique<SplitDrag>(
++          this, source->GetHandle(), press, offset_from_source.y());
++    }
++  }
+   if (drag_controller_->Init(this, drag_init_data.source_dragged_view,
+                              drag_init_data.dragged_views, offset_from_source,
+@@ -322,4 +1085,14 @@ bool TabDragHandler::ContinueDrag(views:
+   ConvertPointToScreen(&event_source_view, &screen_location);
+ 
++  if (split_drag_ && split_drag_->Update(screen_location)) {
++    if (!split_drag_->handoff()) {
++      return true;
++    }
++    auto drag = std::move(split_drag_);
++    if (!drag->StartNativeDrag()) {
++      return false;
++    }
++    split_drag_ = std::move(drag);
++  }
+   // Dragging may start a blocking loop, which may allow this to be destroyed.
+   auto ref = weak_factory_.GetWeakPtr();
+@@ -332,8 +1105,43 @@ bool TabDragHandler::ContinueDrag(views:
+     return false;
+   }
++  if (split_drag_ && drag_controller_ && drag_controller_->attached_context() == this) {
++    split_drag_->AfterNativeUpdate(screen_location);
++  }
+   return true;
+ }
+ 
+ void TabDragHandler::EndDrag(EndDragReason reason) {
++  if (split_drag_ && !HasSplitPreview()) {
++    split_drag_->Clear();
++  }
++  if (HasSplitPreview()) {
++    auto preview = std::move(split_drag_);
++    const bool commit = reason == EndDragReason::kComplete &&
++                        !preview->returning();
++    preview->CaptureRelease();
++    base::OnceClosure restore;
++    if (drag_controller_) {
++      restore = drag_controller_->TakeRevertCallback();
++    }
++    // A drop into a cell supersedes the native row insertion. Complete
++    // teardown and seed the release in this event so no frame can show
++    // the old layout between clearing the preview and starting the slide.
++    preview->Clear(true);
++    auto self = weak_factory_.GetWeakPtr();
++    if (drag_controller_) {
++      drag_controller_->EndDrag(EndDragReason::kCancel);
++    }
++    if (self && !drag_controller_ && !split_drag_) {
++      if (commit) {
++        preview->Commit();
++      } else if (restore) {
++        std::move(restore).Run();
++      }
++      if (self && !drag_controller_ && !split_drag_) {
++        preview->StartRelease();
++      }
++    }
++    return;
++  }
+   // Note: we avoid ending the SystemDnD if the `EndDragReason` is "capture
+   // lost" because some window managers on Wayland don't send exit events to tab
+@@ -871,5 +1679,14 @@ std::unique_ptr<TabDragController> TabDr
+ }
+ 
++bool TabDragHandler::CancelDragPreview() {
++  if (!split_drag_) {
++    return false;
++  }
++  EndDrag(EndDragReason::kCancel);
++  return true;
++}
++
+ void TabDragHandler::DestroyDragController() {
++  split_drag_.reset();
+   drag_controller_.reset();
+ }
+@@ -889,5 +1706,8 @@ void TabDragHandler::StartedDragging(con
+ #if BUILDFLAG(IS_MAC)
+   last_tab_drop_destination_.reset();
+-  if (TabDragController::GetSourceContext() == this) {
++  // After extraction or a preview, the first native insertion is a new
++  // destination, not the original mouse-down position.
++  if (TabDragController::GetSourceContext() == this &&
++      !(split_drag_ && split_drag_->left_original_slot())) {
+     UpdateTabDragHaptics(/*play_feedback=*/false);
+   }
+@@ -963,6 +1783,8 @@ void TabDragHandler::StartedDragging(con
+   // Several attached views may share one dragged view (e.g. the tabs of a
+   // dragged group), so set up each dragged view once.
++  drag_layers_.clear();
+   for (views::View* dragged_view : GetDraggedViews(views)) {
+     AcquireViewLayer(dragged_view);
++    drag_layers_.push_back(std::make_unique<views::ViewTracker>(dragged_view));
+     gfx::Vector2d offset = dragged_view->GetBoundsInScreen().origin() -
+                            source_view_origin_in_screen;
+@@ -1006,6 +1828,12 @@ void TabDragHandler::StoppedDragging() {
+ 
+   const DragSessionData& drag_data = drag_controller_->GetSessionData();
+-  for (views::View* dragged_view :
+-       GetDraggedViews(drag_data.attached_views())) {
++  // Reverting a pin can replace its collection node before drag cleanup.
++  // Release exactly the layers acquired at drag start, including views
++  // still animating out, without querying their former tab identities.
++  for (auto& tracker : std::exchange(drag_layers_, {})) {
++    auto* dragged_view = tracker->view();
++    if (!dragged_view) {
++      continue;
++    }
+     // The drop may have started a layout animation that slides the dragged
+     // view into its final slot; keep its layer until that animation ends.
+@@ -1093,4 +1921,5 @@ const TabCollectionNode* TabDragHandler:
+ 
+ void TabDragHandler::ResetDragState() {
++  split_drag_.reset();
+   drag_controller_.reset();
+   scroll_synchronizers_.clear();
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -31,4 +31,5 @@
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/view_targeter_delegate.h"
++#include "ui/views/view_tracker.h"
+ 
+ class TabCollectionNode;
+@@ -59,4 +60,9 @@ class TabDragHandler : public TabDragCon
+ 
+   // Initializes a drag using `node` as the tab node that received `event`.
++  static bool IsSplitPreviewSource(const views::View* view);
++  static int SplitPreviewWidth(const views::View* view);
++  bool HasSplitPreview() const;
++  bool HasSplitIntent() const;
++  gfx::Rect SplitDropBoundsInScreen() const;
+   void InitializeDrag(TabCollectionNode& node,
+                       const ui::ListSelectionModel& original_selection_model,
+@@ -173,4 +179,5 @@ class TabDragHandler : public TabDragCon
+       std::unique_ptr<TabDragController> controller) override;
+   std::unique_ptr<TabDragController> ReleaseDragController() override;
++  bool CancelDragPreview() override;
+   void DestroyDragController() override;
+   void StartedDragging(const std::vector<views::View*>& views) override;
+@@ -224,4 +231,8 @@ class TabDragHandler : public TabDragCon
+ 
+   // Resets member variables that track a drag being managed by this handler.
++  class DragPreview;
++  class SplitDrag;
++  std::unique_ptr<SplitDrag> split_drag_;
++  std::vector<std::unique_ptr<views::ViewTracker>> drag_layers_;
+   void ResetDragState();
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_view_vertical_layout.cc
+@@ -9,4 +9,5 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_header_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_line_view.h"
+@@ -144,5 +145,5 @@ views::ProposedLayout TabGroupViewVertic
+                              : child->GetVisible();
+     if (has_drop_slot_bounds && visible && drag_data &&
+-        TabGroupView().CanPreviewIndividualTabDrop()) {
++        TabGroupView().CanPreviewRowDrop()) {
+       gfx::Rect slot_bounds = bounds;
+       slot_bounds.set_y(is_group_collapsed
+@@ -152,4 +153,7 @@ views::ProposedLayout TabGroupViewVertic
+     }
+     layouts.child_layouts.emplace_back(child, visible, bounds);
++    if (TabDragHandler::IsSplitPreviewSource(child)) {
++      continue;
++    }
+     if (is_group_collapsed && drag_data) {
+       // The model appends at the end, but its temporary visible slot is the
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -23,4 +23,5 @@
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tab_contents/core_tab_helper.h"
+@@ -52,4 +53,5 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_z_order_manager.h"
++#include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+@@ -89,5 +91,7 @@
+ #include "ui/compositor/clip_recorder.h"
+ #include "ui/compositor/compositor.h"
++#include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/canvas.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/events/types/event_type.h"
+@@ -957,4 +961,9 @@ void TabView::OnMouseReleased(const ui::
+   auto* controller = collection_node_->GetController();
+   base::WeakPtr<TabView> self = weak_ptr_factory_.GetWeakPtr();
++  if (controller->GetDragHandler().HasSplitPreview()) {
++    ResetAddressPress();
++    controller->GetDragHandler().EndDrag(EndDragReason::kComplete);
++    return;
++  }
+   if (event.IsOnlyMiddleMouseButton()) {
+     if (HitTestPoint(event.location())) {
+@@ -996,6 +1005,6 @@ void TabView::OnMouseMoved(const ui::Mou
+       GetWidget() && !GetWidget()->IsMouseButtonDown())
+     ResetAddressPress();
+-  // Hover state is handled by the parent if it is split.
+-  if (split_) {
++  // Vertical panes own their own close button hover.
++  if (split_ && orientation_ != TabStripOrientation::kVertical) {
+     return;
+   }
+@@ -1029,6 +1038,6 @@ void TabView::OnMouseEntered(const ui::M
+     InvalidateLayout();
+ 
+-  // Hover state is handled by the parent if it is split.
+-  if (split_) {
++  // Vertical panes own their own close button hover.
++  if (split_ && orientation_ != TabStripOrientation::kVertical) {
+     return;
+   }
+@@ -1048,6 +1057,6 @@ void TabView::OnMouseExited(const ui::Mo
+   address_hover_ = AddressHover::kIdle;
+ 
+-  // Hover state is handled by the parent if it is split.
+-  if (split_) {
++  // Vertical panes own their own close button hover.
++  if (split_ && orientation_ != TabStripOrientation::kVertical) {
+     return;
+   }
+@@ -1168,4 +1177,13 @@ void TabView::OnPaint(gfx::Canvas* canva
+   }
+ 
++  // The sidebar selection fill is translucent. Back the moving cell so
++  // labels from the cells sliding underneath it cannot show through.
++  if (orientation_ == TabStripOrientation::kVertical && !pinned_ &&
++      (TabDragHandler::IsSplitPreviewSource(this) ||
++       TabCollectionAnimatingLayoutManager::IsSettlingDrag(this) ||
++       IsDragging())) {
++    canvas->FillRect(GetLocalBounds(),
++                     GetColorProvider()->GetColor(kColorNewTabPageBackground));
++  }
+   if (private_indicator_) {
+     if (auto background = GetBackgroundColor()) {
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -1168,8 +1168,29 @@ DraggedTabsContainer& UnpinnedTabContain
+   const views::ProposedLayout& target_layout = layout_manager_->target_layout();
+   const bool is_horizontal = orientation_ == TabStripOrientation::kHorizontal;
+-  const bool can_change_pin = !is_horizontal && CanPreviewIndividualTabDrop();
+-  const auto* scroll_view = can_change_pin ? GetScrollViewForContainer() : nullptr;
+-  const bool can_target_pinned_group =
+-      scroll_view && scroll_view->GetVisibleRect().Contains(point_in_container);
++  // A split dragged by its leading tab is one row in any container.
++  // Use the session, not the current drag owner, so changing groups cannot
++  // switch between pointer targeting and the row overlap thresholds.
++  const auto* drag = GetDragHandler().GetDragController();
++  bool split_row = false;
++  if (!is_horizontal && drag) {
++    const auto& items = drag->GetSessionData().tab_drag_data_;
++    if (items.size() > 1 && items.front().attached_view) {
++      const auto* row = items.front().attached_view->parent();
++      split_row = row && views::IsViewClass<SplitTabView>(row) &&
++                  std::ranges::all_of(items, [row](const auto& item) {
++                    return item.attached_view && item.attached_view->parent() == row;
++                  });
++    }
++  }
++  const bool target_by_pointer =
++      !is_horizontal && (split_row || CanPreviewIndividualTabDrop());
++  const auto* scroll_view = target_by_pointer ? GetScrollViewForContainer() : nullptr;
++  const gfx::Rect viewport = scroll_view ? scroll_view->GetVisibleRect() : gfx::Rect();
++  // Whole rows cannot enter the pinned grid. The title bar above the
++  // viewport therefore belongs to the first visible pinned group.
++  if (split_row && point_in_container.y() < viewport.y()) {
++    point_in_container.set_y(viewport.y());
++  }
++  const bool can_target_pinned_group = viewport.Contains(point_in_container);
+   TabGroupView* previous_pinned_group = nullptr;
+   gfx::Rect previous_pinned_bounds;
+@@ -1186,5 +1207,5 @@ DraggedTabsContainer& UnpinnedTabContain
+       return *group_view;
+     }
+-    if (can_change_pin && IsPinnedGroupView(group_view)) {
++    if (target_by_pointer && IsPinnedGroupView(group_view)) {
+       // A floating tab can overlap a pinned group while the pointer is still
+       // crossing the grid boundary. Only the pointer can target the group.
+@@ -1194,4 +1215,8 @@ DraggedTabsContainer& UnpinnedTabContain
+       const gfx::Rect group_bounds = GetMirroredRect(layout.bounds);
+       if (group_bounds.Contains(point_in_container) ||
++          (split_row && !previous_pinned_group &&
++           point_in_container.y() < group_bounds.y() &&
++           point_in_container.x() >= group_bounds.x() &&
++           point_in_container.x() < group_bounds.right()) ||
+           group_view->IsNearPinnedTabGroupEntry(point_in_screen)) {
+         return *group_view;
+@@ -1331,6 +1356,21 @@ const TabCollectionNode* UnpinnedTabCont
+ void UnpinnedTabContainerView::OnPaint(gfx::Canvas* canvas) {
+   views::View::OnPaint(canvas);
++  // The receiving row can be inside a different group from the source.
++  // Paint its one slot here, above the sidebar material, in either case.
++  if (collection_node_ && collection_node_->GetController() &&
++      GetDragHandler().HasSplitPreview()) {
++    const auto slot = GetDragHandler().SplitDropBoundsInScreen();
++    if (!slot.IsEmpty()) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(helium::ChromeDropPlaceholderColor(*this));
++      canvas->DrawRoundRect(
++          views::View::ConvertRectFromScreen(this, slot),
++          GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
++    }
++    return;
++  }
+   PaintDropPlaceholder(canvas);
+-  if (!CanPreviewIndividualTabDrop() || IsHandlingDrag()) {
++  if (IsHandlingDrag()) {
+     return;
+   }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -212,5 +212,5 @@ views::ProposedLayout UnpinnedTabContain
+     }
+     if (!excluded_group && drag_data && visible &&
+-        container.CanPreviewIndividualTabDrop()) {
++        container.CanPreviewRowDrop()) {
+       container.SetDropPlaceholderBounds(gfx::Rect(
+           x, height, bounds.width(), bounds.height()));
+@@ -221,4 +221,8 @@ views::ProposedLayout UnpinnedTabContain
+     }
+     layouts.child_layouts.emplace_back(child, visible, bounds);
++    // Continue drawing the floating tab without reserving a standalone row.
++    if (TabDragHandler::IsSplitPreviewSource(child)) {
++      return;
++    }
+     if (visible || (older_slot && layout_older)) {
+       previous_visible_group = is_group;
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_context.h
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_context.h
+@@ -152,4 +152,8 @@ class TabDragContext : public views::Vie
+   ReleaseDragController() = 0;
+ 
++  // Give a sidebar preview the same teardown on Escape as a canceled drop.
++  // Returning true means the controller may already have been destroyed.
++  virtual bool CancelDragPreview() { return false; }
++
+   // Destroys the current TabDragController. This cancel the existing drag
+   // operation.
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -578,6 +578,16 @@ TabDragController::Liveness TabDragContr
+       base::BindOnce(&TabDragController::EndDrag, base::Unretained(this),
+                      EndDragReason::kComplete),
+-      base::BindOnce(&TabDragController::EndDrag, base::Unretained(this),
+-                     EndDragReason::kCancel),
++      base::BindOnce(
++          [](TabDragController* controller) {
++            auto* owner = controller->attached_context_
++                              ? controller->attached_context_.get()
++                              : controller->source_context_.get();
++            if (owner && owner->GetDragController() == controller &&
++                owner->CancelDragPreview()) {
++              return;
++            }
++            controller->EndDrag(EndDragReason::kCancel);
++          },
++          base::Unretained(this)),
+       ref->source_context_->GetWidget()->GetNativeWindow());
+ 
+@@ -1070,4 +1080,12 @@ void TabDragController::RestoreFocus() {
+ 
+ bool TabDragController::CanStartDrag(const gfx::Point& point_in_screen) const {
++  // Use the same movement threshold for ordinary tabs and side-by-side
++  // gestures. Keep touch and group-header drags on their original threshold.
++  if (event_source_ == ui::mojom::DragEventSource::kMouse &&
++      !drag_data_.group_header_id()) {
++    constexpr int kTabDragDistance = 5;
++    return (point_in_screen - start_point_in_screen_).LengthSquared() >=
++           kTabDragDistance * kTabDragDistance;
++  }
+   // Determine if the mouse has moved beyond a minimum elasticity distance in
+   // any direction from the starting point.
+@@ -2195,4 +2213,11 @@ void TabDragController::EndDragImpl(EndD
+ 
+   base::WeakPtr<TabDragController> ref(weak_factory_.GetWeakPtr());
++  // A detached window runs its own event loop, which can reattach and
++  // finish the drag without another mouse event in the source sidebar.
++  if (type == EndDragType::kNormal && revert_callback_ && source_context_ &&
++      source_context_ == attached_context_ &&
++      revert_bounds_.Contains(last_point_in_screen_)) {
++    type = EndDragType::kCanceled;
++  }
+   DragState previous_state = current_state_;
+   current_state_ = DragState::kStopped;
+@@ -2285,5 +2310,10 @@ void TabDragController::EndDragImpl(EndD
+   TabDragContext* owning_context =
+       attached_context_ ? attached_context_.get() : source_context_.get();
++  auto revert = std::move(revert_callback_);
+   owning_context->DestroyDragController();
++  if (type == EndDragType::kCanceled && revert) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, std::move(revert));
++  }
+ 
+   CloseOrRestoreDeferredEmptyBrowsers(std::move(deferred_browsers));
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
+@@ -210,7 +210,21 @@ class TabDragController : public views::
+   [[nodiscard]] Liveness Drag(const gfx::Point& point_in_screen);
+ 
++  // Tests whether `point_in_screen` is past a minimum elasticity threshold
++  // required to start a drag.
++  bool CanStartDrag(const gfx::Point& point_in_screen) const;
++
+   // Complete the current drag session.
+   void EndDrag(EndDragReason reason);
+ 
++  // Undo source-side preparation after a canceled drag has reverted.
++  void SetRevertCallback(gfx::Rect home, base::OnceClosure callback) {
++    revert_bounds_ = home;
++    revert_callback_ = std::move(callback);
++  }
++
++  // A completed drop back home restores the row and seeds the release
++  // animation together, after the native controller has relinquished it.
++  base::OnceClosure TakeRevertCallback() { return std::move(revert_callback_); }
++
+   // Set a callback to be called when the nested drag loop / system DnD session
+   // finishes.
+@@ -348,8 +362,4 @@ class TabDragController : public views::
+   void RestoreFocus();
+ 
+-  // Tests whether `point_in_screen` is past a minimum elasticity threshold
+-  // required to start a drag.
+-  bool CanStartDrag(const gfx::Point& point_in_screen) const;
+-
+   // Invoked once a drag has started to determine the appropriate context to
+   // drag to (which may be the currently attached one).
+@@ -692,4 +702,6 @@ class TabDragController : public views::
+   // Called when the loop in RunMoveLoop finishes / system DnD session ends.
+   // Only for tests.
++  gfx::Rect revert_bounds_;
++  base::OnceClosure revert_callback_;
+   base::OnceClosure drag_loop_done_callback_;
+ 
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -1582,5 +1582,5 @@ void Tab::CloseButtonPressed(const ui::E
+   const std::vector<Tab*>& tabs_in_split = controller()->GetTabsInSplit(this);
+   if (tabs_in_split.size() > 0) {
+-    CHECK(tabs_in_split.size() == 2);
++    CHECK_GE(tabs_in_split.size(), 2u);
+     base::RecordAction(UserMetricsAction(this == tabs_in_split[0]
+                                              ? "CloseTab_StartTabInSplit"
+--- a/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
+@@ -4,4 +4,5 @@
+ 
+ #include "chrome/browser/ui/views/tabs/tab/tab_accessibility.h"
++#include "base/strings/string_number_conversions.h"
+ 
+ #include "chrome/browser/profiles/profile.h"
+@@ -124,8 +125,14 @@ std::u16string GetAccessibleTabLabel(con
+         tabs_in_split.begin(),
+         std::find(tabs_in_split.begin(), tabs_in_split.end(), tab));
+-    title = l10n_util::GetStringFUTF16(
+-        GetAccessibleTabLabelFormatStringForSplit(
+-            split_data->visual_data()->split_layout(), tab_index_in_split),
+-        title);
++    if (tabs_in_split.size() == 2) {
++      title = l10n_util::GetStringFUTF16(
++          GetAccessibleTabLabelFormatStringForSplit(
++              split_data->visual_data()->split_layout(), tab_index_in_split),
++          title);
++    } else {
++      title += u", Side by Side Tabs, " +
++               base::NumberToString16(tab_index_in_split + 1) + u" of " +
++               base::NumberToString16(tabs_in_split.size());
++    }
+   }
+ 
+--- a/components/sessions/core/live_tab_context.h
++++ b/components/sessions/core/live_tab_context.h
+@@ -111,9 +111,7 @@ class SESSIONS_EXPORT LiveTabContext {
+   virtual LiveTab* ReplaceRestoredTab(const tab_restore::Tab& tab) = 0;
+ 
+-  // Reconstructs a split view by merging |leading_tab| and |trailing_tab|
+-  // back into a coupled state defined by |split_id|.
++  // Reconstructs a row from its restored tabs in their saved order.
+   virtual void ReconstructSplit(
+-      LiveTab* leading_tab,
+-      LiveTab* trailing_tab,
++      const std::vector<LiveTab*>& members,
+       split_tabs::SplitTabId split_id,
+       const split_tabs::SplitTabVisualData& visual_data) = 0;
+--- a/components/sessions/core/tab_restore_service_helper.cc
++++ b/components/sessions/core/tab_restore_service_helper.cc
+@@ -197,14 +197,17 @@ void ReconstructSplits(
+     const std::map<SessionID, LiveTab*>& restored_tab_map) {
+   for (const auto& [split_id, tabs] : split_tabs_map) {
+-    CHECK(tabs.size() == 2);
+-    auto leading_it = restored_tab_map.find(tabs[0]->id);
+-    auto trailing_it = restored_tab_map.find(tabs[1]->id);
+-    if (leading_it != restored_tab_map.end() &&
+-        trailing_it != restored_tab_map.end()) {
+-      const split_tabs::SplitTabVisualData visual_data =
+-          tabs[0]->split_visual_data.value_or(split_tabs::SplitTabVisualData());
+-
+-      context->ReconstructSplit(leading_it->second, trailing_it->second,
+-                                split_id, visual_data);
++    std::vector<LiveTab*> members;
++    for (const auto& tab : tabs) {
++      auto it = restored_tab_map.find(tab->id);
++      if (it == restored_tab_map.end() || !it->second) {
++        break;
++      }
++      members.push_back(it->second);
++    }
++    // Skip incomplete rows, e.g. when a saved group changed while closed.
++    if (members.size() == tabs.size() && members.size() >= 2) {
++      context->ReconstructSplit(
++          members, split_id,
++          tabs.front()->split_visual_data.value_or(split_tabs::SplitTabVisualData()));
+     }
+   }
+@@ -1379,5 +1382,5 @@ std::optional<std::vector<LiveTab*>> Tab
+         if (restored_leading_tab && restored_trailing_tab &&
+             split.split_id.has_value()) {
+-          context->ReconstructSplit(restored_leading_tab, restored_trailing_tab,
++          context->ReconstructSplit({restored_leading_tab, restored_trailing_tab},
+                                     split.split_id.value(), split.visual_data);
+         }
