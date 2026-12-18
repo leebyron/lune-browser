@@ -223,11 +223,11 @@ def archive_version(lock):
     if 'archive_version' not in port:
         return lock['chromium_version']
     # Only this reviewed platform tree verifies and applies the complete Git delta.
-    if (lock['chromium_version'] != '159.0.8154.108'
-            or port['archive_version'] != '159.0.8154.107'
-            or port['chromium_commit'] != 'f26d35916422bec2c3e3f8447eb6ecd068c43095'
-            or lock['components']['macos']['tree'] != '6ea5ff158ae370235aa46ce46a4ad8cb49dde463'
-            or lock['components']['helium']['commit'] != 'df651d7cea4f0d2254ea8e04c30a9bd41314855d'):
+    if (lock['chromium_version'] != '159.0.8154.113'
+            or port['archive_version'] != '159.0.8154.112'
+            or port['chromium_commit'] != 'd5259508ce2741a8a95a777bc5322901f84ffbf2'
+            or lock['components']['macos']['tree'] != '5557a49a12aa3b82b5f963e7930a03e2a3876d16'
+            or lock['components']['helium']['commit'] != '10c7f2eba089707c5dc8a3615f6fecd874ad5893'):
         raise ValueError('Unreviewed Chromium archive reconstruction')
     return port['archive_version']
 
