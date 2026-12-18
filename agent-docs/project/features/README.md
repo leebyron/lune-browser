@@ -49,6 +49,7 @@ Start with the relevant UI surface. Feature records cover behavior, design const
 
 ## Sidebar and tab groups
 
+- [Side by Side Tabs preview](side-by-side-tabs.md)
 - [Native Bookmarks sidebar](native-bookmarks-sidebar.md)
 - [Independent tab shortcut order](independent-tab-cycling.md)
 - [Native tab status indicators](tab-status-indicators.md)

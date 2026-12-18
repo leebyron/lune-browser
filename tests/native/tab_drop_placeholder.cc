@@ -37,6 +37,10 @@ class DraggedTabsContainer {
   HostView host; const HostView* unused=nullptr; HostView* host_view_=&host;
   bool IsHandlingDrag() const {return handling;}
   bool CanPreviewIndividualTabDrop() const {return eligible;}
+  bool CanPreviewRowDrop() const {return eligible;}
+  bool split_preview=false;
+  bool HasSplitPreview() const {return split_preview;}
+  const DraggedTabsContainer& GetDragHandler() const {return *this;}
   void PaintDropPlaceholder(gfx::Canvas*) const;
 };
 // PRODUCTION_PAINT
@@ -80,6 +84,18 @@ int main(){
   }
   DraggedTabsContainer cancelled;cancelled.handling=true;
   gfx::Canvas after;cancelled.PaintDropPlaceholder(&after);assert(after.draws==0);
+#ifdef HAS_SPLIT_PREVIEW
+  // An active split preview yields marker ownership to the native grid
+  // only after the single-tab drag has taken over.
+  DraggedTabsContainer grid;
+  grid.eligible=grid.handling=grid.split_preview=true;
+  gfx::Canvas preview;
+  grid.PaintDropPlaceholder(&preview);
+  assert(preview.draws==0);
+  grid.split_preview=false;
+  grid.PaintDropPlaceholder(&preview);
+  assert(preview.draws==1);
+#endif
   const auto idle=Layout(false),drag=Layout(true);
   assert(idle.host_size.h==0 && idle.host_size.w==0);
   assert(drag.host_size.h==0 && drag.host_size.w==0);

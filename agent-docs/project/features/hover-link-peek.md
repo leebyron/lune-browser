@@ -7,7 +7,10 @@ the user selects an open preview. Only HTTP(S) links qualify, excluding download
 Links that open a new browsing context start a two-second dwell. Holding Shift starts a 750-millisecond
 dwell and makes other eligible hyperlinks qualify, including when pressed after
 the pointer is already over a link. Releasing Shift before the dwell completes
-resets the timer. Command, Control, and Option suppress the dwell.
+resets the timer. In the local [Side by Side preview](side-by-side-tabs.md), Command and
+Option together use the same dwell to preview a right pane. This gesture
+is suppressed in an existing set, where Command-Option-click reuses a pane.
+Control or either Command or Option alone suppresses the dwell.
 While a hover peek is open and for three seconds after it closes, the dwell
 for another eligible link is 500 milliseconds, including with Shift held.
 Each new peek keeps this shorter timer active through its own close.
@@ -37,23 +40,27 @@ The page extends to the native rounded corners. On macOS 14 and later, the
 popover clips a reflection of the live page edge into its arrow, so scrolling
 content and the surrounding page background meet at the same seam.
 
-**Preview size** and **Page scale** are independent controls in Appearance settings. The preview size targets 20–60% of the source viewport, subject
+**Preview size** and **Page scale** are independent controls in Appearance settings. The preview size targets 20–60% of the destination viewport, subject
 to the available screen space. The page can be drawn at 20–100% scale.
 Both start at 50%, so a half-size preview has the same layout viewport as
-the source. At 50% preview size and 67% page scale, the preview lays the
+the destination. A Shift preview from a side-by-side tab uses the full
+page area of the set. A Command-Option preview uses the new right half.
+At 50% preview size and 67% page scale, the preview lays the
 page out at about 75% of the source viewport while drawing text larger.
 At 100% page scale, the preview shows the page at full size in a smaller
 viewport.
 
 The preview accepts wheel and trackpad scrolling. A left click on the
 preview or its source link opens the already-loaded page in a new tab.
+For a Command-Option preview the new tab opens beside the source page.
+The source shrinks in sync with the preview's expansion.
 The live page expands over 240 milliseconds with an ease-out curve while
 the display scale returns to 100%. During the final handoff, a temporary
 window displays the same live renderer surface as the preview. The preview
 stays visible until that window presents. The tab then takes ownership of
 the page and replaces the temporary window when its own frame is on screen.
 The native context menu offers
-Open Link in New Tab, Open Link in Split View, the hover toggle, and presets
+Open Link in New Tab, Open Link in Side by Side on a standalone page, the hover toggle, and presets
 that resize or rescale the current preview immediately. Switching the hover
 preference off in the menu lets the current preview stay open until dismissal.
 Moving farther than 32 points from the popover starts a 110-millisecond fade.

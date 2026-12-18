@@ -32,9 +32,13 @@ def morph_fixture(source, common, template):
     dragged = (common / 'dragged_tabs_container.cc').read_text()
     constants = (source / 'chrome/browser/ui/layout_constants.cc').read_text()
     tween = (source / 'ui/gfx/animation/tween.cc').read_text()
-    sizes = '\n'.join(re.search(rf'case LayoutConstant::{name}:\s*return [^;]+;',
-                                constants)[0]
-                      for name in ('kVerticalTabHeight', 'kVerticalTabPinnedHeight'))
+    def height_case(name):
+        marker = f'case LayoutConstant::{name}:'
+        if marker + ' {' in constants:
+            return block(constants, marker)
+        return re.search(rf'{marker}\s*return [^;]+;', constants)[0]
+
+    sizes = '\n'.join(map(height_case, ('kVerticalTabHeight', 'kVerticalTabPinnedHeight')))
     bounds = block(dragged, 'void DraggedTabsContainer::OnViewBoundsChanged(')
     anchor = re.search(r'dragging_views_bounds_ = gfx::Rect\(([^;]+);', bounds)[0]
     assert 'ApplyLayout(CalculateLayout(TabView().width(), TabView().height()))' in layout
@@ -71,6 +75,8 @@ def main():
     empty = block((common / 'pinned_tab_container_view_vertical_layout.cc').read_text(),
                   'if (children_on_row == 0)')
     template = (root / 'tests/native/tab_drop_placeholder.cc').read_text()
+    if 'HasSplitPreview()' in paint:
+        template = '#define HAS_SPLIT_PREVIEW\n' + template
     materials = source / 'chrome/browser/ui/views/helium/native_frame_materials.cc'
     color = block(materials.read_text(), 'SkColor ChromeDropPlaceholderColor(')
     fixture = template.replace('// PRODUCTION_DROP_COLOR', color).replace(
@@ -84,6 +90,14 @@ def main():
         checks = [
                 ('grid', root / 'tests/native/pinned_tab_drop_target.cc'),
                 ('placeholder', scratch / 'placeholder.cc')]
+        panes = source / 'chrome/browser/ui/views/frame/multi_contents_view.cc'
+        if 'void MultiContentsView::SetPaneCount(' in panes.read_text():
+            swap = block(panes.read_text(), 'void MultiContentsView::SwapContentsInSplitView(')
+            sort = swap[swap.index('std::ranges::sort('):swap.index('});') + 3]
+            path = scratch / 'pane_order.cc'
+            path.write_text((root / 'tests/native/side_by_side_drag.cc').read_text().replace(
+                '// PRODUCTION_PANE_SORT', sort))
+            checks.append(('pane_order', path))
         if args.morph:
             path = scratch / 'morph.cc'
             path.write_text(morph_fixture(
@@ -116,6 +130,9 @@ def main():
                   'lightweight Views/Canvas stubs; native pointer delivery is not simulated.'),
     }
     report['production_sha256'][materials.name] = sha(materials)
+    if 'pane_order' in results:
+        report['production_sha256'][panes.name] = sha(panes)
+        report['scope'] += ' Pane tests compile the production page container sort with a stub tab model.'
     if args.morph:
         report['production_sha256'].update({
             name: sha(common / name)

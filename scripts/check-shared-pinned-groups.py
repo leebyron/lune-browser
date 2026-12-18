@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify two-window pinned group behavior or create a legacy-profile review fixture."""
+"""Check shared pins and recently closed windows in disposable Lune profiles."""
 
 import argparse
 import importlib.util
@@ -165,18 +165,28 @@ def launch(binary, profile, ext, controller_url, log):
             raise RuntimeError(f'Browser quit with status {code}. See {log}')
 
 
-def legacy_pin(profile):
+def legacy_pin(profile, rows=(), pin_group=True):
     # Generate a genuine 159 session first, then set Lune's documented trailing
     # is_pinned field on just our fixture group, as an older Lune profile would.
     sessions = sorted((profile / 'Default/Sessions').glob('Session_*'))
     records = []
     changed = 0
+    splits = {}
     for kind, payload in commands(sessions[-1]):
+        if kind == 36:
+            splits[struct.unpack_from('<i', payload)[0]] = payload[4:]
         if kind == 27 and TITLE.encode('utf-16le') in payload:
             assert payload[-4:] == bytes(4)
-            payload = payload[:-4] + struct.pack('<I', 1)
+            payload = payload[:-4] + struct.pack('<I', int(pin_group))
             changed += 1
         records.append(struct.pack('<HB', len(payload) + 1, kind) + payload)
+    # Chromium's extension API can create pairs only. Extend the saved
+    # pair to the remaining adjacent fixture tabs before restoring it.
+    for row in rows:
+        split = splits[row[0]]
+        assert split == splits[row[1]] and any(split)
+        for tab in row[2:]:
+            records.append(struct.pack('<HBi', len(split) + 5, 36, tab) + split)
     assert changed, 'Missing fixture group in saved Chromium session'
     sessions[-1].write_bytes(b'SNSS' + struct.pack('<I', 3) + b''.join(records))
 
@@ -247,13 +257,129 @@ def exercise(test, urls, report):
     return name
 
 
-def run(binary, root, review, logdir, report, previous_binary=None):
+def reopen_rows(test, urls, count, report):
+    def order(window):
+        local = sorted((t for t in test.tabs() if t['windowId'] == window),
+                       key=lambda t: t['index'])
+        return [t.get('pendingUrl') or t['url'] for t in local]
+
+    def verify(window, names):
+        ids = set()
+        for name in names:
+            tabs = [test.tab(window, urls[name] + f'?{i}') for i in range(count)]
+            assert len({t['splitViewId'] for t in tabs}) == 1, tabs
+            ids.add(tabs[0]['splitViewId'])
+        assert len(ids) == len(names) and -1 not in ids, ids
+
+    source = test.copies(TITLE, 1)[0]['windowId']
+    # Keep the test controls alive in the other window.
+    other = next(w['id'] for w in test.js('chrome.windows.getAll()') if w['id'] != source)
+    for tab in test.tabs():
+        if tab['windowId'] == source and not (tab.get('pendingUrl') or tab['url']).startswith('file:'):
+            test.js(f'chrome.tabs.move({tab["id"]}, {{windowId:{other},index:-1}})')
+    selected = urls['pin'] + '?1'
+    test.js(f'chrome.tabs.update({test.tab(source, selected)["id"]}, {{active:true}})')
+    test.js('chrome.sessions.getRecentlyClosed({})')
+    for names in (('pin', 'notes'), ('pin',)):
+        if len(names) == 1:
+            remove = [t['id'] for t in test.tabs() if t['windowId'] == source and
+                      not (t.get('pendingUrl') or t['url']).startswith(urls['pin'] + '?')]
+            test.js(f'chrome.tabs.remove({remove})')
+        original = order(source)
+        verify(source, names)
+        test.js(f'chrome.windows.remove({source})')
+        closed = native_tabs.wait_for(lambda: next((e['window'] for e in
+            test.js('chrome.sessions.getRecentlyClosed({})') if 'window' in e), None),
+            'recently closed fixture window')
+        restored = test.js('chrome.sessions.restore(' + json.dumps(closed['sessionId']) + ')')
+        source = restored['window']['id']
+        verify(source, names)
+        assert order(source) == original, (order(source), original)
+        assert test.tab(source, selected)['active']
+        case = 'ordinary and grouped rows' if len(names) == 2 else 'a single row'
+        report.append(f'Reopened {case} with {count} panes, preserving order and selection')
+
+
+def shared_rows(binary, profile, ext, control, urls, logdir, report, count, reopen):
+    rows = []
+    if reopen:
+        manifest = ext / 'manifest.json'
+        data = json.loads(manifest.read_text())
+        data['permissions'].append('sessions')
+        manifest.write_text(json.dumps(data))
+    with launch(binary, profile, ext, control, logdir/'create.log') as test:
+        window = test.js('chrome.windows.getCurrent()')['id']
+        if reopen:
+            window = test.js('chrome.windows.create(' + json.dumps(dict(url=urls['one'])) + ')')['id']
+        for pinned in (True, False):
+            ids = [test.create(window, urls['pin' if pinned else 'notes'] + f'?{i}', pinned and not reopen)
+                   for i in range(count)]
+            ids.sort(key=lambda tab: test.js(f'chrome.tabs.get({tab})')['index'])
+            if not pinned:
+                group = test.js(f'chrome.tabs.group({{tabIds:{ids}}})')
+                test.js(f'chrome.tabGroups.update({group}, {{title:{json.dumps(TITLE)}}})')
+            test.js(f'chrome.tabs.createSplit({ids[:2]})')
+            rows.append(ids)
+    legacy_pin(profile, rows, pin_group=not reopen)
+
+    def copies(test, windows, pinned, order, joined=True):
+        def read():
+            result = {}
+            for tab in test.tabs():
+                if (tab['pinned'] if pinned else tab['groupId'] != -1):
+                    result.setdefault(tab['windowId'], []).append(tab)
+            if len(result) != windows:
+                return
+            for tabs in result.values():
+                tabs.sort(key=lambda t: t['index'])
+                ids = {t['splitViewId'] for t in tabs}
+                if len(ids) != 1 or (-1 in ids) == joined:
+                    return
+                if [(t.get('pendingUrl') or t['url']) for t in tabs] != order:
+                    return
+            return result
+        return native_tabs.wait_for(read, f'{windows} copies, pinned={pinned}, joined={joined}, {order}')
+
+    orders = {}
+    with launch(binary, profile, ext, control, logdir/'share.log') as test:
+        if reopen:
+            reopen_rows(test, urls, count, report)
+            return
+        for pinned in (True, False):
+            tabs = sorted((t for t in test.tabs() if
+                           (t['pinned'] if pinned else t['groupId'] != -1)), key=lambda t: t['index'])
+            assert len(tabs) == count
+            orders[pinned] = [t.get('pendingUrl') or t['url'] for t in tabs]
+            copies(test, 1, pinned, orders[pinned])
+        test.enable()
+        test.js('chrome.windows.create(' + json.dumps(dict(url=urls['two'])) + ')')
+        for pinned, order in orders.items():
+            before = copies(test, 2, pinned, order)
+            first = next(iter(before.values()))
+            test.js(f'chrome.tabs.move({first[0]["id"]}, {{index:{first[-1]["index"]}}})')
+            order.append(order.pop(0))
+            after = copies(test, 2, pinned, order)
+            for win, tabs in before.items():
+                assert [t['id'] for t in after[win]] == [t['id'] for t in tabs[1:] + tabs[:1]]
+                assert after[win][0]['splitViewId'] == tabs[0]['splitViewId']
+            report.append(f'{count} panes shared and reordered in place, grid={pinned}')
+    with launch(binary, profile, ext, control, logdir/'restart.log') as test:
+        for pinned, order in orders.items():
+            tabs = next(iter(copies(test, 2, pinned, order).values()))
+            test.js(f'chrome.tabs.unsplit({tabs[0]["splitViewId"]})')
+            copies(test, 2, pinned, order, joined=False)
+            report.append(f'{count} panes restored and separated, grid={pinned}')
+
+
+def run(binary, root, review, logdir, report, previous_binary=None, panes=None, reopen=False):
     profile = root / 'profile'
     (profile / 'Default').mkdir(parents=True)
     (profile / 'Default/Preferences').write_text(json.dumps({'helium': {
         'completed_onboarding': True, 'services': {'enabled': False, 'browser_updates': False}}}))
     ext, control = native_tabs.install_fixture(profile)
     urls = write_pages(root)
+    if panes:
+        return shared_rows(binary, profile, ext, control, urls, logdir, report, panes, reopen)
     seed_binary = previous_binary or binary
     with launch(seed_binary, profile, ext, control, logdir/'01-create.log') as test:
         original_version = test.cdp.send('Browser.getVersion')['product']
@@ -298,10 +424,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--reopen', action='store_true',
+                        help='Check Recently Closed instead of persistent pins')
+    parser.add_argument('--panes', type=int, choices=(2, 3, 4),
+                        help='Test side-by-side rows of this size')
     parser.add_argument('--review', action='store_true')
     parser.add_argument('--previous-output', type=Path,
                         help='Disposable previous release output used to create the migration session')
     args = parser.parse_args()
+    if args.reopen and not args.panes:
+        parser.error('--reopen requires --panes')
+    if args.panes and (args.review or args.previous_output):
+        parser.error('--panes runs only on the current headless build')
     if not args.review:
         # The native multi-tab close sheet is exercised separately. Headless
         # still creates normal browser windows and uses the same tab model.
@@ -326,7 +460,7 @@ def main():
             result['review_directory'] = str(root)
         else:
             with temporary_profile('lune-159-group-check-') as tmp:
-                run(binary, Path(tmp), False, args.evidence, cases, previous_binary)
+                run(binary, Path(tmp), False, args.evidence, cases, previous_binary, args.panes, args.reopen)
         result['passed'] = True
     finally:
         (args.evidence/'result.json').write_text(json.dumps(result, indent=2)+'\n')
