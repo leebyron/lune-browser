@@ -71,7 +71,7 @@ extension pins.
 
 ## Pinned extension artwork and counts
 
-Tint grayscale extension artwork to the toolbar foreground while retaining the icon’s contrast and transparency. Restore original color across the glass pill on hover and for every extension throughout a toolbar drag. An open extension popup or context menu keeps its own icon in color. Ease into original color over 180 ms and back to the tint over 300 ms, starting from the current blend on reversal. Apply Reduce Motion immediately.
+Tint grayscale extension artwork to the toolbar foreground while retaining the icon’s contrast and transparency. Restore original color across the glass pill on hover and for every extension throughout a toolbar drag. In the sidebar, hovering anywhere in the bottom button rectangle restores original colors, including the gap before More. Gaps still pass clicks through. The outer drop padding is outside the hover area. An open extension popup or context menu keeps its own icon in color. Ease into original color over 180 ms and back to the tint over 300 ms, starting from the current blend on reversal. Apply Reduce Motion immediately.
 
 Draw numeric badges, including abbreviated counts, in 11 pt high capsules. Center the visible 8 pt semibold glyphs and size the capsule to fit. Color the capsule with the extension artwork and apply the same toolbar tint and motion, with contrasting text and a clear gap from the glyph artwork.
 
