@@ -1,0 +1,43 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -2351,11 +2351,20 @@ void DrawSidebarToolbarHighlight(NSWindo
+     }
+     return;
+   }
++  const bool active =
++      !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window);
+   const bool receives_pointer =
+-      !_buttons.empty() && helium::IsNativeToolbarWindowActive(self.window) &&
+-      WindowReceivesToolbarPointer(window, pointer);
+-  bool pill_hovered = false;
+-  if (receives_pointer) {
++      active && WindowReceivesToolbarPointer(window, pointer);
++  bool surface_hovered = false;
++  if (_footerTrackingArea) {
++    // Gaps pass clicks to the browser. Track color across the parent footer
++    // rectangle, excluding the child window's extra drop padding.
++    const NSPoint local =
++        [self convertPoint:[self.window convertPointFromScreen:pointer]
++                  fromView:nil];
++    surface_hovered = active && !self.sliding && NSPointInRect(local, self.bounds) &&
++        (receives_pointer || WindowReceivesToolbarPointer(self.window, pointer));
++  } else if (receives_pointer) {
+     const NSRect bounds = _viewsContent
+         ? [_controls convertRect:_controls.bounds toView:_trackingView]
+         : _trackingView.bounds;
+@@ -2363,13 +2372,13 @@ void DrawSidebarToolbarHighlight(NSWindo
+         [_trackingView convertPoint:[window convertPointFromScreen:pointer]
+                            fromView:nil];
+     const CGFloat radius = std::min(NSWidth(bounds), NSHeight(bounds)) / 2;
+-    pill_hovered =
++    surface_hovered =
+         NSPointInRect(local, bounds) &&
+         [[NSBezierPath bezierPathWithRoundedRect:bounds
+                                          xRadius:radius
+                                          yRadius:radius] containsPoint:local];
+   }
+-  const bool show_original_color = pill_hovered || dragging;
++  const bool show_original_color = surface_hovered || dragging;
+   for (const auto& button : _buttons) {
+     if (auto* action = views::AsViewClass<ToolbarActionView>(button.get())) {
+       action->SetFloatingPillShowsOriginalColor(show_original_color);
