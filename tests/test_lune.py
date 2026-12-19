@@ -214,9 +214,9 @@ class LockTests(unittest.TestCase):
             lune.validate_lock(self.lock)
 
     def test_toolchain_change_requires_review(self):
-        product = {"xcode_version": "27.2", "xcode_build": "27B52", "macos_sdk_version": "27.2"}
-        lune.check_toolchain("Xcode 27.2\nBuild version 27B52", "27.2", product)
-        for version, sdk in [("Xcode 27.3\nBuild version 27C1", "27.2"), ("Xcode 27.2\nBuild version 27B52", "27.3")]:
+        product = {"xcode_version": "27.3", "xcode_build": "27C47", "macos_sdk_version": "27.3"}
+        lune.check_toolchain("Xcode 27.3\nBuild version 27C47", "27.3", product)
+        for version, sdk in [("Xcode 27.2\nBuild version 27B52", "27.3"), ("Xcode 27.3\nBuild version 27C47", "27.2")]:
             with self.assertRaisesRegex(ValueError, "Toolchain differs"):
                 lune.check_toolchain(version, sdk, product)
 
