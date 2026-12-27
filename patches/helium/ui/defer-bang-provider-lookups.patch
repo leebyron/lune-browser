@@ -1,0 +1,72 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_suggestions.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_suggestions.cc
+@@ -71,7 +71,8 @@ void HeliumCommandBarSuggestions::Stop()
+ void HeliumCommandBarSuggestions::Start(const std::u16string& query,
+                                       const std::string& keyword) {
+   Stop();
+-  if (query.empty() || (keyword.empty() && query.starts_with(u"!")) ||
++  if (query.empty() || keyword.starts_with("!") ||
++      (keyword.empty() && query.starts_with(u"!")) ||
+       profile_->IsOffTheRecord() ||
+       !profile_->GetPrefs()->GetBoolean(prefs::kSearchSuggestEnabled)) {
+     return;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -6697,10 +6697,14 @@ CABasicAnimation* AddressFocusAnimation(
+   input.set_current_url(
+       LocationBarModel::From(_browserView->browser())->GetURL());
+   input.set_prevent_inline_autocomplete(true);
++  // Chromium's synchronous keyword providers also look up bang prefixes.
++  // Let the native metadata rows handle them until actual submission.
++  auto* service =
++      TemplateURLServiceFactory::GetForProfile(_browserView->GetProfile());
++  auto defer_bangs = service ? std::optional(service->DeferBangCreation())
++                             : std::nullopt;
+   AutocompleteInput keyword_input(input);
+-  if (auto *service =
+-          TemplateURLServiceFactory::GetForProfile(_browserView->GetProfile());
+-      service &&
++  if (service &&
+       AutocompleteInput::GetSubstitutingTemplateURLForInput(service,
+                                                             &keyword_input) &&
+       !keyword_input.text().empty()) {
+--- a/components/search_engines/template_url_service.cc
++++ b/components/search_engines/template_url_service.cc
+@@ -1882,7 +1882,7 @@ std::unique_ptr<TemplateURLService::Bang
+ }
+ 
+ TemplateURL* TemplateURLService::CreateBang(size_t id) {
+-  if (!CanCreateBang(id)) {
++  if (defer_bang_creation_ || !CanCreateBang(id)) {
+     return nullptr;
+   }
+ 
+--- a/components/search_engines/template_url_service.h
++++ b/components/search_engines/template_url_service.h
+@@ -14,6 +14,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/auto_reset.h"
+ #include "base/callback_list.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_forward.h"
+@@ -339,6 +340,10 @@ class TemplateURLService final : public
+   TemplateURLVector GetTemplateURLs();
+ 
+   // Suggestion matching must not register a TemplateURL for every result.
++  base::AutoReset<bool> DeferBangCreation() {
++    return base::AutoReset<bool>(&defer_bang_creation_, true);
++  }
++
+   struct BangMetadata {
+     std::u16string keyword;
+     std::u16string name;
+@@ -1005,6 +1010,7 @@ class TemplateURLService final : public
+ 
+   std::unique_ptr<Bangs::BangManager> bang_manager_;
+   scoped_refptr<const Bangs::Catalogue> bang_catalogue_;
++  bool defer_bang_creation_ = false;
+   std::unique_ptr<BangIndex> bang_index_;
+   std::vector<bool> created_bangs_;
+   TemplateURLID first_bang_id_;

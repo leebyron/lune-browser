@@ -1,0 +1,74 @@
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
+@@ -98,13 +98,6 @@ OnboardingMessageHandler::OnboardingMess
+         registry->enabled_extensions().Contains(helium::kUBlockOriginComponentId));
+   }
+   pref_change_registrar_.Init(pref_service_);
+-
+-  for (const auto [key, _] : GetPreferencesDict()) {
+-    pref_change_registrar_.Add(
+-        SetupPreferenceName(key),
+-        base::BindRepeating(&OnboardingMessageHandler::OnPreferencesChanged,
+-                            base::Unretained(this)));
+-  }
+ }
+ 
+ OnboardingMessageHandler::~OnboardingMessageHandler() = default;
+@@ -149,14 +142,18 @@ base::DictValue OnboardingMessageHandler
+ }
+ 
+ void OnboardingMessageHandler::OnPreferencesChanged() {
+-  AllowJavascript();
++  if (!IsJavascriptAllowed()) {
++    return;
++  }
+   FireWebUIListener("helium-prefs-changed", GetPreferencesDict());
+ }
+ 
+ void OnboardingMessageHandler::OnExtensionLoaded(
+     content::BrowserContext*,
+     const extensions::Extension* extension) {
+-  AllowJavascript();
++  if (!IsJavascriptAllowed()) {
++    return;
++  }
+   FireWebUIListener("extension-state-changed",
+                     base::DictValue().Set(extension->id(), true));
+ }
+@@ -171,7 +168,9 @@ void OnboardingMessageHandler::OnExtensi
+     return;
+   }
+ 
+-  AllowJavascript();
++  if (!IsJavascriptAllowed()) {
++    return;
++  }
+   FireWebUIListener("extension-state-changed",
+                     base::DictValue().Set(extension->id(), false));
+ }
+@@ -367,6 +366,16 @@ void OnboardingMessageHandler::HandleGet
+   const auto& callback_id = args[0].GetString();
+ 
+   AllowJavascript();
++  // An extension can release a preference during profile startup, before
++  // Setup commits. Only observe once the document requests its snapshot.
++  if (pref_change_registrar_.IsEmpty()) {
++    for (const auto [key, _] : GetPreferencesDict()) {
++      pref_change_registrar_.Add(
++          SetupPreferenceName(key),
++          base::BindRepeating(&OnboardingMessageHandler::OnPreferencesChanged,
++                              base::Unretained(this)));
++    }
++  }
+   ResolveJavascriptCallback(base::Value(callback_id),
+                             base::Value(GetPreferencesDict()));
+ }
+@@ -516,6 +525,8 @@ void OnboardingMessageHandler::DidStartN
+ }
+ 
+ void OnboardingMessageHandler::OnJavascriptDisallowed() {
++  pref_change_registrar_.RemoveAll();
++  extension_registry_observation_.Reset();
+   theme_observation_.Reset();
+   CloseAppearance();
+ }

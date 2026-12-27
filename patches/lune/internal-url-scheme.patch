@@ -1,6 +1,6 @@
 --- a/chrome/browser/resources/tab_search/tab_search_item.ts
 +++ b/chrome/browser/resources/tab_search/tab_search_item.ts
-@@ -216,8 +216,8 @@
+@@ -216,8 +216,8 @@ export class TabSearchItemElement extend
  
      // Show chrome:// if it's a chrome internal url
      const protocol = new URL(normalizeURL(data.tab.url)).protocol;
@@ -13,7 +13,7 @@
  
 --- a/components/omnibox/browser/builtin_provider.cc
 +++ b/components/omnibox/browser/builtin_provider.cc
-@@ -74,7 +74,7 @@
+@@ -72,7 +72,7 @@ void BuiltinProvider::DoBuiltinAutocompl
      for (const std::u16string& url :
           client_->GetBuiltinsToProvideAsUserTypes()) {
        DCHECK(url.starts_with(u"chrome://"));
@@ -24,7 +24,7 @@
    } else {
 --- a/components/url_formatter/url_fixer.cc
 +++ b/components/url_formatter/url_fixer.cc
-@@ -40,7 +40,7 @@
+@@ -40,7 +40,7 @@ namespace {
  
  // Hardcode these constants to avoid dependences on //chrome and //content.
  const char kChromeUIScheme[] = "chrome";
@@ -35,7 +35,7 @@
  const char kViewSourceScheme[] = "view-source";
 --- a/content/public/common/url_constants.h
 +++ b/content/public/common/url_constants.h
-@@ -19,7 +19,7 @@
+@@ -19,7 +19,7 @@ namespace content {
  inline constexpr char kChromeDevToolsScheme[] = "devtools";
  inline constexpr char kChromeErrorScheme[] = "chrome-error";
  inline constexpr char kChromeUIScheme[] = "chrome";  // Used for WebUIs.
@@ -46,19 +46,29 @@
  inline constexpr char kViewSourceScheme[] = "view-source";
 --- a/components/url_formatter/url_formatter.cc
 +++ b/components/url_formatter/url_formatter.cc
-@@ -632,8 +632,13 @@
-       replacements.SetSchemeStr(content::kHeliumUIScheme);
-       url_ = url.ReplaceComponents(replacements);
- 
--      return FormatUrlWithAdjustments(url_, format_types, unescape_rules,
--                                      new_parsed, prefix_end, adjustments);
-+      std::u16string formatted = FormatUrlWithAdjustments(
-+          url_, format_types, unescape_rules, new_parsed, prefix_end, adjustments);
-+      // Lune's scheme is shorter than chrome; preserve original-to-display
-+      // offsets for selections and match highlighting after the replacement.
-+      base::OffsetAdjuster::MergeSequentialAdjustments(
-+          {{0, url.scheme().size(), url_.scheme().size()}}, adjustments);
-+      return formatted;
-     }
+@@ -628,7 +628,24 @@ std::u16string FormatUrlWithAdjustments(
+     std::u16string result = FormatUrlWithAdjustments(
+         url, format_types & ~kFormatReplaceChromeProtocol, unescape_rules,
+         new_parsed, prefix_end, adjustments);
+-    base::ReplaceFirstSubstringAfterOffset(&result, 0, u"chrome", u"helium");
++    // Lune is two characters shorter. Preserve display selection offsets.
++    result.replace(0, 6, u"lune");
++    if (adjustments) {
++      base::OffsetAdjuster::MergeSequentialAdjustments({{0, 6, 4}}, adjustments);
++    }
++    if (prefix_end && *prefix_end >= 6) {
++      *prefix_end -= 2;
++    }
++    if (new_parsed) {
++      new_parsed->scheme.len = 4;
++      for (auto* part : {&new_parsed->username, &new_parsed->password,
++                         &new_parsed->host, &new_parsed->port, &new_parsed->path,
++                         &new_parsed->query, &new_parsed->ref}) {
++        if (part->is_valid()) {
++          part->begin -= 2;
++        }
++      }
++    }
+     return result;
    }
  

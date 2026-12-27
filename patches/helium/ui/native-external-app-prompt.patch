@@ -1,6 +1,7 @@
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -19437,4 +19437,13 @@ Please help our engineers fix this probl
+@@ -19916,6 +19916,15 @@ Please help our engineers fix this probl
+       <message name="IDS_NTP_CUSTOMIZE_TOOLBAR_TOGGLE_SIDEBAR" desc="Label in Customize Toolbar for the button that shows or hides the tab sidebar.">
          Toggle Sidebar
        </message>
 +      <message name="IDS_EXTERNAL_PROTOCOL_ALWAYS_ALLOW_BUTTON_TEXT" desc="Button that opens the external app and allows the requesting site to open this type of link again without asking.">
@@ -14,9 +15,11 @@
 +      </message>
        <message name="IDS_COMMAND_BAR_SHOW_QR_CODE" desc="Command palette action to show a QR code for the current page.">
          Show QR Code
+       </message>
 --- a/chrome/browser/ui/views/BUILD.gn
 +++ b/chrome/browser/ui/views/BUILD.gn
-@@ -881,4 +881,14 @@ source_set("external_protocol_dialog") {
+@@ -882,6 +882,16 @@ source_set("external_protocol_dialog") {
+   if (!is_android) {
      deps += [ "//chrome/browser:shell_integration" ]
    }
 +  if (is_mac) {
@@ -31,9 +34,11 @@
 +  }
  }
  
+ source_set("first_run_dialog") {
 --- a/chrome/browser/ui/views/external_protocol_dialog.cc
 +++ b/chrome/browser/ui/views/external_protocol_dialog.cc
-@@ -7,5 +7,7 @@
+@@ -6,7 +6,9 @@
+ 
  #include <utility>
  
 -#include "base/strings/string_util.h"
@@ -42,7 +47,9 @@
 +#include "base/scoped_observation.h"
  #include "base/types/optional_util.h"
  #include "build/build_config.h"
-@@ -15,7 +17,5 @@
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+@@ -14,9 +16,7 @@
+ #include "chrome/browser/picture_in_picture/scoped_picture_in_picture_occlusion_observation.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/shell_integration.h"
 -#include "chrome/browser/tab_contents/tab_util.h"
@@ -50,7 +57,9 @@
 -#include "chrome/browser/ui/views/chrome_typography.h"
  #include "chrome/common/pref_names.h"
  #include "chrome/grit/generated_resources.h"
-@@ -31,10 +31,20 @@
+ #include "components/constrained_window/constrained_window_views.h"
+@@ -30,12 +30,22 @@
+ #include "ui/base/mojom/ui_base_types.mojom-shared.h"
  #include "ui/base/page_transition_types.h"
  #include "ui/gfx/text_elider.h"
 -#include "ui/views/controls/label.h"
@@ -73,7 +82,9 @@
 +
  using content::WebContents;
  
-@@ -51,24 +61,51 @@ std::u16string GetMessageTextForOrigin(
+ namespace {
+@@ -50,46 +60,217 @@ std::u16string GetMessageTextForOrigin(
+       url_formatter::FormatOriginForSecurityDisplay(*origin));
  }
  
 +bool MayRemember(WebContents& contents,
@@ -137,7 +148,7 @@
 -  // Simulates Picture-in-Picture occlussion changed for testing.
    void SimulateOcclusionStateChangedForTesting(bool occluded) {
      OnOcclusionStateChanged(occluded);
-@@ -76,19 +113,163 @@ class ExternalProtocolDialog::PictureInP
+   }
  
   private:
 -  // PictureInPictureOcclusionObserver:
@@ -306,7 +317,9 @@
 +
  #if !BUILDFLAG(IS_CHROMEOS)
  // static
-@@ -109,4 +290,14 @@ void ExternalProtocolHandler::RunExterna
+ void ExternalProtocolHandler::RunExternalProtocolDialog(
+@@ -108,6 +289,16 @@ void ExternalProtocolHandler::RunExterna
+     return;
    }
  
 +#if BUILDFLAG(IS_MAC)
@@ -321,14 +334,17 @@
 +
    // Windowing system takes ownership.
    new ExternalProtocolDialog(web_contents, url, program_name, initiating_origin,
-@@ -155,6 +346,4 @@ ExternalProtocolDialog::ExternalProtocol
+                              std::move(initiator_document));
+@@ -154,21 +345,13 @@ ExternalProtocolDialog::ExternalProtocol
+ 
    SetUseDefaultFillLayout(true);
  
 -  Profile* profile =
 -      Profile::FromBrowserContext(web_contents->GetBrowserContext());
    // The checkbox allows the user to opt-in to relaxed security
    // (i.e. skipping future prompts) for the combination of the
-@@ -163,11 +352,5 @@ ExternalProtocolDialog::ExternalProtocol
+   // protocol and the origin of the page initiating this external
+   // protocol launch. The checkbox is offered so long as the
    // group policy to show the checkbox is not explicitly disabled
    // and there is a trustworthy initiating origin.
 -  bool show_remember_selection_checkbox =
@@ -341,7 +357,9 @@
 +  if (MayRemember(*web_contents, initiating_origin_)) {
      message_box_view_->SetCheckBoxLabel(l10n_util::GetStringFUTF16(
          IDS_EXTERNAL_PROTOCOL_CHECKBOX_PER_ORIGIN_TEXT,
-@@ -179,13 +362,10 @@ ExternalProtocolDialog::ExternalProtocol
+         url_formatter::FormatOriginForSecurityDisplay(
+@@ -178,15 +361,12 @@ ExternalProtocolDialog::ExternalProtocol
+   }
  
    constrained_window::ShowWebModalDialogViews(this, web_contents);
 -  picture_in_picture_watcher_ = std::make_unique<PictureInPictureWatcher>(this);
@@ -358,7 +376,9 @@
 +                 web_contents->GetNativeView()));
  }
  
-@@ -204,45 +384,7 @@ std::u16string ExternalProtocolDialog::G
+ ExternalProtocolDialog::~ExternalProtocolDialog() = default;
+@@ -203,47 +383,9 @@ std::u16string ExternalProtocolDialog::G
+ }
  
  void ExternalProtocolDialog::OnDialogAccepted() {
 -  const bool remember = message_box_view_->IsCheckBoxSelected();
@@ -407,7 +427,9 @@
 +                                message_box_view_->IsCheckBoxSelected());
  }
  
-@@ -252,7 +394,5 @@ bool ExternalProtocolDialog::ShouldIgnor
+ bool ExternalProtocolDialog::ShouldIgnoreButtonPressedEventHandling(
+@@ -251,9 +393,7 @@ bool ExternalProtocolDialog::ShouldIgnor
+     const ui::Event& event) const {
    // Ignore button pressed events whenever we are occluded by a
    // Picture-in-Picture window.
 -  return picture_in_picture_watcher_
@@ -416,7 +438,9 @@
 +  return input_protection_ && input_protection_->IsOccluded();
  }
  
-@@ -263,8 +403,7 @@ bool ExternalProtocolDialog::ShouldAllow
+ bool ExternalProtocolDialog::ShouldAllowKeyEventsDuringInputProtection() const {
+@@ -262,10 +402,9 @@ bool ExternalProtocolDialog::ShouldAllow
+ 
  void ExternalProtocolDialog::SimulateOcclusionStateChangedForTesting(
      bool occluded) {
 -  CHECK(picture_in_picture_watcher_);
@@ -428,9 +452,11 @@
 +      occluded);  // IN-TEST
  }
  
+ void ExternalProtocolDialog::SetRememberSelectionCheckboxCheckedForTesting(
 --- a/chrome/browser/ui/views/external_protocol_dialog.h
 +++ b/chrome/browser/ui/views/external_protocol_dialog.h
-@@ -10,9 +10,7 @@
+@@ -9,11 +9,9 @@
+ 
  #include "base/memory/raw_ptr.h"
  #include "base/memory/weak_ptr.h"
 -#include "base/scoped_observation.h"
@@ -440,14 +466,16 @@
 -#include "ui/views/widget/widget_observer.h"
  #include "ui/views/window/dialog_delegate.h"
  #include "url/gurl.h"
-@@ -31,4 +29,6 @@ class MessageBoxView;
+ #include "url/origin.h"
+@@ -30,16 +28,19 @@ namespace views {
+ class MessageBoxView;
  }
  
 +class ExternalProtocolInputProtection;
 +
  // Dialog that asks the user to confirm launching a url using the external
  // protocol handler.
-@@ -36,9 +36,10 @@ class MessageBoxView;
+ //
  // Users can allow or block the launch and optionally remember this decision
  // for the specific protocol and initiating origin.
 -class ExternalProtocolDialog : public views::DialogDelegateView,
@@ -460,7 +488,9 @@
 +
    // Show by calling ExternalProtocolHandler::RunExternalProtocolDialog().
    ExternalProtocolDialog(content::WebContents* web_contents,
-@@ -55,8 +56,4 @@ class ExternalProtocolDialog : public vi
+                          const GURL& url,
+@@ -54,19 +55,12 @@ class ExternalProtocolDialog : public vi
+   bool ShouldShowCloseButton() const override;
    std::u16string GetWindowTitle() const override;
  
 -  // views::WidgetObserver:
@@ -469,7 +499,8 @@
 -
   private:
    friend class test::ExternalProtocolDialogTestApi;
-@@ -65,7 +62,4 @@ class ExternalProtocolDialog : public vi
+ 
+   void SetRememberSelectionCheckboxCheckedForTesting(bool checked);
    void OnDialogAccepted();
  
 -  // Trigger input protection to protect against certain kinds of clickjacking.
@@ -477,7 +508,9 @@
 -
    // views::DialogDelegate:
    bool ShouldIgnoreButtonPressedEventHandling(
-@@ -87,13 +81,5 @@ class ExternalProtocolDialog : public vi
+       View* button,
+@@ -86,15 +80,7 @@ class ExternalProtocolDialog : public vi
+   // The message box whose commands we handle.
    raw_ptr<views::MessageBoxView> message_box_view_ = nullptr;
  
 -  // The PictureInPictureWatcher tracks dialog occlussions by Picture-in-Picture
@@ -492,30 +525,13 @@
 +  std::unique_ptr<ExternalProtocolInputProtection> input_protection_;
  };
  
+ #endif  // CHROME_BROWSER_UI_VIEWS_EXTERNAL_PROTOCOL_DIALOG_H_
 --- a/chrome/browser/ui/views/permissions/BUILD.gn
 +++ b/chrome/browser/ui/views/permissions/BUILD.gn
-@@ -176,15 +176,7 @@ if (toolkit_views) {
+@@ -80,6 +80,30 @@ if (toolkit_views) {
+     }
+   }
  
-     if (is_mac) {
--      sources += [
--        "permission_prompt_presentation_mac.h",
--        "permission_prompt_presentation_mac.mm",
--      ]
-       deps += [
--        "//chrome/browser/ui/views/frame:contents_container_view",
-+        ":mac_prompt_presentation",
-         "//chrome/browser/ui/views/helium:native_frame_materials",
--        "//ui/compositor",
--        "//ui/events",
--        "//ui/gfx/animation",
--        "//ui/strings:ui_strings",
-       ]
-     }
-@@ -198,4 +190,28 @@ if (toolkit_views) {
-       ]
-     }
-+  }
-+
 +  if (is_mac) {
 +    source_set("mac_prompt_presentation") {
 +      public = [ "permission_prompt_presentation_mac.h" ]
@@ -538,11 +554,34 @@
 +        "//ui/views",
 +      ]
 +    }
-   }
++  }
++
+   # frame/browser_view.h, frame/contents_web_view.h,
+   # content_setting_bubble_contents.h, extensions_container_views.h,
+   # and sub_apps_permission_explanation.h are all
+@@ -177,17 +201,9 @@ if (toolkit_views) {
+     ]
+ 
+     if (is_mac) {
+-      sources += [
+-        "permission_prompt_presentation_mac.h",
+-        "permission_prompt_presentation_mac.mm",
+-      ]
+       deps += [
+-        "//chrome/browser/ui/views/frame:contents_container_view",
++        ":mac_prompt_presentation",
+         "//chrome/browser/ui/views/helium:native_frame_materials",
+-        "//ui/compositor",
+-        "//ui/events",
+-        "//ui/gfx/animation",
+-        "//ui/strings:ui_strings",
+       ]
+     }
  
 --- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
 +++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
-@@ -60,8 +60,4 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(Pe
+@@ -59,10 +59,6 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(Pe
+                                       kAllowOnceButtonElementId);
  
  namespace {
 -#if BUILDFLAG(IS_MAC)
@@ -551,14 +590,18 @@
 -
  std::string_view GetPermissionActionString(
      PermissionPromptBubbleBaseView::PermissionDialogButton button) {
-@@ -125,5 +121,5 @@ void PermissionPromptBubbleBaseView::Cre
+   switch (button) {
+@@ -124,7 +120,7 @@ void PermissionPromptBubbleBaseView::Cre
+ 
  #if BUILDFLAG(IS_MAC)
    if (prompt_style_ == PermissionPromptStyle::kBubbleOnly && delegate_) {
 -    if (auto* anchor = GetMacPermissionPromptAnchor(web_contents())) {
 +    if (auto* anchor = GetMacFloatingPromptAnchor(web_contents())) {
        SetProperty(kMacPermissionPresentationKey, true);
        SetAnchorView(anchor);
-@@ -145,12 +141,33 @@ void PermissionPromptBubbleBaseView::Cre
+       SetArrow(base::i18n::IsRTL() ? views::BubbleBorder::TOP_LEFT
+@@ -144,14 +140,35 @@ void PermissionPromptBubbleBaseView::Cre
+       if (is_one_time_permission_) {
          allow_once = l10n_util::GetStringUTF16(IDS_PERMISSION_ALLOW_THIS_TIME);
        }
 -      auto buttons = CreateMacPermissionPromptButtons(
@@ -598,7 +641,9 @@
 +              },
                native_action_factory_.GetWeakPtr()));
        buttons->SetProperty(kMacPermissionPresentationKey, true);
-@@ -281,13 +298,14 @@ void PermissionPromptBubbleBaseView::Cre
+       buttons->SetProperty(views::kMarginsKey,
+@@ -280,15 +297,16 @@ void PermissionPromptBubbleBaseView::Cre
+ 
  #if BUILDFLAG(IS_MAC)
    if (UsesMacPermissionPresentation()) {
 -    InstallMacPermissionPromptCloseButton(
@@ -622,14 +667,18 @@
 +            widget->GetWeakPtr()));
    } else
  #endif
-@@ -305,5 +323,5 @@ void PermissionPromptBubbleBaseView::Sho
+   if (!is_one_time_permission_) {
+@@ -304,7 +322,7 @@ void PermissionPromptBubbleBaseView::Cre
+ void PermissionPromptBubbleBaseView::ShowWidget() {
  #if BUILDFLAG(IS_MAC)
    if (UsesMacPermissionPresentation()) {
 -    ShowMacPermissionPrompt(*this);
 +    ShowMacFloatingPrompt(*this);
      return;
    }
-@@ -357,13 +375,5 @@ gfx::Rect PermissionPromptBubbleBaseView
+ #endif
+@@ -356,15 +374,7 @@ gfx::Rect PermissionPromptBubbleBaseView
+     return bounds;
    }
  
 -  constexpr int kToolbarGap = 8;
@@ -644,9 +693,11 @@
 +  return GetMacFloatingPromptAnchorRect(GetAnchorView(), *this, bounds);
  }
  #endif
+ 
 --- a/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h
 +++ b/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.h
-@@ -11,7 +11,14 @@
+@@ -10,14 +10,22 @@
+ #include <string>
  
  #include "base/functional/callback_forward.h"
 -#include "chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.h"
@@ -662,13 +713,15 @@
 +
  namespace ui {
  class Event;
-@@ -19,4 +26,5 @@ class Event;
+ }
  
  namespace views {
 +class BubbleDialogDelegate;
  class Label;
  class View;
-@@ -27,29 +35,31 @@ extern const ui::ClassProperty<bool>* co
+ class Widget;
+@@ -26,30 +34,32 @@ class Widget;
+ extern const ui::ClassProperty<bool>* const kMacPermissionPresentationKey;
  extern const ui::ClassProperty<bool>* const kMacPermissionCompactSentenceKey;
  
 -using MacPermissionPromptAction = base::RepeatingCallback<void(
@@ -714,19 +767,24 @@
  #endif  // CHROME_BROWSER_UI_VIEWS_PERMISSIONS_PERMISSION_PROMPT_PRESENTATION_MAC_H_
 --- a/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.mm
 +++ b/chrome/browser/ui/views/permissions/permission_prompt_presentation_mac.mm
-@@ -7,4 +7,5 @@
+@@ -6,6 +6,7 @@
+ 
  #import <AppKit/AppKit.h>
  
 +#include <algorithm>
  #include <cmath>
  #include <memory>
-@@ -33,4 +34,5 @@
+ #include <utility>
+@@ -32,6 +33,7 @@
+ #include "ui/gfx/font.h"
  #include "ui/gfx/font_list.h"
  #include "ui/strings/grit/ui_strings.h"
 +#include "ui/views/bubble/bubble_dialog_delegate_view.h"
  #include "ui/views/controls/label.h"
  #include "ui/views/controls/native/native_view_host.h"
-@@ -41,9 +43,8 @@ DEFINE_UI_CLASS_PROPERTY_KEY(bool, kMacP
+ #include "ui/views/view_observer.h"
+@@ -40,21 +42,21 @@
+ DEFINE_UI_CLASS_PROPERTY_KEY(bool, kMacPermissionPresentationKey, false)
  DEFINE_UI_CLASS_PROPERTY_KEY(bool, kMacPermissionCompactSentenceKey, false)
  
 -using PermissionButton = PermissionPromptBubbleBaseView::PermissionDialogButton;
@@ -738,7 +796,7 @@
 +- (void)handleEscapeWithButton:(NSButton*)button;
  - (void)choose:(NSButton*)sender;
  - (void)dismiss:(NSButton*)sender;
-@@ -51,9 +52,10 @@ using PermissionButton = PermissionPromp
+ @end
  
  @implementation LunePermissionPromptControls {
 -  MacPermissionPromptAction _action;
@@ -751,7 +809,9 @@
 +- (instancetype)initWithAction:(MacPromptAction)action {
    if ((self = [super initWithFrame:NSZeroRect])) {
      _action = std::move(action);
-@@ -69,4 +71,29 @@ using PermissionButton = PermissionPromp
+   }
+@@ -68,6 +70,31 @@ using PermissionButton = PermissionPromp
+   return self;
  }
  
 +- (void)dealloc {
@@ -781,14 +841,18 @@
 +
  - (void)choose:(NSButton*)sender {
    std::unique_ptr<ui::Event> event;
-@@ -78,5 +105,5 @@ using PermissionButton = PermissionPromp
+   NSEvent* native_event = NSApp.currentEvent;
+@@ -77,7 +104,7 @@ using PermissionButton = PermissionPromp
+   // VoiceOver can invoke an action without an NSEvent.
    ui::CancelModeEvent accessibility_event;
    auto action = _action;
 -  action.Run(static_cast<PermissionButton>(sender.tag),
 +  action.Run(static_cast<MacPromptButton>(sender.tag),
               event ? *event : accessibility_event);
  }
-@@ -142,10 +169,10 @@ constexpr int kCloseInset =
+ 
+@@ -141,12 +168,12 @@ constexpr int kCloseInset =
+     helium::kNativeNoticeCardCornerRadius - kCloseDiameter / 2;
  
  NSButton* PromptButton(const std::u16string& label,
 -                       PermissionButton permission,
@@ -801,7 +865,9 @@
 +  button.tag = static_cast<NSInteger>(choice);
    button.bezelStyle = NSBezelStylePush;
    button.controlSize = NSControlSizeLarge;
-@@ -202,10 +229,8 @@ constexpr auto kPermissionPromptEntryDur
+   return button;
+@@ -201,12 +228,10 @@ constexpr auto kPermissionPromptEntryDur
+ 
  class MacPermissionPromptMotion : public gfx::AnimationDelegate {
   public:
 -  explicit MacPermissionPromptMotion(PermissionPromptBubbleBaseView& prompt)
@@ -814,14 +880,18 @@
 +        glass_(*widget_, gfx::Insets(), helium::NativeNoticeShape::kCard) {
      entrance_.SetSlideDuration(kPermissionPromptEntryDuration);
      entrance_.SetTweenType(gfx::Tween::EASE_OUT);
-@@ -280,5 +305,5 @@ class MacPermissionPromptMotion : public
+     entrance_.Reset(gfx::Animation::ShouldRenderRichAnimation() ? 0.0 : 1.0);
+@@ -279,7 +304,7 @@ class MacPermissionPromptMotion : public
+     ApplyEntranceFrame();
    }
  
 -  const raw_ref<PermissionPromptBubbleBaseView> prompt_;
 +  const raw_ref<views::BubbleDialogDelegate> prompt_;
    base::WeakPtr<views::Widget> widget_;
    helium::NativeNoticeGlass glass_;
-@@ -297,8 +322,8 @@ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(MacPe
+   gfx::SlideAnimation entrance_{this};
+@@ -296,10 +321,10 @@ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(MacPe
+                                    kMacPermissionMotionKey)
  }  // namespace
  
 -views::View* GetMacPermissionPromptAnchor(content::WebContents* web_contents) {
@@ -832,7 +902,9 @@
 +  views::View* anchor =
        browser ? browser->GetContentsContainerViewFor(web_contents) : nullptr;
    return anchor && anchor->GetWidget() &&
-@@ -321,21 +346,27 @@ void StyleMacPermissionPromptLabel(views
+                  anchor->GetWidget()->GetNativeView().GetNativeNSView()
+@@ -320,23 +345,29 @@ void StyleMacPermissionPromptLabel(views
+   label.SetEnabledColor(ui::kColorLabelForeground);
  }
  
 -std::unique_ptr<views::View> CreateMacPermissionPromptButtons(
@@ -867,7 +939,9 @@
 +                               : @[ allow_button, once, block_button ]];
      buttons.orientation = NSUserInterfaceLayoutOrientationVertical;
      buttons.alignment = NSLayoutAttributeLeading;
-@@ -366,9 +397,11 @@ std::unique_ptr<views::View> CreateMacPe
+   } else {
+@@ -365,11 +396,13 @@ std::unique_ptr<views::View> CreateMacPe
+   return std::make_unique<MacPermissionControlsHost>(controls);
  }
  
 -void ShowMacPermissionPrompt(PermissionPromptBubbleBaseView& prompt) {
@@ -881,7 +955,9 @@
 +          ->Show();
        return;
      }
-@@ -378,12 +411,22 @@ void ShowMacPermissionPrompt(PermissionP
+   }
+@@ -377,14 +410,24 @@ void ShowMacPermissionPrompt(PermissionP
+   prompt.GetWidget()->ShowInactive();
  }
  
 -int MacPermissionPromptEntranceOffset(
@@ -910,3 +986,4 @@
 +                                         base::RepeatingClosure dismiss) {
    LunePermissionPromptControls* controls =
        [[LunePermissionPromptControls alloc] initWithDismiss:std::move(dismiss)];
+   const NSRect bounds = NSMakeRect(0, 0, kCloseDiameter, kCloseDiameter);

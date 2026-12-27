@@ -1,0 +1,313 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -1919,6 +1919,8 @@
+         Helium will automatically check for component updates and install them. We recommend keeping this setting enabled. On Linux, browser updates are handled by your distro's package manager. Please check for Helium package updates at least every week.
+       </message>
+     </if>
++    <message name="IDS_SETTINGS_BLOCK_PRELOADING" desc="Page preloading preference">Block page preloading</message>
++    <message name="IDS_SETTINGS_BLOCK_PRELOADING_DESC" desc="Page preloading tradeoff">Blocking preloads keeps sites from seeing those requests before you visit, but pages may take longer to open.</message>
+     <message name="IDS_SETTINGS_CLEAN_TRACKING_LINKS" desc="Local privacy setting for URL tracking cleanup">
+       Remove tracking parameters
+     </message>
+--- a/chrome/browser/predictors/loading_predictor_config.cc
++++ b/chrome/browser/predictors/loading_predictor_config.cc
+@@ -12,7 +12,9 @@ namespace predictors {
+ 
+ bool IsLoadingPredictorEnabled(Profile* profile) {
+   // Disabled for off-the-record. Policy choice, not a technical limitation.
+-  return profile && !profile->IsOffTheRecord();
++  return profile && !profile->IsOffTheRecord() && profile->GetPrefs() &&
++         prefetch::GetPreloadPagesState(*profile->GetPrefs()) !=
++             prefetch::PreloadPagesState::kNoPreloading;
+ }
+ 
+ bool IsPreconnectAllowed(Profile* profile) {
+--- a/chrome/browser/preloading/preloading_prefs.h
++++ b/chrome/browser/preloading/preloading_prefs.h
+@@ -23,7 +23,7 @@ enum class NetworkPredictionOptions {
+   kWifiOnlyDeprecated = 1,
+   kDisabled = 2,
+   kExtended = 3,
+-  kDefault = kDisabled,
++  kDefault = kStandard,
+ };
+ 
+ // Enum representing possible values of the Preload Pages opt-in state. These
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -94,6 +94,7 @@ source_set("misc") {
+     "//chrome/browser/file_system_access",
+     "//chrome/browser/first_run",
+     "//chrome/browser/heavy_ad_intervention",
++    "//components/helium_services",
+     "//chrome/browser/image_decoder",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/net",
+--- a/chrome/browser/profiles/profile_impl.cc
++++ b/chrome/browser/profiles/profile_impl.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/profiles/profile_impl.h"
+ 
++#include "components/helium_services/pref_names.h"
++#include "components/helium_services/schema.h"
++
+ #include <stddef.h>
+ 
+ #include <memory>
+@@ -1256,6 +1259,44 @@ void ProfileImpl::OnPrefsLoaded(CreateMo
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // Run before keyed services start. Never grant consent during migration.
++  auto& service_prefs = *GetPrefs();
++  const int previous = service_prefs.GetInteger(prefs::kHeliumDefaultsVersion);
++  if (previous < helium::kHeliumCurrentSchemaVersion) {
++    const bool fresh = IsNewProfile() &&
++        !service_prefs.GetBoolean(prefs::kHeliumDidOnboarding);
++    if (previous == 0 && !fresh) {
++      // Older profiles did not record the final Setup selection.
++      const bool all_on =
++          service_prefs.GetBoolean(prefs::kHeliumDidOnboarding) &&
++          service_prefs.GetBoolean(prefs::kHeliumServicesConsented) &&
++          service_prefs.GetBoolean(prefs::kHeliumServicesEnabled) &&
++          service_prefs.GetBoolean(prefs::kHeliumExtProxyEnabled) &&
++          service_prefs.GetBoolean(prefs::kHeliumBangsEnabled) &&
++          service_prefs.GetBoolean(prefs::kHeliumUBlockAssetsEnabled) &&
++          service_prefs.GetBoolean(prefs::kHeliumComponentUpdatesEnabled);
++      service_prefs.SetBoolean(prefs::kHeliumFutureServices, all_on);
++      if (!service_prefs.GetUserPrefValue(prefs::kNetworkPredictionOptions)) {
++        // Preserve the previous default on upgrade.
++        service_prefs.SetInteger(prefs::kNetworkPredictionOptions, 2);
++      }
++    }
++    const bool initial = fresh ||
++        service_prefs.GetBoolean(prefs::kHeliumFutureServices);
++    // Add each new optional service with the schema version introducing it.
++    for (const auto& [version, key] : {
++             std::pair{2, prefs::kHeliumConnectivityCheckEnabled},
++             std::pair{3, prefs::kHeliumWebPushEnabled}}) {
++      if (previous < version && !service_prefs.GetUserPrefValue(key)) {
++        service_prefs.SetBoolean(key, initial);
++      }
++    }
++    service_prefs.SetInteger(prefs::kHeliumDefaultsVersion,
++                             helium::kHeliumCurrentSchemaVersion);
++  }
++#endif
++
+   // Fail fast if the browser is shutting down. We want to avoid launching new
+   // UI, finalising profile creation, etc. which would trigger a crash down the
+   // the line. See crbug.com/40475418
+--- a/chrome/browser/resources/settings/privacy_page/privacy_page.html.ts
++++ b/chrome/browser/resources/settings/privacy_page/privacy_page.html.ts
+@@ -51,6 +51,11 @@ export function getHtml(this: SettingsPr
+       role-description="$i18n{subpageArrowRoleDescription}">
+   </cr-link-row>
+   ` : ''}
++  <settings-toggle-button id="blockPreloading" class="hr"
++      pref-key="net.network_prediction_options"
++      .numericUncheckedValues="${[0, 1, 3]}" .numericCheckedValue="${2}"
++      label="$i18n{blockPreloading}" sub-label="$i18n{blockPreloadingDesc}">
++  </settings-toggle-button>
+   <cr-link-row id="trackingParametersLinkRow" class="hr"
+       label="$i18n{cleanTrackingLinks}"
+       sub-label="$i18n{cleanTrackingLinksDescription}"
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -340,6 +340,8 @@ void RegisterBrowserUserPrefs(user_prefs
+ #endif
+ 
+   {
++    registry->RegisterBooleanPref(prefs::kHeliumFutureServices, false);
++    registry->RegisterIntegerPref(prefs::kHeliumDefaultsVersion, 0);
+     registry->RegisterIntegerPref(prefs::kHeliumSchemaVersion, 0);
+     registry->RegisterIntegerPref(prefs::kHeliumDismissedSchemaVersion, 0);
+     registry->RegisterBooleanPref(prefs::kHeliumComponentUpdatesEnabled, true);
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
+@@ -56,6 +56,7 @@ constexpr auto kPasswordManagerIds = bas
+ constexpr const char* kSetupServicePrefs[] = {
+     prefs::kHeliumExtProxyEnabled, prefs::kHeliumBangsEnabled,
+     prefs::kHeliumUBlockAssetsEnabled, prefs::kHeliumComponentUpdatesEnabled,
++    prefs::kHeliumConnectivityCheckEnabled, prefs::kHeliumWebPushEnabled,
+ #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_ANDROID)
+     prefs::kHeliumSpellcheckEnabled,
+ #endif
+@@ -64,6 +65,9 @@ std::string SetupPreferenceName(const st
+   if (key == prefs::kSearchSuggestEnabled || key == prefs::kEnableDoNotTrack) {
+     return key;
+   }
++  if (key == "block_page_preloading") {
++    return prefs::kNetworkPredictionOptions;
++  }
+   return prefs::kHeliumPrefPrefix + key;
+ }
+ 
+@@ -120,6 +124,8 @@ base::DictValue OnboardingMessageHandler
+                value.Clone());
+   }
+ 
++  output.Set("block_page_preloading",
++             pref_service_->GetInteger(prefs::kNetworkPredictionOptions) == 2);
+   output.Set(prefs::kEnableDoNotTrack,
+              pref_service_->GetBoolean(prefs::kEnableDoNotTrack));
+ 
+@@ -415,7 +421,9 @@ void OnboardingMessageHandler::HandleSet
+   const std::string key = args[1].GetString();
+   const std::string pref_name = SetupPreferenceName(key);
+   // A pending checkbox selection must not authorize the first installation.
+-  if (pref_name == prefs::kHeliumUBlockInstallAllowed) {
++  if (pref_name == prefs::kHeliumUBlockInstallAllowed ||
++      pref_name == prefs::kHeliumFutureServices ||
++      pref_name == prefs::kHeliumDefaultsVersion) {
+     return RejectJavascriptCallback(callback_id, "Use setup confirmation");
+   }
+   auto* pref = pref_service_->FindPreference(pref_name);
+@@ -423,6 +431,12 @@ void OnboardingMessageHandler::HandleSet
+     return RejectJavascriptCallback(callback_id, pref_name + " does not exist");
+   }
+ 
++  if (key == "block_page_preloading" && args[2].is_bool()) {
++    if (pref->IsUserModifiable()) {
++      pref_service_->SetInteger(pref_name, args[2].GetBool() ? 2 : 0);
++    }
++    return ResolveJavascriptCallback(callback_id, {});
++  }
+   if (args[2].type() != pref->GetType()) {
+     return RejectJavascriptCallback(callback_id, "invalid value type");
+   }
+@@ -441,6 +455,11 @@ void OnboardingMessageHandler::HandleSet
+ }
+ 
+ void OnboardingMessageHandler::HandleAcceptSchema(const base::ListValue&) {
++  bool all_on = pref_service_->GetBoolean(prefs::kHeliumServicesEnabled);
++  for (const auto* key : kSetupServicePrefs) {
++    all_on &= pref_service_->GetBoolean(key);
++  }
++  pref_service_->SetBoolean(prefs::kHeliumFutureServices, all_on);
+   helium::AcceptCurrentSchema(*pref_service_);
+ }
+ 
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2855,6 +2855,8 @@ void AddPrivacyStrings(content::WebUIDat
+       {"securitySectionTitle", IDS_SETTINGS_SECURITY},
+       {"siteSettingsSublabel", IDS_SETTINGS_PERMISSIONS_DESCRIPTION_NORMAL},
+       {"securityPageTitle", IDS_SETTINGS_NETWORK_AND_SECURITY},
++      {"blockPreloading", IDS_SETTINGS_BLOCK_PRELOADING},
++      {"blockPreloadingDesc", IDS_SETTINGS_BLOCK_PRELOADING_DESC},
+       {"cleanTrackingLinks", IDS_SETTINGS_CLEAN_TRACKING_LINKS},
+       {"cleanTrackingLinksDescription",
+        IDS_SETTINGS_CLEAN_TRACKING_LINKS_DESCRIPTION},
+--- a/components/helium_onboarding/helium_onboarding_strings.grdp
++++ b/components/helium_onboarding/helium_onboarding_strings.grdp
+@@ -56,6 +56,12 @@
+ <message name="IDS_HELIUM_ONBOARDING_PRIVACY_BODY" desc="Introductory text for the privacy choices page in Setup">
+   Choose how Lune protects your privacy while you browse.
+ </message>
++<message name="IDS_HELIUM_ONBOARDING_PRIVACY_PRELOADING_TITLE" desc="Page preloading preference">
++  Block page preloading
++</message>
++<message name="IDS_HELIUM_ONBOARDING_PRIVACY_PRELOADING_DESC" desc="Page preloading tradeoff">
++  Blocking preloads keeps sites from seeing those requests before you visit, but pages may take longer to open.
++</message>
+ <message name="IDS_HELIUM_ONBOARDING_PRIVACY_TRACKING_TITLE" desc="Title of the switch for removing tracking parameters">
+   Remove tracking parameters
+ </message>
+@@ -136,16 +142,16 @@
+   Use local dictionaries to check spelling as you type.
+ </message>
+ <message name="IDS_HELIUM_ONBOARDING_SERVICES_CONNECTIVITY_CHECK_TITLE" desc="Title of the toggle for detecting network sign-in pages, such as captive portals on public Wi-Fi.">
+-  Detect network sign-in pages
++  Detect Wi-Fi sign-in pages
+ </message>
+ <message name="IDS_HELIUM_ONBOARDING_SERVICES_CONNECTIVITY_CHECK_DESC" desc="Description of the toggle for detecting network sign-in pages, such as captive portals on public Wi-Fi.">
+-  When a secure website fails to load, Helium checks whether the network wants you to sign in first, like on hotel or airport Wi-Fi. The check is an empty request that doesn't include any of your data.
++  When a secure page fails to load, Lune sends an empty request to Helium to check whether you need to sign in to the network.
+ </message>
+ <message name="IDS_HELIUM_ONBOARDING_SERVICES_WEB_PUSH_TITLE" desc="Title of the toggle for receiving web push notifications.">
+-  Allow receiving push notifications
++  Receive website notifications
+ </message>
+ <message name="IDS_HELIUM_ONBOARDING_SERVICES_WEB_PUSH_DESC" desc="Description of the toggle for receiving web push notifications.">
+-  Websites you allow to send notifications can deliver them through the Helium push server, even when they aren't open. Helium only connects to it while at least one website is subscribed. When disabled, websites can't subscribe to push notifications.
++  Websites you allow can send notifications through Helium even when their tabs are closed.
+ </message>
+ <message name="IDS_HELIUM_ONBOARDING_SERVICES_INSTANCE_TITLE" desc="Title of the option describing custom Helium services instances.">
+   Use your own instance of Helium services
+--- a/components/helium_onboarding/src/components/PageNavigation.svelte
++++ b/components/helium_onboarding/src/components/PageNavigation.svelte
+@@ -67,6 +67,8 @@
+             // updates and search suggestions are independent of Helium.
+             await setPref("services.enabled",
+                 $preferences["services.bangs"] ||
++                $preferences["services.web_push"] ||
++                $preferences["services.connectivity_check"] ||
+                 $preferences["services.component_updates"] ||
+                 (!platform.is.android && ($preferences["services.ext_proxy"] ||
+                     $preferences["services.ublock_assets"])) ||
+--- a/components/helium_onboarding/src/lib/browser/prefs.ts
++++ b/components/helium_onboarding/src/lib/browser/prefs.ts
+@@ -4,6 +4,7 @@ import * as cr from "../cr";
+ export type Preferences = {
+     'completed_onboarding': boolean,
+     'ublock.enabled': boolean,
++    'block_page_preloading': boolean,
+     'clean_tracking_links': boolean,
+     'noise.enabled': boolean,
+     'global_privacy_control': boolean,
+--- a/components/helium_onboarding/src/lib/chrome-send-polyfill.ts
++++ b/components/helium_onboarding/src/lib/chrome-send-polyfill.ts
+@@ -22,6 +22,7 @@ if (!('chrome' in globalThis)) {
+ const prefs: Record<string, unknown> = {
+     'completed_onboarding': false,
+     'ublock.enabled': true,
++    'block_page_preloading': false,
+     'clean_tracking_links': true,
+     'noise.enabled': true,
+     'global_privacy_control': true,
+--- a/components/helium_onboarding/src/pages/Privacy.svelte
++++ b/components/helium_onboarding/src/pages/Privacy.svelte
+@@ -14,6 +14,8 @@
+     const choices = [
+         { title: s.services.ublockEnabledTitle, desc: s.services.ublockEnabledDesc,
+           prefName: "ublock.enabled", available: !platform.is.android },
++        { title: s.privacy.preloadingTitle, desc: s.privacy.preloadingDesc,
++          prefName: "block_page_preloading", available: true },
+         { title: s.privacy.trackingTitle, desc: s.privacy.trackingDesc,
+           prefName: "clean_tracking_links", available: true },
+         { title: s.privacy.fingerprintingTitle, desc: s.privacy.fingerprintingDesc,
+--- a/components/helium_onboarding/src/pages/Welcome.svelte
++++ b/components/helium_onboarding/src/pages/Welcome.svelte
+@@ -13,12 +13,14 @@
+             await setPref('noise.enabled', true);
+             await setPref('global_privacy_control', true);
+             await setPref('enable_do_not_track', true);
+-            acceptLatestSchema();
++            await setPref('block_page_preloading', false);
+             for (const key of ['services.browser_updates', 'services.ext_proxy',
+                 'services.bangs', 'services.ublock_assets', 'services.spellcheck_files',
+-                'services.component_updates'] as const) await setPref(key, true);
++                'services.component_updates', 'services.web_push',
++                'services.connectivity_check'] as const) await setPref(key, true);
+             await setPref('services.enabled', true);
+             await setPref('services.user_consented', true);
++            acceptLatestSchema();
+             await setPref('search.suggest_enabled', true);
+             await setPref('completed_onboarding', true);
+             openNewTab();
+--- a/components/helium_services/pref_names.h
++++ b/components/helium_services/pref_names.h
+@@ -7,6 +7,10 @@
+ 
+ namespace prefs {
+ 
++// Service defaults are independent of the consent and notice versions.
++inline constexpr char kHeliumFutureServices[] = "helium.services.future_enabled";
++inline constexpr char kHeliumDefaultsVersion[] = "helium.services.defaults_version";
++
+ inline constexpr char kHeliumSchemaVersion[] =
+     "helium.services.schema_version";
+ 

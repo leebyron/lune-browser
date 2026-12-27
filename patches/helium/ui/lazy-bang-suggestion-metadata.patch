@@ -1,0 +1,199 @@
+--- a/chrome/browser/ui/helium/helium_command_bar_model.cc
++++ b/chrome/browser/ui/helium/helium_command_bar_model.cc
+@@ -324,14 +324,19 @@ std::optional<HeliumCommandBarItem> Site
+     TemplateURLService* template_urls,
+     const std::string& keyword,
+     const std::u16string& remainder) {
+-  const TemplateURL* provider = EngineForKeyword(template_urls, keyword);
+-  if (!provider) {
++  const bool bang = keyword.starts_with("!");
++  const auto* provider = bang ? nullptr : EngineForKeyword(template_urls, keyword);
++  auto name = bang && template_urls
++                  ? template_urls->SearchableBangName(
++                        base::ToLowerASCII(base::UTF8ToUTF16(keyword)))
++                  : std::nullopt;
++  if (!provider && !name) {
+     return std::nullopt;
+   }
+   HeliumCommandBarItem item;
+   item.type = HeliumCommandBarItem::Type::kSiteSearch;
+   item.site_keyword = keyword;
+-  item.site_name = provider->short_name();
++  item.site_name = name ? *name : provider->short_name();
+   const std::u16string label =
+       item.site_name + (keyword.starts_with("!")
+                             ? u" (" + base::UTF8ToUTF16(keyword) + u")"
+@@ -341,7 +346,7 @@ std::optional<HeliumCommandBarItem> Site
+   } else {
+     item.title = u"Search " + label + u" for \"" + remainder + u"\"";
+   }
+-  if (provider->favicon_url().is_valid()) {
++  if (provider && provider->favicon_url().is_valid()) {
+     item.icon_url = provider->favicon_url();
+   }
+   // Pinned above everything: typing the keyword means scoping.
+@@ -440,46 +445,37 @@ std::vector<HeliumCommandBarItem> BangsF
+   const std::u16string default_name =
+       default_provider ? base::ToLowerASCII(default_provider->short_name())
+                        : std::u16string();
+-  for (const auto& provider : template_urls->GetTemplateURLs()) {
+-    const auto& keyword = provider->keyword();
+-    if (!keyword.starts_with(u"!") || keyword.size() < 2) {
+-      continue;
+-    }
++  for (const auto& [keyword, name] : template_urls->SearchableBangs()) {
+     const int relevance =
+         text.empty()
+             ? 1
+             : std::max(ScoreBangText(keyword.substr(1), text),
+-                       ScoreBangText(base::ToLowerASCII(provider->short_name()),
++                       ScoreBangText(base::ToLowerASCII(name),
+                                      text));
+-    if (!relevance ||
+-        EngineForKeyword(template_urls, base::UTF16ToUTF8(keyword)) !=
+-            provider) {
++    if (!relevance) {
+       continue;
+     }
+-    auto hint =
+-        SiteSearchHintForQuery(template_urls, base::UTF16ToUTF8(keyword), u"");
+-    if (!hint) {
+-      continue;
+-    }
+-    hint->type = HeliumCommandBarItem::Type::kBang;
+-    hint->title = provider->short_name();
+-    hint->description = keyword;
+-    hint->site_query = remainder;
+-    const int usage_score = BangUsageScore(usage, hint->site_keyword, now);
++    HeliumCommandBarItem hint;
++    hint.type = HeliumCommandBarItem::Type::kBang;
++    hint.title = hint.site_name = name;
++    hint.site_keyword = base::UTF16ToUTF8(keyword);
++    hint.description = keyword;
++    hint.site_query = remainder;
++    const int usage_score = BangUsageScore(usage, hint.site_keyword, now);
+     // The default engine and its catalogue bangs are separate TemplateURLs.
+     // Match their provider names, including aliases and case differences.
+     const bool is_default_engine =
+-        provider == default_provider ||
++        (default_provider && keyword == default_provider->keyword()) ||
+         (!default_name.empty() &&
+-         base::ToLowerASCII(provider->short_name()) == default_name);
++         base::ToLowerASCII(name) == default_name);
+     const int personal_score = usage_score + (is_default_engine ? 20 : 0);
+     // Text relevance always dominates personal/default-engine preference.
+     // On ordinary input,
+     // even an exact bang stays below a comparably relevant website or tab.
+-    hint->score = explicit_bang ? 2000 + relevance * 10 + personal_score +
++    hint.score = explicit_bang ? 2000 + relevance * 10 + personal_score +
+                                       FamiliarBangScore(keyword)
+                                 : relevance / 3 + std::min(personal_score / 10, 4);
+-    items.push_back(std::move(*hint));
++    items.push_back(std::move(hint));
+   }
+   std::ranges::sort(items, [](const auto& a, const auto& b) {
+     return a.score != b.score ? a.score > b.score
+@@ -548,6 +544,10 @@ std::optional<GURL> BuildSiteSearchUrl(T
+ 
+ std::u16string SiteScopeName(TemplateURLService* template_urls,
+                              const std::string& keyword) {
++  if (template_urls && keyword.starts_with("!")) {
++    auto key = base::ToLowerASCII(base::UTF8ToUTF16(keyword));
++    return template_urls->SearchableBangName(key).value_or(key);
++  }
+   if (keyword == "tab") {
+     return u"Tabs";
+   }
+@@ -560,6 +560,10 @@ std::u16string SiteScopeName(TemplateURL
+ 
+ bool EngineOwnsKeyword(TemplateURLService* template_urls,
+                        const std::string& keyword) {
++  if (template_urls && keyword.starts_with("!")) {
++    return template_urls->SearchableBangName(
++        base::ToLowerASCII(base::UTF8ToUTF16(keyword))).has_value();
++  }
+   return EngineForKeyword(template_urls, keyword) != nullptr;
+ }
+ 
+--- a/components/search_engines/template_url_service.cc
++++ b/components/search_engines/template_url_service.cc
+@@ -1122,6 +1122,61 @@ TemplateURLService::TemplateURLVector Te
+   return result;
+ }
+ 
++std::vector<TemplateURLService::BangMetadata>
++TemplateURLService::SearchableBangs() const {
++  std::vector<BangMetadata> rows;
++  if (loaded_ && bang_index_) {
++    rows.reserve(bang_index_->keywords.size());
++    for (const auto& [keyword, id] : bang_index_->keywords) {
++      if (CanCreateBang(id) && bang_index_->replaceable[id] &&
++          !keyword_to_turl_.contains(keyword)) {
++        rows.push_back({keyword, base::UTF8ToUTF16(
++                                     bang_index_->catalogue->entries[id].name)});
++      }
++    }
++  }
++  for (const auto& engine : template_urls_) {
++    const auto& key = engine->keyword();
++    if (key.starts_with(u"!") && key.size() > 1 &&
++        engine->CanBeUsedForKeywordMatching() &&
++        engine->url_ref().SupportsReplacement(search_terms_data())) {
++      const auto range = keyword_to_turl_.equal_range(key);
++      if (std::none_of(range.first, range.second, [&](const auto& other) {
++            return other.second != engine.get() &&
++                   other.second->IsBetterThanConflictingEngine(engine.get());
++          })) {
++        rows.push_back({key, engine->short_name()});
++      }
++    }
++  }
++  return rows;
++}
++
++std::optional<std::u16string> TemplateURLService::SearchableBangName(
++    const std::u16string& keyword) const {
++  const auto range = keyword_to_turl_.equal_range(keyword);
++  if (range.first != range.second) {
++    const auto* engine = std::min_element(
++        range.first, range.second, [](const auto& a, const auto& b) {
++          return a.second->IsBetterThanConflictingEngine(b.second);
++        })->second.get();
++    if (engine->CanBeUsedForKeywordMatching() &&
++        engine->url_ref().SupportsReplacement(search_terms_data())) {
++      return engine->short_name();
++    }
++    return std::nullopt;
++  }
++  if (loaded_ && bang_index_) {
++    auto it = std::ranges::lower_bound(bang_index_->keywords, keyword, {},
++                                       &BangIndex::Keyword::first);
++    if (it != bang_index_->keywords.end() && it->first == keyword &&
++        CanCreateBang(it->second) && bang_index_->replaceable[it->second]) {
++      return base::UTF8ToUTF16(bang_index_->catalogue->entries[it->second].name);
++    }
++  }
++  return std::nullopt;
++}
++
+ bool TemplateURLService::ContainsTemplateURL(const TemplateURL* url) const {
+   return std::ranges::contains(template_urls_, url,
+                                &std::unique_ptr<TemplateURL>::get);
+--- a/components/search_engines/template_url_service.h
++++ b/components/search_engines/template_url_service.h
+@@ -338,6 +338,15 @@ class TemplateURLService final : public
+   // by TemplateURLService and should not be deleted.
+   TemplateURLVector GetTemplateURLs();
+ 
++  // Suggestion matching must not register a TemplateURL for every result.
++  struct BangMetadata {
++    std::u16string keyword;
++    std::u16string name;
++  };
++  std::vector<BangMetadata> SearchableBangs() const;
++  std::optional<std::u16string> SearchableBangName(
++      const std::u16string& keyword) const;
++
+   // Checks membership without dereferencing the pointer or copying the list.
+   bool ContainsTemplateURL(const TemplateURL* url) const;
+ 
