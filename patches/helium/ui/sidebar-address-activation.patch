@@ -1,0 +1,125 @@
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -109,6 +109,7 @@
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/label.h"
++#include "ui/views/focus/focus_manager.h"
+ #include "ui/views/layout/delegating_layout_manager.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+@@ -571,7 +572,8 @@ class TabAddressPreview final : public C
+ 
+ BrowserView* AddressOwner(const TabView* tab) {
+   const auto* item = tab->GetTabInterface();
+-  if (!item || !item->IsVisible() ||
++  if (!tab->GetWidget() || !tab->GetWidget()->IsActive() || !item ||
++      !item->IsVisible() ||
+       !item->GetProfile()->GetPrefs()->GetBoolean("helium.browser.sidebar_toolbar"))
+     return nullptr;
+   auto* view = BrowserView::GetBrowserViewForBrowser(item->GetBrowserWindowInterface());
+@@ -598,7 +600,9 @@ void TabView::SuppressAddressUntilMouseE
+ }
+ 
+ bool TabView::ShowsAddressPreview() const {
+-  return address_hover_ == AddressHover::kReady && hovered_ && !pinned_ &&
++  const bool preview = (address_hover_ == AddressHover::kReady && hovered_) ||
++                       (address_hover_ == AddressHover::kFocused && HasFocus());
++  return preview && !pinned_ &&
+          !address_preview_suppressed_ && AddressOwner(this) && !IsDragging();
+ }
+ 
+@@ -900,7 +904,13 @@ bool TabView::OnMousePressed(const ui::M
+ 
+   auto* controller = collection_node_->GetController();
+   ResetAddressPress();
+-  if (address_hover_ == AddressHover::kReady && event.IsOnlyLeftMouseButton() &&
++  // AppKit can deliver the activating press after the window becomes key.
++  if (event.time_stamp() <= address_activation_time_ && AddressOwner(this)) {
++    SuppressAddressUntilMouseExit();
++  }
++  if ((address_hover_ == AddressHover::kReady ||
++       address_hover_ == AddressHover::kFocused) &&
++      event.IsOnlyLeftMouseButton() &&
+       !(event.flags() & (ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN |
+                          ui::EF_ALT_DOWN | ui::EF_COMMAND_DOWN)) &&
+       AddressOwner(this)) {
+@@ -1026,8 +1036,11 @@ void TabView::OnMouseEntered(const ui::M
+   // Only a fresh entry can opt this hover into editing. In particular,
+   // neither selecting the tab nor moving within it should arm a second click.
+   if (address_hover_ != AddressHover::kWaitForExit) {
+-    address_hover_ = !(event.flags() & ui::EF_FROM_TOUCH) && AddressOwner(this)
+-                         ? AddressHover::kReady : AddressHover::kIdle;
++    const bool fresh_entry =
++        !(event.flags() & (ui::EF_FROM_TOUCH | ui::EF_IS_SYNTHESIZED)) &&
++        !event.IsAnyButton() && event.time_stamp() > address_activation_time_;
++    address_hover_ = fresh_entry && AddressOwner(this) ? AddressHover::kReady
++                                                       : AddressHover::kIdle;
+   }
+   if (address_hover_ == AddressHover::kIdle)
+     UpdateHoverCard(this, HoverCardUpdateType::kHover);
+@@ -1244,12 +1257,27 @@ void TabView::OnFocus() {
+   if (collection_node_) {
+     UpdateAccessibleName();
+   }
+-  UpdateHoverCard(this, HoverCardUpdateType::kFocus);
++  // Restoring focus on activation and selecting a tab by click are not
++  // keyboard traversal. Neither should reveal the address.
++  if (GetFocusManager() &&
++      GetFocusManager()->focus_change_reason() ==
++          views::FocusManager::FocusChangeReason::kFocusTraversal &&
++      AddressOwner(this) && !pinned_) {
++    if (address_hover_ != AddressHover::kReady) {
++      address_hover_ = AddressHover::kFocused;
++    }
++    UpdateHoverCard(nullptr, HoverCardUpdateType::kFocus);
++  } else {
++    UpdateHoverCard(this, HoverCardUpdateType::kFocus);
++  }
+   InvalidateLayout();
+ }
+ 
+ void TabView::OnBlur() {
+   views::View::OnBlur();
++  if (address_hover_ == AddressHover::kFocused) {
++    address_hover_ = AddressHover::kIdle;
++  }
+ 
+   UpdateZOrder();
+ 
+@@ -1482,6 +1510,15 @@ void TabView::UpdateAccessibleName() {
+ }
+ 
+ void TabView::OnFrameActiveStateChanged() {
++  // A stationary pointer must not carry a preview or press between windows.
++  if (GetWidget()->IsActive()) {
++    address_activation_time_ = base::TimeTicks::Now();
++  }
++  if (address_hover_ == AddressHover::kReady ||
++      address_hover_ == AddressHover::kFocused ||
++      address_click_timer_.IsRunning()) {
++    SuppressAddressUntilMouseExit();
++  }
+   UpdateColors();
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -12,6 +12,7 @@
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+@@ -283,7 +284,8 @@ class TabView : public views::View,
+   base::OneShotTimer address_click_timer_;
+   // Selection and editor dismissal under a stationary pointer must not
+   // arm an address click. Dismissal can synthesize another enter event.
+-  enum class AddressHover { kIdle, kReady, kWaitForExit };
++  enum class AddressHover { kIdle, kReady, kFocused, kWaitForExit };
++  base::TimeTicks address_activation_time_;
+   AddressHover address_hover_ = AddressHover::kIdle;
+   bool address_preview_suppressed_ = false;
+   bool site_info_pressed_ = false;
