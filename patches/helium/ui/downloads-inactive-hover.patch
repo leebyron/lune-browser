@@ -1,0 +1,97 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -4996,13 +4996,22 @@ class ToolbarPopoverWidget : public view
+                        std::optional<gfx::Rect> anchor_rect,
+                        bool reveal_top,
+                        base::RepeatingCallback<void(views::View*)> configure,
+-                       views::VectorIconRenderer icon_renderer = nullptr)
++                       views::VectorIconRenderer icon_renderer = nullptr,
++                       bool hover_when_inactive = false)
+       : NativeWidgetMac(widget),
+         anchor_(anchor),
+         anchor_rect_(anchor_rect),
+         reveal_top_(reveal_top),
+         configure_(std::move(configure)),
+-        icon_renderer_(icon_renderer) {}
++        icon_renderer_(icon_renderer),
++        hover_when_inactive_(hover_when_inactive) {}
++
++  bool ShouldActivateOnFocusRequest() const override {
++    // Automatic Downloads uses the same single Views focus target for hover
++    // and keyboard navigation. Leave the page key until AppKit activates
++    // the popover on a click.
++    return !inactive_hover_ && NativeWidgetMac::ShouldActivateOnFocusRequest();
++  }
+ 
+   void Show(ui::mojom::WindowShowState show_state,
+             const gfx::Rect&) override {
+@@ -5196,6 +5205,7 @@ class ToolbarPopoverWidget : public view
+     popover_window.acceptsMouseMovedEvents = YES;
+     __block bool accepts_focus =
+         show_state != ui::mojom::WindowShowState::kInactive;
++    inactive_hover_ = hover_when_inactive_ && !accepts_focus;
+     if (accepts_focus) {
+       ClearNativeFocus();
+       [popover_window makeKeyWindow];
+@@ -5213,6 +5223,7 @@ class ToolbarPopoverWidget : public view
+                       object:popover_window
+                        queue:nil
+                   usingBlock:^(NSNotification*) {
++        inactive_hover_ = false;
+         accepts_focus = true;
+         ClearNativeFocus();
+         host->OnWindowKeyStatusChanged(
+@@ -5228,7 +5239,9 @@ class ToolbarPopoverWidget : public view
+     NSTrackingArea* pointer_boundary = [[NSTrackingArea alloc]
+         initWithRect:NSZeroRect
+              options:NSTrackingMouseEnteredAndExited |
+-                     NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
++                     (inactive_hover_ ? NSTrackingActiveInActiveApp
++                                      : NSTrackingActiveInKeyWindow) |
++                     NSTrackingInVisibleRect
+                owner:controller.view
+             userInfo:nil];
+     [controller.view addTrackingArea:pointer_boundary];
+@@ -5283,8 +5296,9 @@ class ToolbarPopoverWidget : public view
+                 widget->GetClientAreaBoundsInScreen().Contains(point);
+             // The AppKit host can deliver input through the owning window.
+             // Repeated events at a stationary pointer preserve keyboard focus.
+-            if (accepts_focus &&
+-                (pointer_moved ? point != last_pointer : inside)) {
++            if (pointer_moved ? ((accepts_focus || inactive_hover_) &&
++                                 point != last_pointer)
++                              : (accepts_focus && inside)) {
+               helium::popover_row::FocusAtScreenPoint(*widget->GetRootView(),
+                                                        point);
+             }
+@@ -5384,6 +5398,11 @@ class ToolbarPopoverWidget : public view
+   }
+ 
+   void ClearNativeFocus() override {
++    // View::Focus also requests a native first responder independently of
++    // widget activation. Hover must leave the page's responder alone.
++    if (inactive_hover_) {
++      return;
++    }
+     NSView* contents = GetNativeView().GetNativeNSView();
+     [contents.window makeFirstResponder:contents];
+   }
+@@ -5470,6 +5489,8 @@ class ToolbarPopoverWidget : public view
+   const bool reveal_top_;
+   const base::RepeatingCallback<void(views::View*)> configure_;
+   const views::VectorIconRenderer icon_renderer_;
++  const bool hover_when_inactive_;
++  bool inactive_hover_ = false;
+   bool panel_align_right_ = false;
+   HeliumKeyablePanel* __strong panel_;
+   id __strong fullscreen_observer_;
+@@ -5543,7 +5564,8 @@ views::NativeWidget* BrowserView::Create
+     bool reveal_top) {
+   return new ToolbarPopoverWidget(
+       widget, browser_view.GetNativeNSView(), anchor_rect, reveal_top,
+-      base::BindRepeating(ConfigureTransparentPopoverText));
++      base::BindRepeating(ConfigureTransparentPopoverText),
++      /*icon_renderer=*/nullptr, /*hover_when_inactive=*/true);
+ }
+ 
+ void ExtensionsMenuView::OnBeforeBubbleWidgetInit(
