@@ -89,6 +89,12 @@ the top toolbar. Selecting an inactive tab or dismissing the editor with
 Escape keeps the favicon and title until the pointer leaves and reenters.
 Escape that only clears a search scope keeps the editor open.
 
+In a background window, keep the selected tab’s title and favicon. Clicking
+that row brings the window forward without opening the editor or Site
+Settings. Wait for a fresh pointer entry or keyboard traversal to the row
+before previewing the URL. Restoring window focus alone does not count.
+Leaving the window cancels a pending address click.
+
 In Split View, clicking either sidebar half activates that pane, including
 when returning from another tab. This also applies with the top toolbar.
 With the sidebar toolbar enabled, hover over either visible half to see
@@ -149,3 +155,7 @@ it off again. For native review, exercise both mounting sides, pinned and
 unpinned reveal, the fullscreen display edge, and a footer that wraps.
 Check small pointer movements on both click targets, double-click selection,
 Escape over and away from the tab, and immediate keyboard focus with ⌘L.
+With two windows, hover the selected row in the background window and
+click it. Check that the title remains until the pointer exits and returns,
+then click the URL to edit. Repeat after switching apps while the URL is
+visible, and with the pointer over the favicon.
