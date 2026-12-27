@@ -1,0 +1,455 @@
+--- a/components/viz/service/display_embedder/image_context_impl.cc
++++ b/components/viz/service/display_embedder/image_context_impl.cc
+@@ -30,6 +30,10 @@
+ #include "third_party/skia/include/gpu/graphite/dawn/DawnTypes.h"
+ #include "third_party/skia/include/private/chromium/GrPromiseImageTexture.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++#endif
++
+ namespace {
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
+@@ -124,7 +128,12 @@
+ ImageContextImpl::ImageContextImpl(const TransferableResource& resource,
+                                    bool maybe_concurrent_reads,
+                                    uint32_t client_id)
+-    : ImageContext(resource), maybe_concurrent_reads_(maybe_concurrent_reads) {}
++    : ImageContext(resource), maybe_concurrent_reads_(maybe_concurrent_reads) {
++#if BUILDFLAG(IS_MAC)
++  // A queued draw can outlive the surface that submitted the resource.
++  gpu::PendingDisplayReads().Add(mailbox());
++#endif
++}
+ 
+ ImageContextImpl::ImageContextImpl(const gpu::Mailbox& mailbox,
+                                    const gfx::Size& size,
+@@ -138,6 +147,11 @@
+   // representation.
+   clear_image();
+   DeleteFallbackTextures();
++#if BUILDFLAG(IS_MAC)
++  if (!is_for_render_pass_) {
++    gpu::PendingDisplayReads().Remove(mailbox());
++  }
++#endif
+ }
+ 
+ void ImageContextImpl::OnContextLost() {
+--- a/components/viz/service/surfaces/surface.cc
++++ b/components/viz/service/surfaces/surface.cc
+@@ -37,6 +37,10 @@
+ #include "ui/gfx/presentation_feedback.h"
+ #include "ui/gfx/swap_result.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++#endif
++
+ namespace viz {
+ 
+ namespace {
+@@ -262,6 +266,16 @@
+ 
+   // Receive and track the resources referenced from the CompositorFrame
+   // regardless of whether it's pending or active.
++#if BUILDFLAG(IS_MAC)
++  if (!frame.resource_list.empty()) {
++    gpu::PendingDisplayReads reads;
++    for (const auto& image : frame.resource_list) {
++      if (!image.is_empty() && !image.GetIsSoftware()) {
++        reads.Add(image.mailbox());
++      }
++    }
++  }
++#endif
+   surface_client_->ReceiveFromChild(frame.resource_list);
+ 
+   QueueFrameResult result = QueueFrameResult::ACCEPTED_PENDING;
+@@ -1060,6 +1074,17 @@
+ 
+ void Surface::UnrefFrameResourcesAndRunCallbacks(
+     std::optional<FrameData> frame_data) {
++#if BUILDFLAG(IS_MAC)
++  // The frame can outlive its client during renderer teardown.
++  if (frame_data && !frame_data->frame.resource_list.empty()) {
++    gpu::PendingDisplayReads reads;
++    for (const auto& image : frame_data->frame.resource_list) {
++      if (!image.is_empty() && !image.GetIsSoftware()) {
++        reads.Remove(image.mailbox());
++      }
++    }
++  }
++#endif
+   if (!frame_data || !surface_client_)
+     return;
+ 
+--- a/gpu/command_buffer/service/BUILD.gn
++++ b/gpu/command_buffer/service/BUILD.gn
+@@ -537,6 +537,10 @@
+       "Metal.framework",
+     ]
+     if (is_mac) {
++      sources += [
++        "shared_image/pending_display_reads.cc",
++        "shared_image/pending_display_reads.h",
++      ]
+       frameworks += [
+         "Cocoa.framework",
+         "OpenGL.framework",
+--- /dev/null
++++ b/gpu/command_buffer/service/shared_image/pending_display_reads.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// Lune distributes the combined browser under the terms of the GPL-3.0 license.
++
++#ifndef GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_PENDING_DISPLAY_READS_H_
++#define GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_PENDING_DISPLAY_READS_H_
++
++#include "base/synchronization/lock.h"
++#include "gpu/command_buffer/common/mailbox.h"
++#include "gpu/gpu_gles2_export.h"
++
++namespace gpu {
++class MemoryTracker;
++class SharedImageFactory;
++class SharedImageManager;
++
++// A frame can reach Viz before its GPU images have been registered. Record
++// mailbox demand here. Take actual GPU references only on channel shutdown.
++class GPU_GLES2_EXPORT PendingDisplayReads {
++ public:
++  // Hold the lock for one batch of resources. Never call GPU code in a batch.
++  PendingDisplayReads();
++  ~PendingDisplayReads();
++  void Add(const Mailbox& mailbox);
++  void Remove(const Mailbox& mailbox);
++
++  static void OnChannelClosing(SharedImageFactory& factory,
++                               SharedImageManager& manager,
++                               MemoryTracker* tracker);
++  static void OnManagerDestroyed(SharedImageManager& manager);
++
++ private:
++  base::AutoLock lock_;
++};
++}  // namespace gpu
++
++#endif  // GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_PENDING_DISPLAY_READS_H_
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory_unittest.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory_unittest.cc
+@@ -23,6 +23,12 @@
+ #include "ui/gl/gl_utils.h"
+ #include "ui/gl/init/gl_factory.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "base/run_loop.h"
++#include "base/task/single_thread_task_runner.h"
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++#endif
++
+ namespace gpu {
+ namespace {
+ 
+@@ -75,6 +81,82 @@
+   SharedImageManager shared_image_manager_;
+ };
+ 
++#if BUILDFLAG(IS_MAC)
++TEST_F(SharedImageFactoryTest, QueuedDisplayReadOutlivesChannel) {
++  const auto mailbox = Mailbox::Generate();
++  const auto unused = Mailbox::Generate();
++  PendingDisplayReads().Add(mailbox);
++  for (const auto& id : {mailbox, unused}) {
++    ASSERT_TRUE(factory_->CreateSharedImage(
++        id,
++        SharedImageInfo(
++            viz::SinglePlaneFormat::kRGBA_8888, gfx::Size(256, 256),
++            gfx::ColorSpace::CreateSRGB(), kTopLeft_GrSurfaceOrigin,
++            kPremul_SkAlphaType,
++            SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_GLES2_READ,
++            "TestLabel"),
++        kNullSurfaceHandle));
++  }
++
++  PendingDisplayReads::OnChannelClosing(*factory_, shared_image_manager_,
++                                        nullptr);
++  factory_->DestroyAllSharedImages(true);
++  EXPECT_FALSE(shared_image_manager_.GetUsageForMailbox(unused));
++  // The queued draw outlives its surface.
++  PendingDisplayReads().Add(mailbox);
++  PendingDisplayReads().Remove(mailbox);
++  base::RunLoop().RunUntilIdle();
++  {
++    MemoryTypeTracker tracker(nullptr);
++    auto read = shared_image_manager_.ProduceSkia(
++        mailbox, &tracker, context_state_, SHARED_IMAGE_USAGE_DISPLAY_READ);
++    EXPECT_TRUE(read);
++  }
++
++  PendingDisplayReads().Remove(mailbox);
++  PendingDisplayReads().Add(mailbox);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_TRUE(shared_image_manager_.GetUsageForMailbox(mailbox));
++  PendingDisplayReads().Remove(mailbox);
++  base::RunLoop().RunUntilIdle();
++  EXPECT_FALSE(shared_image_manager_.GetUsageForMailbox(mailbox));
++}
++
++TEST_F(SharedImageFactoryTest, IgnoreRetirementAfterManagerShutdown) {
++  const auto mailbox = Mailbox::Generate();
++  auto submit = [&] {
++    PendingDisplayReads().Add(mailbox);
++    ASSERT_TRUE(factory_->CreateSharedImage(
++        mailbox,
++        SharedImageInfo(
++            viz::SinglePlaneFormat::kRGBA_8888, gfx::Size(32, 32),
++            gfx::ColorSpace::CreateSRGB(), kTopLeft_GrSurfaceOrigin,
++            kPremul_SkAlphaType,
++            SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_GLES2_READ,
++            "TestLabel"),
++        kNullSurfaceHandle));
++    PendingDisplayReads::OnChannelClosing(*factory_, shared_image_manager_,
++                                          nullptr);
++    factory_->DestroyAllSharedImages(true);
++  };
++  submit();
++  PendingDisplayReads().Remove(mailbox);
++  PendingDisplayReads::OnManagerDestroyed(shared_image_manager_);
++  EXPECT_FALSE(shared_image_manager_.GetUsageForMailbox(mailbox));
++  submit();
++  // Run the first retirement after the replacement also has zero readers,
++  // but stop before the replacement's own retirement task.
++  base::RunLoop checkpoint;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, checkpoint.QuitClosure());
++  PendingDisplayReads().Remove(mailbox);
++  checkpoint.Run();
++  EXPECT_TRUE(shared_image_manager_.GetUsageForMailbox(mailbox));
++  base::RunLoop().RunUntilIdle();
++  EXPECT_FALSE(shared_image_manager_.GetUsageForMailbox(mailbox));
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ TEST_F(SharedImageFactoryTest, Basic) {
+   auto mailbox = Mailbox::Generate();
+   auto format = viz::SinglePlaneFormat::kRGBA_8888;
+--- a/gpu/command_buffer/service/shared_image/shared_image_manager.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_manager.cc
+@@ -52,6 +52,10 @@
+ #define CALLED_ON_VALID_THREAD()
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++#endif
++
+ namespace gpu {
+ 
+ namespace {
+@@ -129,6 +133,9 @@
+ 
+ SharedImageManager::~SharedImageManager() {
+   CALLED_ON_VALID_THREAD();
++#if BUILDFLAG(IS_MAC)
++  PendingDisplayReads::OnManagerDestroyed(*this);
++#endif
+ #if DCHECK_IS_ON()
+   AutoLock auto_lock(this);
+ #endif
+--- a/gpu/ipc/service/shared_image_stub.cc
++++ b/gpu/ipc/service/shared_image_stub.cc
+@@ -36,6 +36,10 @@
+ #include "ui/gfx/win/d3d_shared_fence.h"
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++#endif
++
+ namespace {
+ 
+ constexpr char kSICreationFailureError[] =
+@@ -112,6 +116,13 @@
+   if (factory_ && factory_->HasImages()) {
+     // Some of the backings might require a current GL context to be destroyed.
+     bool have_context = MakeContextCurrent(/*needs_gl=*/true);
++#if BUILDFLAG(IS_MAC)
++    if (have_context && context_state_) {
++      PendingDisplayReads::OnChannelClosing(
++          *factory_, *channel_->gpu_channel_manager()->shared_image_manager(),
++          memory_tracker());
++    }
++#endif
+     factory_->DestroyAllSharedImages(have_context);
+   }
+ }
+--- /dev/null
++++ b/gpu/command_buffer/service/shared_image/pending_display_reads.cc
+@@ -0,0 +1,163 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// Lune distributes the combined browser under the terms of the GPL-3.0 license.
++
++#include "gpu/command_buffer/service/shared_image/pending_display_reads.h"
++
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/check_op.h"
++#include "base/functional/bind.h"
++#include "base/memory/raw_ref.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/task/single_thread_task_runner.h"
++#include "gpu/command_buffer/service/memory_tracking.h"
++#include "gpu/command_buffer/service/shared_context_state.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_factory.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_manager.h"
++#include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
++#include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
++
++namespace gpu {
++namespace {
++
++// Created and destroyed on the producer's GPU sequence. The tracker must
++// outlive the secondary reference even if the producer has already gone.
++struct PendingImage {
++  PendingImage(SharedImageManager& manager,
++               MemoryTracker* tracker,
++               SharedContextState* context,
++               const Mailbox& mailbox)
++      : owner(manager),
++        context(context ? context->GetWeakPtr() : nullptr),
++        accounting(tracker),
++        ref(manager.AddSecondaryReference(mailbox, &accounting)) {}
++
++  ~PendingImage() {
++    if (ref && (!context || context->context_lost() ||
++                !context->MakeCurrent(nullptr, /*needs_gl=*/true))) {
++      ref->OnContextLost();
++    }
++  }
++
++  const raw_ref<SharedImageManager> owner;
++  const base::WeakPtr<SharedContextState> context;
++  MemoryTypeTracker accounting;
++  std::unique_ptr<SharedImageRepresentationFactoryRef> ref;
++  const scoped_refptr<base::SingleThreadTaskRunner> runner =
++      base::SingleThreadTaskRunner::GetCurrentDefault();
++  uint64_t id = 0;
++};
++
++struct DisplayReaders {
++  size_t count = 0;
++  std::unique_ptr<PendingImage> held;
++};
++
++// Viz and the GPU sequence see the same process-wide mailbox namespace.
++// Only counters and pending references are shared. Never construct or
++// destroy a representation under this lock.
++struct ReadTable {
++  base::Lock lock;
++  uint64_t next_id = 0;
++  absl::flat_hash_map<Mailbox, DisplayReaders> entries;
++};
++
++ReadTable& GetReadTable() {
++  static base::NoDestructor<ReadTable> table;
++  return *table;
++}
++
++void FinishRead(Mailbox mailbox, uint64_t id) {
++  std::unique_ptr<PendingImage> done;
++  auto& table = GetReadTable();
++  base::AutoLock lock(table.lock);
++  auto it = table.entries.find(mailbox);
++  // Another frame can reuse the image, or a replacement manager can
++  // register the same mailbox before this task runs.
++  if (it == table.entries.end() || it->second.count || !it->second.held ||
++      it->second.held->id != id) {
++    return;
++  }
++  done = std::move(it->second.held);
++  table.entries.erase(it);
++  // Release after unlocking. Dropping a representation calls the manager.
++}
++
++}  // namespace
++
++PendingDisplayReads::PendingDisplayReads() : lock_(GetReadTable().lock) {}
++PendingDisplayReads::~PendingDisplayReads() = default;
++
++void PendingDisplayReads::Add(const Mailbox& mailbox) {
++  ++GetReadTable().entries[mailbox].count;
++}
++
++void PendingDisplayReads::Remove(const Mailbox& mailbox) {
++  auto& entries = GetReadTable().entries;
++  auto it = entries.find(mailbox);
++  CHECK(it != entries.end());
++  auto& readers = it->second;
++  CHECK_GT(readers.count, 0u);
++  if (--readers.count) {
++    return;
++  }
++  if (!readers.held) {
++    entries.erase(it);
++    return;
++  }
++  readers.held->runner->PostTask(
++      FROM_HERE, base::BindOnce(&FinishRead, mailbox, readers.held->id));
++}
++
++void PendingDisplayReads::OnChannelClosing(SharedImageFactory& factory,
++                                           SharedImageManager& manager,
++                                           MemoryTracker* tracker) {
++  auto& table = GetReadTable();
++  std::vector<Mailbox> pending;
++  {
++    base::AutoLock lock(table.lock);
++    for (const auto& [mailbox, readers] : table.entries) {
++      if (!readers.held) {
++        pending.push_back(mailbox);
++      }
++    }
++  }
++  for (const auto& mailbox : pending) {
++    if (!factory.GetUsageForMailbox(mailbox).Has(
++            SHARED_IMAGE_USAGE_DISPLAY_READ)) {
++      continue;
++    }
++    auto image = std::make_unique<PendingImage>(
++        manager, tracker, factory.shared_context_state(), mailbox);
++    base::AutoLock lock(table.lock);
++    auto it = table.entries.find(mailbox);
++    if (it != table.entries.end() && !it->second.held && image->ref) {
++      image->id = ++table.next_id;
++      it->second.held = std::move(image);
++    }
++  }
++}
++
++void PendingDisplayReads::OnManagerDestroyed(SharedImageManager& manager) {
++  std::vector<std::unique_ptr<PendingImage>> done;
++  auto& table = GetReadTable();
++  base::AutoLock lock(table.lock);
++  for (auto it = table.entries.begin(); it != table.entries.end();) {
++    auto current = it++;
++    auto& readers = current->second;
++    if (readers.held && &readers.held->owner.get() == &manager) {
++      done.push_back(std::move(readers.held));
++      if (!readers.count) {
++        table.entries.erase(current);
++      }
++    }
++  }
++}
++
++}  // namespace gpu
