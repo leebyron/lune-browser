@@ -98,3 +98,44 @@ helpers, running/closed/running transitions without detachment, and teardown.
 The helper flag changes are confined to a newly allocated test fixture, without
 starting a menu service. Runtime/build follow-up is recorded in the menu-reveal
 feature evidence.
+
+## macOS 27 compatibility for [#69](https://github.com/leebyron/lune-browser/issues/69)
+
+On macOS 27.2.1 (26B131), the remote helper no longer has `_runningMenu`.
+In the isolated AppKit window, neither the button's highlight nor its
+accessibility expanded value tracked the menu. An event tracking run loop
+ended while the menu was still open. The dismissal notification alone does
+not identify when retention should start.
+
+The patch `helium/ui/window-menu-remote-state.patch` reads the helper
+already attached to the owning zoom button. It checks the original Boolean field first on
+every system. Only when that field is absent and macOS is at least 27 does it
+read the observed NSInteger layout. It retains only during opening
+(1) and tracking (2) in the key window. A stopped helper can remain attached
+in state 3. Other values, missing fields, changed types and detached controls
+release the hold. This private AppKit dependency needs a real hover check
+after OS upgrades. No timer, menu interception or AppKit writes are added.
+
+The updated native test uses test-owned views for both layouts and leaves the
+real AppKit helper untouched. It covers cached reopen, focus loss, unrelated
+notifications, detachment and unrecognized layouts. Run it against prepared
+sources containing the patch. During the Dec 27 arm64 check, four
+real hover cycles in the standalone controls window held through opening and
+tracking. Three released on dismissal. One released when the window lost key
+status 251 ms before helper removal.
+
+The final guarded build of the controls held during states 1 and 2 and
+released with a cached helper still attached in state 3. Both native arm64
+and x86_64 under Rosetta passed the original and revised legacy fixtures on
+27.2.1, compiled for a macOS 13 minimum. The comparison forced the availability
+branch off in a test copy. Older OS execution remains unverified.
+
+The owner accepted the arm64 preview in browser fullscreen with both surfaces
+set to auto-hide. See the [paired validation record](../builds/2026-12-27-window-menu-69.json).
+
+For future browser checks, enter fullscreen with auto-hide enabled. Hover the
+green button, move beyond the reveal area into the menu, dismiss and quickly
+reopen, then select an action. Verify only previously visible surfaces stay
+revealed and normal dismissal resumes. Repeat with each sidebar side, pinned
+controls, both system menu-bar modes and two windows. Include a pending
+sidebar collapse and switching apps while the menu is open.

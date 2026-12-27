@@ -27,12 +27,32 @@ prefix='''#import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #include <cassert>
 @interface BrowserNativeWidgetWindow : NSWindow
+@property(nonatomic) BOOL testKey;
 - (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed;
 @end
 @implementation BrowserNativeWidgetWindow
+- (BOOL)isKeyWindow { return self.testKey; }
 - (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed {}
 @end
 namespace base::apple { template<typename T> T* ObjCCast(id object) { return [object isKindOfClass:[T class]] ? (T*)object : nil; } }
+'''
+# Substitute only the remote class lookup. Keep the production state reader,
+# owning button, view traversal and notification handling intact.
+lookup = 'NSClassFromString(@"NSThemeWidgetZoomMenuRemoteView")'
+assert source.count(lookup) == 1
+source = source.replace(lookup, f"(fixtureClass ?: {lookup})")
+prefix += '''
+static Class fixtureClass;
+@interface FakeRemote : NSView { @public NSInteger _remoteState; } @end
+@implementation FakeRemote @end
+@interface LegacyRemote : NSView { @public BOOL _runningMenu; NSInteger _remoteState; } @end
+@implementation LegacyRemote @end
+@interface BoolRemote : NSView { @public bool _runningMenu; } @end
+@implementation BoolRemote @end
+@interface InvalidLegacy : NSView { @public int _runningMenu; NSInteger _remoteState; } @end
+@implementation InvalidLegacy @end
+@interface ChangedRemote : NSView { @public int _remoteState; } @end
+@implementation ChangedRemote @end
 '''
 tests='''
 static void post(NSString* name,id object) { [NSNotificationCenter.defaultCenter postNotificationName:name object:object]; }
@@ -61,26 +81,72 @@ int main(){@autoreleasepool {
  assert(!a.windowManagementMenuOpen);[child removeFromSuperview];
  NSMenu* unrelated=[[NSMenu alloc] initWithTitle:@"Unrelated"];
  post(NSMenuDidBeginTrackingNotification,unrelated);assert(!a.windowManagementMenuOpen);
- // The actual remote-view type is recognizable through its public view tree.
+ // The host's real helper must be idle when first attached. Never write
+ // AppKit storage. Exercise both layouts with test-owned views below.
  Class remoteClass=NSClassFromString(@"NSThemeWidgetZoomMenuRemoteView");
- assert(remoteClass);
- NSView* remote=[[remoteClass alloc] initWithFrame:NSZeroRect];
+ if(remoteClass) {
+   NSView* actual=[[remoteClass alloc] initWithFrame:NSZeroRect];
+   [zoom(a) addSubview:actual];assert(!a.windowManagementMenuOpen);
+   [actual removeFromSuperview];
+ }
+ window.testKey=YES;
+ FakeRemote* remote=[FakeRemote new];
+ fixtureClass=FakeRemote.class;
  [zoom(a) addSubview:remote];
- // Cached/prepared helper with no running menu must not retain the sidebar.
- assert(!a.windowManagementMenuOpen && !b.windowManagementMenuOpen);
- Ivar running=class_getInstanceVariable(remoteClass,"_runningMenu");assert(running);
- auto* runningFlag=(unsigned char*)(__bridge void*)remote+ivar_getOffset(running);
- // Model AppKit opening and closing without removing its cached helper.
- *runningFlag=1;assert(a.windowManagementMenuOpen && !b.windowManagementMenuOpen);
- *runningFlag=0;assert(!a.windowManagementMenuOpen && !b.windowManagementMenuOpen);
- *runningFlag=1;assert(a.windowManagementMenuOpen);
- *runningFlag=0;
+ assert(!a.windowManagementMenuOpen);
+ if (@available(macOS 27.0, *)) {
+   for(NSInteger value : {1,2,0,1,0,1,2,0,3,-1,42}) {
+     remote->_remoteState=value;
+     assert(a.windowManagementMenuOpen==(value==1 || value==2));
+     assert(!b.windowManagementMenuOpen);
+   }
+   remote->_remoteState=2;
+   window.testKey=NO;assert(!a.windowManagementMenuOpen);
+   window.testKey=YES;assert(a.windowManagementMenuOpen);
+   [a removeFromSuperview];assert(!a.windowManagementMenuOpen);
+   [window.contentView addSubview:a];
+ } else {
+   remote->_remoteState=2;
+   assert(!a.windowManagementMenuOpen);
+ }
  [remote removeFromSuperview];assert(!a.windowManagementMenuOpen);
+ LegacyRemote* legacy=[LegacyRemote new];
+ fixtureClass=LegacyRemote.class;
+ [zoom(a) addSubview:legacy];
+ legacy->_remoteState=2;
+ window.testKey=NO;
+ for(bool active : {false,true,false,true,false}) {
+   legacy->_runningMenu=active;
+   assert(a.windowManagementMenuOpen==active && !b.windowManagementMenuOpen);
+ }
+ [legacy removeFromSuperview];
+ BoolRemote* boolean=[BoolRemote new];
+ fixtureClass=BoolRemote.class;
+ [zoom(a) addSubview:boolean];
+ boolean->_runningMenu=true;assert(a.windowManagementMenuOpen);
+ boolean->_runningMenu=false;assert(!a.windowManagementMenuOpen);
+ [boolean removeFromSuperview];
+ window.testKey=YES;
+ InvalidLegacy* invalid=[InvalidLegacy new];
+ fixtureClass=InvalidLegacy.class;
+ invalid->_runningMenu=1;
+ invalid->_remoteState=2;
+ [zoom(a) addSubview:invalid];assert(!a.windowManagementMenuOpen);
+ [invalid removeFromSuperview];
+ ChangedRemote* changed=[ChangedRemote new];
+ fixtureClass=ChangedRemote.class;
+ changed->_remoteState=2;
+ [zoom(a) addSubview:changed];assert(!a.windowManagementMenuOpen);
+ [changed removeFromSuperview];
+ fixtureClass=NSView.class;
+ [zoom(a) addSubview:child];assert(!a.windowManagementMenuOpen);
+ [child removeFromSuperview];
+ fixtureClass=Nil;
  // Detachment releases notification retention.
  post(NSMenuDidBeginTrackingNotification,menu);assert(a.windowManagementMenuOpen);
  [a removeFromSuperview];assert(!a.windowManagementMenuOpen);
  a=nil;post(NSMenuDidEndTrackingNotification,menu);
- puts("PASS: owning-control identity, independent menus, unrelated end/children, cached remote helper, running/closed/running cycles, remote-view detach, detach and observer teardown");
+ puts("PASS: owning-control identity, independent menus, unrelated end/children, cached remote helper, legacy and modern reopen cycles, unknown type and state, remote-view detach, detach and observer teardown");
 }}
 '''
 with tempfile.TemporaryDirectory(prefix="lune-native-menu-") as temp:
@@ -89,6 +155,7 @@ with tempfile.TemporaryDirectory(prefix="lune-native-menu-") as temp:
     binary = source_file.with_suffix("")
     subprocess.run([
         "xcrun", "clang++", *(["-arch", args.arch] if args.arch else []),
+        "-mmacosx-version-min=13.0", "-Werror=unguarded-availability",
         "-std=c++20", "-fobjc-arc", "-framework", "AppKit",
         str(source_file), "-o", str(binary),
     ], check=True)
