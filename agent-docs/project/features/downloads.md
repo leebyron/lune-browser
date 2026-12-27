@@ -72,6 +72,14 @@ cutoff persists across restarts. Files, full download history, explicit
 toolbar pins, and active transfers are retained. New downloads appear normally.
 
 Display the “Opening in” countdown without a trailing ellipsis.
+In the automatic completion popover, moving the pointer over a download
+reveals its actions while typing continues in the page. Leave the native
+first responder and key window unchanged until the popover takes focus.
+Use the same single focus target for pointer and keyboard selection. After
+Down moves to another row, a stationary pointer leaves that row selected.
+Moving back to the first row transfers its highlight and actions together.
+Leaving the list hides the row actions.
+
 Reveal **Show in Finder** while focus is inside its completed download row.
 Use the 13 pt `folder` SF Symbol in the filename's foreground color in a 36 pt
 circular button. Focusing Finder highlights only that button and replaces the

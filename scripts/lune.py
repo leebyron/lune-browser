@@ -226,7 +226,7 @@ def archive_version(lock):
     if (lock['chromium_version'] != '159.0.8154.113'
             or port['archive_version'] != '159.0.8154.112'
             or port['chromium_commit'] != 'd5259508ce2741a8a95a777bc5322901f84ffbf2'
-            or lock['components']['macos']['tree'] != 'c404285bbef6c9c214ade3712482670bd53fe698'
+            or lock['components']['macos']['tree'] != '019e41d75b29a1e070f8e4be877fd40fe4ee66b3'
             or lock['components']['helium']['commit'] != '10c7f2eba089707c5dc8a3615f6fecd874ad5893'):
         raise ValueError('Unreviewed Chromium archive reconstruction')
     return port['archive_version']
