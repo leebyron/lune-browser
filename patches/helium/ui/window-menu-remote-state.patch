@@ -1,0 +1,47 @@
+--- a/chrome/browser/ui/views/helium/fullscreen_window_controls_mac.mm
++++ b/chrome/browser/ui/views/helium/fullscreen_window_controls_mac.mm
+@@ -187,13 +187,42 @@
+   // no NSMenu tracking notifications or local popup NSWindow are produced.
+   // The remote helper can remain attached after dismissal or be created before
+   // a menu opens. Its presence alone must not keep the sidebar open forever.
+-  // Read its actual tracking flag, resolving the private layout at runtime.
+-  // Fail open for chrome dismissal if AppKit changes the class or flag type.
++  // Read the existing helper only. Unknown layouts allow dismissal.
+   Class remote_menu_class = NSClassFromString(@"NSThemeWidgetZoomMenuRemoteView");
+   Ivar running_menu = remote_menu_class
+                           ? class_getInstanceVariable(remote_menu_class,
+                                                       "_runningMenu")
+                           : nullptr;
++  if (remote_menu_class && !running_menu) {
++    if (@available(macOS 27.0, *)) {
++      // The window can lose focus before AppKit removes its helper.
++      if (!self.window.keyWindow) {
++        return NO;
++      }
++      Ivar state = class_getInstanceVariable(remote_menu_class, "_remoteState");
++      const char* encoding = state ? ivar_getTypeEncoding(state) : nullptr;
++      if (!encoding || std::strcmp(encoding, @encode(NSInteger)) != 0) {
++        return NO;
++      }
++      // The button stays unhighlighted even while the menu is open.
++      // menuWillOpen moves opening (1) to tracking (2). A stopped helper
++      // can remain attached (3). Never retain for an unknown state.
++      constexpr NSInteger kOpening = 1;
++      constexpr NSInteger kTracking = 2;
++      for (NSView* child in _zoomButton.subviews) {
++        if ([child isKindOfClass:remote_menu_class]) {
++          const auto* storage =
++              static_cast<const unsigned char*>((__bridge const void*)child);
++          NSInteger value;
++          std::memcpy(&value, storage + ivar_getOffset(state), sizeof(value));
++          if (value == kOpening || value == kTracking) {
++            return YES;
++          }
++        }
++      }
++    }
++    return NO;
++  }
+   const char* type = running_menu ? ivar_getTypeEncoding(running_menu) : nullptr;
+   if (type && (std::strcmp(type, @encode(bool)) == 0 ||
+                std::strcmp(type, @encode(BOOL)) == 0)) {
