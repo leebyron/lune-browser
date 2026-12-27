@@ -159,6 +159,6 @@ with tempfile.TemporaryDirectory(prefix='lune-address-suggestions-') as tmp:
     path = Path(tmp)
     (path / 'check.mm').write_text('#import \"chrome/browser/ui/helium/native_result_row_mac.h\"\n#include <algorithm>\n#include <cmath>\n#include <cassert>\n#include <cstdio>\n' + fixture)
     subprocess.run(['xcrun', 'clang++', '-std=c++20', '-fobjc-arc',
-                    '-arch', args.arch, '-framework', 'AppKit',
+                    '-arch', args.arch, '-framework', 'AppKit', '-framework', 'QuartzCore',
                     '-I', str(args.source.resolve()), str(row_source), str(path / 'check.mm'), '-o', str(path / 'check')], check=True)
     subprocess.run(['/usr/bin/arch', '-' + args.arch, str(path / 'check')], check=True)

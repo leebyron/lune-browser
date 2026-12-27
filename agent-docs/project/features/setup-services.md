@@ -1,5 +1,21 @@
 # Setup Services and one-time password manager installation
 
+## Helium 0.23.4.1 on Chromium 159
+
+Setup lists **Detect Wi-Fi sign-in pages** and **Support website push notifications** above security component updates. Both start on. Setup confirmation records whether all six Helium services were selected. Use Defaults also records all on. Any service left off at confirmation makes future additions start off. Later Settings edits do not change that decision. Consent and site notification permissions remain separate.
+
+Profiles from before this marker have no historical Setup snapshot. On upgrade, infer all on only from completed onboarding, recorded consent, an enabled master switch and all four old Mac services enabled. Preserve saved individual values. Future additions need a schema version and preference entry in the profile migration, plus coverage in the Setup service list and tests.
+
+[Paired adoption evidence](../builds/2026-12-27-helium-0234-adoption.json) records the tested inputs and limits.
+
+### Regression checks
+
+Run `scripts/check-setup-services.py OUTPUT_DIR EVIDENCE_DIR --only cname` against the staged app and matching ChromeDriver. Use a fresh evidence directory. The disposable profile uses a loopback DNS-over-HTTPS fixture with a temporary certificate. The ordinary script must load in every case. The metrics script must load with uBlock off or without an alias. With uBlock enabled and the tracker alias present, the fixture must see the DNS request and no HTTP request for the metrics script. The test runs as part of the default service suite. Both source preparation paths also check the bundled extension's DNS arguments against the browser API.
+
+Use `--only configuration` for service inheritance and actual page preloading. Use `--only upgrade --previous-output PREVIOUS_DIR` to exercise prior profiles and repeated Setup navigation. The browser smoke suite checks the visible names and row order. The custom push server remains available in Settings. Site permission and a subscription are still required for push.
+
+## Previous behavior and validation
+
 The November 27, 2026 revision selects the one-line provider disclosure, updated toggle copy, and shorter password manager notice for future builds through `inputs/setup-services-copy-6/macos`.
 
 Status: accepted November 14, 2026 and selected for future main builds through `inputs/setup-services-1/macos` at `956bc5a32fbdc7cdf89ee1ba5946683a6f69d71f`. Published 26.1114.1 remains unchanged. Privacy policy work remains deferred.

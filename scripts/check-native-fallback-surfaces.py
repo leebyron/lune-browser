@@ -26,7 +26,7 @@ surface = surface.replace('if (@available(macOS 26, *))', 'if (@available(macOS 
 command_class = command[command.rindex('namespace {',0,command.index('constexpr CGFloat kCommandShadowBlur')):command.index('@interface HeliumCommandResults')]
 command_class = command_class.replace('if (@available(macOS 26, *))', 'if (@available(macOS 99, *))')
 construct = command[command.index('  if (!native_->material) {'):command.index('\n}', command.index('  if (!native_->material) {'))]
-constants = command[command.index('constexpr int kShadowTopInset'):command.index('constexpr gfx::Insets')] + command[command.index('constexpr int kWidth'):command.index('// The native host handles clicks')]
+constants = command[command.index('constexpr int kShadowTopInset'):command.index('constexpr gfx::Insets')] + command[command.index('constexpr int kWidth'):command.index('bool HitsNewTabButton(')] + command[command.index('int CommandBarHeight('):command.index('// The native host handles clicks')]
 radius_source = (args.source / 'chrome/browser/ui/views/helium/frame_corner_radius_mac.mm').read_text()
 radius = radius_source[radius_source.index('int GetSystemWindowRadius()'):]
 legacy_radius = radius.replace('GetSystemWindowRadius()', 'LegacyWindowRadius()').replace('macOS 26, *', 'macOS 99, *')
@@ -38,6 +38,26 @@ code = '''#import <AppKit/AppKit.h>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+struct FixturePage {
+ FixturePage* GetBrowserContext() { return this; }
+ bool IsOffTheRecord() { return false; }
+};
+struct FixturePrefs {
+ FixturePrefs* GetPrefs() { return this; }
+ bool GetBoolean(int) { return false; }
+};
+namespace prefs { constexpr int kHeliumContentAwareChrome = 0; }
+constexpr bool private_destination = false;
+struct BrowserView {
+ FixturePage* GetActiveWebContents() { return nullptr; }
+ FixturePrefs* GetProfile() { return nullptr; }
+};
+NSAppearance* FloatingChromeAppearance(BrowserView*) { return nil; }
+namespace helium {
+ NSColor* PrivateGlassTintColor() { return NSColor.blackColor; }
+ NSColor* PrivateFallbackTintColor() { return NSColor.blackColor; }
+ NSColor* NativeGlassThemeTintColor(BrowserView*) { return nil; }
+}
 #include "chrome/browser/ui/helium/native_result_row_mac.h"
 '''+radius+legacy_radius+constants+edge+'namespace helium {\n'+helper+'}\n'+surface+'\n'+command_class+'''
 @interface TestSurface : HeliumGlassSurface

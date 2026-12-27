@@ -27,14 +27,14 @@ edge_helper = colors[colors.index('void AddNativeFallbackSurfaceEdge'):colors.in
 tint = colors[colors.index('SkColor GlassTintMidpoint('):colors.index('// Per-native-host state')]
 tint += colors[colors.index('CGFloat GetFrameMaterialThemeTintOverlayAlpha('):colors.index('NSColor* GetFrameMaterialNeutralOverlayColor(')]
 tint += colors[colors.index('NSColor* GetFrameMaterialThemeTintOverlayColor('):colors.index('NSView* CreateFrameMaterialTintView(')]
-tint += colors[colors.index('NSColor* NativeGlassThemeTintColor('):colors.index('}  // namespace helium')]
+tint += colors[colors.index('NSColor* NativeGlassThemeTintColor('):colors.index('}  // namespace helium', colors.index('NSColor* NativeGlassThemeTintColor('))]
 command = (args.source / 'chrome/browser/ui/helium/helium_command_bar_view_mac.mm').read_text()
 start = command.index('  NSAppearance* appearance =')
 end = command.index('\n}', start)
 command_material = command[start:end].replace('helium::NativeGlassThemeTintColor(browser_view)', 'NativeGlassThemeTintColor(browser_view)')
 command_class = command[command.rindex('namespace {', 0, command.index('constexpr CGFloat kCommandShadowBlur')):command.index('@interface HeliumCommandResults')]
 constants = (command[command.index('constexpr int kShadowTopInset'):command.index('constexpr gfx::Insets')]
-             + command[command.index('constexpr int kWidth'):command.index('int CommandBarHeight')])
+             + command[command.index('constexpr int kWidth'):command.index('bool HitsNewTabButton(')])
 start = colors.index('void SetNativeGlassControlAppearance(')
 bridge = colors[start:colors.index('std::optional<SkColor> NativeGlassControlColor(', start)]
 prefix = r'''
@@ -44,6 +44,14 @@ prefix = r'''
 #include <array>
 #include <cassert>
 #include <cstdio>
+NSAppearance* FloatingChromeAppearance(BrowserView*) { return nil; }
+namespace helium {
+ NSColor* PrivateGlassTintColor() { return NSColor.blackColor; }
+ NSColor* PrivateFallbackTintColor() { return NSColor.blackColor; }
+ using ::NativeGlassThemeTintColor;
+ SkColor NativePinnedSidebarBackgroundColor(BrowserView&) { return 0xff000000; }
+}
+namespace skia { NSColor* SkColorToSRGBNSColor(SkColor) { return NSColor.blackColor; } }
 struct CommandNative { NSView* material = nil; };
 NSView* MakeCommandMaterial(NSView* pane, bool dark, bool content_aware, BrowserView* browser_view) {
   CommandNative native;
@@ -103,8 +111,21 @@ struct TestThemeService {
 struct ThemeServiceFactory {
  static TestThemeService* GetForProfile(void*) { static TestThemeService service; return &service; }
 };
+struct FixturePage {
+ FixturePage* GetBrowserContext() { return this; }
+ bool IsOffTheRecord() { return false; }
+};
+struct FixturePrefs {
+ FixturePrefs* GetPrefs() { return this; }
+ double GetDouble(int) { return 1; }
+ bool GetBoolean(int) { return false; }
+};
+namespace prefs { constexpr int kHeliumContentAwareChrome = 0, kPinnedSidebarOpacity = 1; }
+constexpr bool private_destination = false;
 struct BrowserView {
- void* GetProfile() { return nullptr; }
+ FixturePage* GetActiveWebContents() { return nullptr; }
+ FixturePrefs* GetProfile() { return nullptr; }
+
   ui::TestColorProvider* colors = nullptr;
   TestWidget widget;
   const ui::TestColorProvider* GetColorProvider() const { return colors; }
@@ -383,8 +404,8 @@ int main() {
 '''
 with tempfile.TemporaryDirectory(prefix='lune-chrome-appearance-') as tmp:
     path = Path(tmp)
-    imports, make = prefix.split('struct CommandNative', 1)
-    (path / 'check.mm').write_text(imports + '#include "chrome/browser/ui/helium/native_result_row_mac.h"\n' + constants + tint_prefix + edge + 'namespace helium {\n' + edge_helper + '}\n' + tint + command_class + 'struct CommandNative' + make + command_material +
+    imports, make = prefix.split('NSAppearance* FloatingChromeAppearance', 1)
+    (path / 'check.mm').write_text(imports + '#include "chrome/browser/ui/helium/native_result_row_mac.h"\n' + constants + tint_prefix + edge + 'namespace helium {\n' + edge_helper + '}\n' + tint + command_class + 'NSAppearance* FloatingChromeAppearance' + make + command_material +
         '\nreturn native_->material;\n}\n' + surface + bridge_prefix + bridge + fixture)
     subprocess.run(['xcrun', 'clang++', '-std=c++20', '-fobjc-arc',
                     '-I', str(args.source), '-arch', args.arch, '-framework', 'AppKit',

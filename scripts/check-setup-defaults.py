@@ -24,7 +24,7 @@ for _ in range(100):
  try:
   if wd('GET','/status')['ready']:break
  except OSError:time.sleep(.1)
-keys=['enable_do_not_track','helium.global_privacy_control','helium.clean_tracking_links','search.suggest_enabled','helium.completed_onboarding','helium.services.enabled','helium.services.user_consented','helium.services.browser_updates','helium.services.component_updates','helium.services.ext_proxy','helium.services.bangs','helium.services.ublock_assets','helium.services.spellcheck_files','helium.browser.vertical_right_aligned','helium.browser.zen_mode_top_chrome_pinned','helium.browser.top_controls_overlay','helium.browser.top_controls_hover_disabled']
+keys=['net.network_prediction_options','helium.services.web_push','helium.services.connectivity_check','enable_do_not_track','helium.global_privacy_control','helium.clean_tracking_links','search.suggest_enabled','helium.completed_onboarding','helium.services.enabled','helium.services.user_consented','helium.services.browser_updates','helium.services.component_updates','helium.services.ext_proxy','helium.services.bangs','helium.services.ublock_assets','helium.services.spellcheck_files','helium.browser.vertical_right_aligned','helium.browser.zen_mode_top_chrome_pinned','helium.browser.top_controls_overlay','helium.browser.top_controls_hover_disabled']
 p=None
 
 def start(name,profile=None):
@@ -87,8 +87,10 @@ try:
  click('.welcome-actions .ghost');wait("return location.href.includes('newtab') || location.href.includes('new-tab-page')")
  report['useDefaults']=prefs();close()
  assert report['useDefaults']['enable_do_not_track'] and report['useDefaults']['helium.global_privacy_control']
+ assert report['useDefaults']['net.network_prediction_options']==0
+ assert report['useDefaults']['helium.services.web_push'] and report['useDefaults']['helium.services.connectivity_check']
  start('unchanged-custom');services()
- assert js("return [...document.querySelectorAll('#services-page input')].length===6 && [...document.querySelectorAll('#services-page input')].every(e=>e.checked && !e.disabled)")
+ assert js("return [...document.querySelectorAll('#services-page input')].length===8 && [...document.querySelectorAll('#services-page input')].every(e=>e.checked && !e.disabled)")
  before=prefs();assert before['helium.services.user_consented'] is False and before['search.suggest_enabled'] is False
  report['servicesBeforeNext']=before
  report['descriptionStyle']=js("return {description:getComputedStyle(document.querySelector('#services-page .compact-description')).fontSize,subtitle:getComputedStyle(document.querySelector('#services-page .page-header p')).fontSize}")
@@ -98,7 +100,7 @@ try:
  profile=start('opt-outs');services()
  click('input[id="services.browser_updates-toggle"]')
  click('input[id="search.suggest_enabled-toggle"]')
- for key in ['ext_proxy','bangs','ublock_assets','component_updates']:
+ for key in ['ext_proxy','bangs','ublock_assets','component_updates','web_push','connectivity_check']:
   click('input[id="services.'+key+'-toggle"]')
  click('#setup-buttons button:first-child');step('privacy');next_();step('services')
  assert js("return [...document.querySelectorAll('#services-page input')].every(e=>!e.checked)")

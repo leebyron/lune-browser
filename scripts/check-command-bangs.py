@@ -168,8 +168,28 @@ struct TemplateURLService {
   std::vector<TemplateURL*> entries;
   const TemplateURL* default_provider = nullptr;
   const TemplateURL* GetDefaultSearchProvider() { return default_provider; }
-  std::vector<TemplateURL*> GetTemplateURLs() { return entries; }
+  int lookups = 0;
+  std::optional<std::u16string> SearchableBangName(const std::u16string& key) {
+    for (auto* entry : entries) {
+      if (entry->trigger == key) {
+        if (entry->active && entry->searchable) return entry->name;
+        break;
+      }
+    }
+    return std::nullopt;
+  }
+  std::vector<std::pair<std::u16string, std::u16string>> SearchableBangs() {
+    std::vector<std::pair<std::u16string, std::u16string>> result;
+    std::set<std::u16string> seen;
+    for (auto* e : entries) {
+      if (e->trigger.starts_with(u"!") && e->trigger.size() > 1 &&
+          seen.insert(e->trigger).second && e->active && e->searchable)
+        result.emplace_back(e->trigger, e->name);
+    }
+    return result;
+  }
   TemplateURL* GetTemplateURLForKeyword(const std::u16string& keyword) {
+    ++lookups;
     for (auto* p : entries) if (p->trigger == keyword) return p;
     return nullptr;
   }
@@ -264,6 +284,8 @@ int main() {
   assert(find(u"").empty() && find(u"unrelated zebra query").empty());
   assert(BangsForQuery(nullptr, profile.GetPrefs(), u"!").empty());
   auto popular = find(u"!");
+  assert(SiteSearchHintForQuery(&service, "!gh", u"cats"));
+  assert(service.lookups == 0);
   assert(popular.size() == 3 && popular[0].site_keyword == "!w");
   // Setup's default is a separate engine from the installed bang aliases.
   // Its preference is read on every query and competes within relevance bands.

@@ -64,11 +64,12 @@ def main():
 _root_dir="$1"
 source "$_root_dir/devutils/shared.sh"
 prepare_sources true
+python3 "$2" "$_src_dir"
 configure_siso
 python3 "$_src_dir/third_party/node/node.py" "$_src_dir/components/helium_onboarding/util/generate-i18n.mts"
 '''
     with report.with_suffix('.log').open('x') as log:
-        subprocess.run(['/bin/bash', '-c', shell, 'lune-release-prepare', str(platform)],
+        subprocess.run(['/bin/bash', '-c', shell, 'lune-release-prepare', str(platform), str(ROOT / 'scripts/check_ublock_dns.py')],
                        cwd=platform, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     files, links = inventory(source)
     if sha(ROOT / 'manifests/browser.lock.json') != lock_digest:

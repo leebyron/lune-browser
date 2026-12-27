@@ -1,5 +1,11 @@
 # Command-T bang suggestions
 
+## Helium 0.23.4.1 on Chromium 159
+
+Command-T and the address bar read searchable names and keywords from the Helium index alongside installed engines. Matching, displaying and selecting a bang must not materialize catalogue engines. Resolve a matching engine for submission and retain the scope when unavailable. The native model fixture counts engine lookups independently of the Chromium omnibox providers.
+
+## Previous behavior and validation
+
 Owner accepted the native preview on November 10, 2026, including completion-specific Backspace behavior. The feature is included in future main builds through signed platform input `inputs/command-bar-bangs-1/macos` at `51faf29296a2287b0b390a3d077606ebb08e6ae6`. Published releases retain their frozen inputs.
 
 ## Behavior

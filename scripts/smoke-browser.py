@@ -243,12 +243,16 @@ def check_ui(request, path, internal_icons=False, icon_hashes=None):
     wait_for('return !!document.querySelector("#privacy-page.visible");')
     privacy_choices = js("""return [...document.querySelectorAll('#privacy-page input')]
         .map(input => [input.id, input.checked]);""")
-    expected_privacy_choices = ['ublock.enabled', 'clean_tracking_links', 'noise.enabled',
-                                'global_privacy_control', 'enable_do_not_track']
-    assert privacy_choices == [[key + '-toggle', True] for key in expected_privacy_choices]
+    expected_privacy_choices = ['ublock.enabled',
+                                'clean_tracking_links', 'noise.enabled',
+                                'global_privacy_control', 'enable_do_not_track',
+                                'block_page_preloading']
+    assert privacy_choices == [[key + '-toggle', key != 'block_page_preloading']
+                               for key in expected_privacy_choices]
     js('document.querySelector("#setup-buttons button:last-child").click();')
     wait_for('return !!document.querySelector("#services-page.visible");')
     service_disclosure = js('return document.querySelector("#services-page").innerText;')
+    assert 'Support website push notifications' in service_disclosure
     service_links = js("""return [...document.querySelectorAll('#services-page .services-intro a')]
         .map(link => [link.textContent.trim(), link.href]);""")
     if service_links:
@@ -305,6 +309,21 @@ def check_settings(request, path):
     def set_pref(key, value):
         if js('const done = arguments[arguments.length-1]; chrome.settingsPrivate.setPref(arguments[0], arguments[1], "", done);', [key, value], True) is not True:
             raise RuntimeError('Failed to set test preference ' + key)
+
+    # Shared Settings rules must not flatten Lune's nested suggestion rows.
+    request('POST', path + '/url', {'url': 'chrome://settings/search'})
+    insets = wait('''
+        const rows = ['History', 'Bookmarks'].map(
+            kind => find('#localSuggestions' + kind + 'Toggle'));
+        if (!rows.every(el => el?.getClientRects().length)) return null;
+        return rows.map(el => getComputedStyle(el).paddingInlineStart);
+    ''')
+    assert insets == ['40px', '40px'], insets
+    result['local_suggestion_insets'] = insets
+    for unavailable in ('containers', 'privateSync'):
+        request('POST', path + '/url', {'url': 'chrome://settings/' + unavailable})
+        wait('return location.pathname === "/" && !!find("settings-ui");')
+    result['dormant_routes_redirected'] = True
 
     request('POST', path + '/url', {'url': 'chrome://settings/appearance'})
     minimal = 'find("#minimalLocationBar")'
@@ -371,9 +390,10 @@ def check_settings(request, path):
     wait('return find("#servicesCollapse")?.opened === false;')
     wait('const updates=find("#servicesUpdatesToggleButton"); return updates && updates.disabled && updates.getClientRects().length === 0;')
     assert js('return find("settings-helium-services-page").shadowRoot.querySelector("#updatesToggleButton") === null;')
-    controls = js('''return ["servicesToggleButton", "extProxyToggleButton", "bangToggleButton", "servicesUpdatesToggleButton", "filterlistToggleButton"].map(id => {
+    controls = js('''return ["servicesToggleButton", "extProxyToggleButton", "bangToggleButton", "servicesUpdatesToggleButton", "filterlistToggleButton", "connectivityCheckToggleButton", "webPushToggleButton"].map(id => {
       const el = find("#" + id); return {id, key: el?.pref?.key, checked: el?.checked};
     });''')
+    assert js('return find("#webPushToggleButton").label;') == 'Support website push notifications'
     assert all(control.get('key', '').startswith('helium.services.') for control in controls), controls
     origin = pref('helium.services.origin_override')
     js('const input = find("#heliumOriginOverride"); input.value="https://smoke.invalid/a"; input.dispatchEvent(new Event("change", {bubbles:true, composed:true}));')
@@ -388,7 +408,14 @@ def check_settings(request, path):
     assert services_entry == {'icon': 'helium-services:logo',
         'description': 'Manage what Helium services are allowed in your browser'}, services_entry
     privacy_rows = js('const page=find("settings-privacy-page"); return [...page.shadowRoot.querySelectorAll("cr-link-row, settings-toggle-button")].filter(el=>el.getClientRects().length).map(el=>el.id);')
-    assert privacy_rows[-1] == 'updatesToggleButton', privacy_rows
+    assert privacy_rows[-2:] == ['updatesToggleButton', 'blockPreloading'], privacy_rows
+    assert js('return find("#blockPreloading").subLabel;') == (
+        'Sites see fewer requests before you visit, but pages may load more slowly.')
+    wait('const el=find("#blockPreloading"); return !el.controlDisabled() && !el.checked && el.pref.value === 0;')
+    for expected in (2, 0):
+        js('find("#blockPreloading").click();')
+        wait('return find("#blockPreloading")?.pref?.value === ' + str(expected) + ';')
+        assert pref('net.network_prediction_options') == expected
     result['settings_port'] = {'noise_toggle_persisted_and_observed': True, 'consent_observed': True,
         'services_remained_disabled': True, 'service_controls': controls,
         'browser_update_control_on_privacy_root': True, 'services_entry': services_entry,

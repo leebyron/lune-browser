@@ -226,8 +226,8 @@ def archive_version(lock):
     if (lock['chromium_version'] != '159.0.8154.113'
             or port['archive_version'] != '159.0.8154.112'
             or port['chromium_commit'] != 'd5259508ce2741a8a95a777bc5322901f84ffbf2'
-            or lock['components']['macos']['tree'] != '019e41d75b29a1e070f8e4be877fd40fe4ee66b3'
-            or lock['components']['helium']['commit'] != '10c7f2eba089707c5dc8a3615f6fecd874ad5893'):
+            or lock['components']['macos']['tree'] != '9ef65ef4e3c05ac3ef0f545c992029f202cc9a0d'
+            or lock['components']['helium']['commit'] != 'e0dec38e483f4a459d9588dd5379bd1472618107'):
         raise ValueError('Unreviewed Chromium archive reconstruction')
     return port['archive_version']
 
@@ -526,6 +526,7 @@ def prepare(args):
 _root_dir="$1"
 source "$_root_dir/devutils/shared.sh"
 prepare_sources true
+python3 "$3" "$_src_dir"
 write_gn_args "$2" release
 cat >> "$_out_dir/args.gn" <<'GN'
 enable_sparkle=false
@@ -533,7 +534,7 @@ include_branded_entitlements=false
 GN
 gn_gen
 '''
-    run(['/bin/bash', '-c', shell, 'lune-prepare', dest, args.arch], cwd=dest, env=env)
+    run(['/bin/bash', '-c', shell, 'lune-prepare', dest, args.arch, str(ROOT / 'scripts/check_ublock_dns.py')], cwd=dest, env=env)
     write_json(state_path, {'lock_sha256': digest(LOCK), 'arch': args.arch,
                            'xcode': run(['xcodebuild', '-version'], capture=True, env=env).strip(),
                            'args_sha256': digest(dest / 'build/src/out/Default/args.gn')})

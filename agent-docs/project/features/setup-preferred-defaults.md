@@ -1,5 +1,11 @@
 # Preferred setup defaults
 
+## Helium 0.23.4.1 on Chromium 159
+
+Block page preloading appears last in Privacy in both Setup and Settings. It starts off on fresh profiles, which uses standard preloading. Turning it on disables preloading. Use Defaults selects standard. Preserve existing saved choices and retain the previous blocked default on upgrades without a saved choice. Managed values take precedence.
+
+## Previous behavior and validation
+
 Owner-accepted November 14, 2026 through `inputs/setup-defaults-1/macos` at `d819cd5a5adf9ed6ceb162b1edb063c6e3861ef4`. Selected for future main builds; published 26.1113.1 is unchanged.
 
 Custom Setup starts with the preferred selections used by Use defaults. Following every Next without edits produces the same preferences as Use defaults; importing data and installing a password manager still require separate choices. The existing service consent boundary remains at Next. Search suggestions appear selected for fresh profiles without changing the backing preference until Next or an explicit toggle. User choices, policy values and completed profiles retain their existing values. Back, reload and browser restart preserve opt-outs.

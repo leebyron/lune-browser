@@ -59,7 +59,7 @@ def inspect_app(app, product, arch, build=None):
     require(info.get('SUScheduledCheckInterval') == 86400, 'Wrong update interval')
     framework = app / 'Contents/Frameworks/Lune Framework.framework/Frameworks/Sparkle.framework'
     require(framework.is_dir(), 'Sparkle framework missing')
-    require(plist(framework / 'Resources/Info.plist')['CFBundleShortVersionString'] == '2.10.1',
+    require(plist(framework / 'Resources/Info.plist')['CFBundleShortVersionString'] == '2.11.1',
             'Wrong Sparkle framework version')
     if build is not None:
         require(info['CFBundleVersion'] == str(build), 'Wrong Lune release version')

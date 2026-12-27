@@ -106,9 +106,17 @@ struct BrowserView {
   BrowserView* GetActiveWebContents() { return this; }
   void Focus() { ++focused; }
 };
-struct TemplateURLService {};
+static int deferred_lookups = 0;
+struct TemplateURLService {
+  struct Guard {
+    Guard() { ++deferred_lookups; }
+    Guard(Guard&&) { ++deferred_lookups; }
+    ~Guard() { --deferred_lookups; }
+  };
+  Guard DeferBangCreation() { return Guard(); }
+};
 struct TemplateURLServiceFactory {
-  static TemplateURLService* GetForProfile(Profile*) { return nullptr; }
+  static TemplateURLService* GetForProfile(Profile*) { static TemplateURLService service; return &service; }
 };
 struct LocationBarModel {
   static LocationBarModel* From(BrowserView*) { static LocationBarModel model; return &model; }
@@ -146,7 +154,7 @@ enum class AutocompleteStopReason { kInteraction, kClobbered };
 struct AutocompleteController {
   int starts = 0, stops = 0;
   void Stop(AutocompleteStopReason) { ++stops; }
-  void Start(const AutocompleteInput&) { ++starts; }
+  void Start(const AutocompleteInput&) { assert(deferred_lookups == 1); ++starts; }
 };
 struct AutocompleteMatch {
   int type = 0;
@@ -312,6 +320,11 @@ int main() {
   [owner controlTextDidChange:nil];
   assert(owner->_scopeKeyword.empty());
   assert(owner->_autocomplete->starts == starts + 2);
+  assert(deferred_lookups == 0);
+  owner->_address.stringValue = @"!wi";
+  [owner controlTextDidChange:nil];
+  assert(owner->_autocomplete->starts == starts + 3);
+  assert(deferred_lookups == 0);
   assert(owner->_updates >= 10);
   owner->_address.stringValue = @"ex";
   [owner controlTextDidChange:nil];

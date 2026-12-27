@@ -11,7 +11,7 @@ parser.add_argument('--arch', choices=('arm64', 'x86_64'), required=True)
 args = parser.parse_args()
 source = args.source / 'chrome/browser/ui/helium/helium_command_bar_view_mac.mm'
 text = source.read_text()
-constants = text[text.index('constexpr int kShadowTopInset'):text.index('constexpr gfx::Insets')] + text[text.index('constexpr int kWidth'):text.index('// The native host handles clicks')]
+constants = text[text.index('constexpr int kShadowTopInset'):text.index('constexpr gfx::Insets')] + text[text.index('constexpr int kWidth'):text.index('bool HitsNewTabButton(')] + text[text.index('int CommandBarHeight('):text.index('// The native host handles clicks')]
 start = text.rindex('namespace {',0,text.index('constexpr CGFloat kCommandShadowBlur'))
 end = text.index('@interface HeliumCommandResults', start)
 # Compile the production material view without Chromium's unrelated dependencies.

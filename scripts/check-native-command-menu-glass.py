@@ -18,15 +18,24 @@ src = args.source
 arch = args.arch
 name='chrome/browser/ui/helium/helium_command_bar_view_mac.mm'
 text=(src/name).read_text()
-constants=text[text.index('constexpr int kShadowTopInset'):text.index('constexpr gfx::Insets')] + text[text.index('constexpr int kWidth'):text.index('// The native host handles clicks')]
+constants=text[text.index('constexpr int kShadowTopInset'):text.index('constexpr gfx::Insets')] + text[text.index('constexpr int kWidth'):text.index('bool HitsNewTabButton(')] + text[text.index('int CommandBarHeight('):text.index('// The native host handles clicks')]
 material=text[text.rindex('namespace {',0,text.index('constexpr CGFloat kCommandShadowBlur')):text.index('@interface HeliumCommandResults')]
 start=text.index('  if (@available(macOS 26, *)) {',text.index('HeliumCommandBarView::HeliumCommandBarView'))
 end=text.index('  if (!native_->material)',start)
 construction=text[start:end].replace('native_->material = material;','return material;')
 fixture=r'''
+namespace prefs { constexpr int kHeliumContentAwareChrome = 0; }
+namespace helium { NSColor* PrivateGlassTintColor() { return nil; } }
 static NSView* Create(BOOL dark, NSView* pane) {
  NSAppearance* appearance=[NSAppearance appearanceNamed:dark?NSAppearanceNameDarkAqua:NSAppearanceNameAqua];
- void* browser_view=nullptr;
+ // The regular-window fixture has no profile or private destination.
+ constexpr bool private_destination = false;
+ struct BrowserStub {
+   BrowserStub* GetProfile() { return this; }
+   BrowserStub* GetPrefs() { return this; }
+   bool GetBoolean(int) { return false; }
+ };
+ BrowserStub* browser_view=nullptr;
  CONSTRUCTION
  return nil;
 }

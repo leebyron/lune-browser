@@ -4,7 +4,7 @@
 Usage: check-setup-services.py OUTPUT_DIR EVIDENCE_DIR [--extension-fixture DIR]
 
 Uses fresh disposable profiles, a loopback-only ChromeDriver, and blocked external
-hostname resolution. The optional fixture directory contains a signed KeePassXC
+hostname resolution. Use --only cname for the isolated DNS alias check. The optional fixture directory contains a signed KeePassXC
 CRX, its manifest.json and icon.png; its bytes are hashed in the report. Native
 extension prompts are intentionally not bypassed: follow the
 printed instructions using the UI. No password-manager account or vault is used.
@@ -26,13 +26,16 @@ from browser_test_profiles import new_profile
 
 UBLOCK = 'blockjmkbacgjkknlgpkjjiijinjdanf'
 PASSWORD_MANAGER = 'oboonakemofpalcgghocfoadofidjkkk'
-HELIUM = ['ext_proxy', 'bangs', 'ublock_assets', 'component_updates']
+HELIUM = ['ext_proxy', 'bangs', 'ublock_assets', 'component_updates', 'web_push', 'connectivity_check']
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output', type=Path)
 parser.add_argument('evidence', type=Path)
 parser.add_argument('--extension-fixture', type=Path)
-parser.add_argument('--only', choices=['all', 'configuration', 'extension'], default='all')
+parser.add_argument('--previous-output', type=Path, help='Pre-update build for the upgrade suite')
+parser.add_argument('--only', choices=['all', 'configuration', 'extension', 'upgrade', 'cname'], default='all')
 args = parser.parse_args()
+if args.only == 'upgrade' and not args.previous_output:
+    parser.error('--only upgrade requires --previous-output')
 build = args.output.resolve()
 out = args.evidence.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -118,23 +121,31 @@ def nav_setup():
     wait(lambda: 'ublock.enabled' in prefs())
 
 
-def start(name, profile=None):
-    global session, setup_handle, inspector_handle
+def start(name, profile=None, *, binary_root=build, dns_fixture=None, headless=False):
+    global session, setup_handle, inspector_handle, executable, prior_links
+    executable = binary_root / "Lune.app/Contents/MacOS/Lune"
+    prior_links = executable.stat().st_nlink
     if profile is None:
         profile = new_profile('lune-services-' + name + '-')
         profiles.append(profile)
         (profile / 'Default').mkdir(parents=True)
         (profile / 'Default/Preferences').write_text('{}\n')
+    resolver = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+    if dns_fixture:
+        resolver += ', EXCLUDE *.example.test'
     result = wd('POST', '/session', {'capabilities': {'alwaysMatch': {
         # Close-warning coverage is performed manually outside ChromeDriver.
         'unhandledPromptBehavior': {'default': 'ignore', 'beforeUnload': 'ignore'},
-        'goog:chromeOptions': {'binary': str(build / 'Lune.app/Contents/MacOS/Lune'),
+        'goog:chromeOptions': {'binary': str(executable),
             'excludeSwitches': ['disable-background-networking'], 'args': [
+            *(['--headless=new'] if headless else []),
             '--disable-gpu', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
             '--use-mock-keychain', '--password-store=basic', '--window-size=1200,900',
             '--log-file=' + str(profile / (name + '-browser.log')),
             '--custom-update-server-url=http://127.0.0.1:1/',
-            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+            resolver,
+            *(['--headless=new', '--no-proxy-server',
+               '--ignore-certificate-errors-spki-list=' + dns_fixture.spki] if dns_fixture else []),
             f'--user-data-dir={profile}']}}}})
     session = '/session/' + result['sessionId']
     setup_handle = wd('GET', session + '/window')
@@ -149,6 +160,10 @@ def close():
     if session:
         wd('DELETE', session)
         session = None
+        # The macOS code-sign clone helper removes a hard link asynchronously
+        # after exit. Relaunching during cleanup can resolve Sparkle relative
+        # to a disappearing clone. Keep normal clone behavior for every run.
+        wait(lambda: executable.stat().st_nlink <= prior_links, timeout=10)
 
 
 def privacy():
@@ -190,6 +205,133 @@ def passed(name, data=True):
     print('PASS:', name, flush=True)
 
 
+def check_previous_setup(previous):
+    """Open Setup while the previous blocker's preference ownership changes."""
+    for case in ['defaults', 'one-off', 'all-off', 'unconfirmed']:
+        profile = start('previous-' + case, binary_root=previous, headless=True)
+        if case == 'defaults':
+            click('.welcome-actions .ghost')
+        elif case != 'unconfirmed':
+            services()
+            for key in (HELIUM[:4] if case == 'all-off' else ['ext_proxy']):
+                click(f'input[id="services.{key}-toggle"]')
+            next_step('data-import')
+            next_step('password-manager')
+            next_step('finish')
+            click('#setup-buttons button:last-child')
+        if case != 'unconfirmed':
+            wait_js("return location.href.includes('newtab') || location.href.includes('new-tab-page')")
+        close()
+        for attempt in range(3):
+            start(f'upgrade-{case}-{attempt}', profile, headless=True)
+            values = prefs()
+            assert values['services.user_consented'] == (case != 'unconfirmed'), values
+            assert values['services.future_enabled'] == (case == 'defaults'), values
+            if case != 'unconfirmed':
+                assert values['block_page_preloading'], values
+                for key in ('web_push', 'connectivity_check'):
+                    assert values['services.' + key] == (case == 'defaults'), values
+            # Replace the document repeatedly while the preference observer
+            # is attached. Each new page must get a fresh snapshot.
+            for _ in range(3):
+                nav_setup()
+                assert prefs()['services.future_enabled'] == (case == 'defaults')
+            close()
+        passed('upgrade_' + case)
+
+
+def check_preloading():
+    """Verify actual same-origin speculative requests with bundled uBlock active."""
+    received = []
+
+    class Page(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith('/next'):
+                received.append((self.path, self.headers.get('Sec-Purpose')))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            if self.path.startswith('/start'):
+                target = self.path.replace('/start', '/next')
+                rules = {'prefetch': [{'source': 'list', 'urls': [target],
+                                       'eagerness': 'immediate'}]}
+                self.wfile.write(('<script type="speculationrules">' +
+                                  json.dumps(rules) + '</script>').encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Page) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        try:
+            start('preload')
+            services()
+            wait(lambda: extensions().get(UBLOCK) is True)
+            for i, block in enumerate((False, True, False)):
+                if i:
+                    nav_setup()
+                    set_pref('block_page_preloading', block)
+                assert prefs()['block_page_preloading'] is block
+                wd('POST', session + '/url',
+                   {'url': f'http://127.0.0.1:{site.server_port}/start{i}'})
+                if block:
+                    time.sleep(2)
+                else:
+                    wait(lambda: (f'/next{i}', 'prefetch') in received)
+            assert received == [('/next0', 'prefetch'), ('/next2', 'prefetch')], received
+            passed('preloading_with_bundled_blocker', received)
+            close()
+        finally:
+            site.shutdown()
+
+
+def check_cname():
+    from ublock_cname_fixture import AliasServer
+
+    global server
+    server = AliasServer()
+    for enabled, alias in [(False, True), (True, False), (True, True)]:
+        name = f'cname-blocker-{enabled}-alias-{alias}'
+        server.alias = alias
+        server.lookups.clear()
+        server.requests.clear()
+        profile = new_profile('lune-cname-')
+        profiles.append(profile)
+        (profile / 'Default').mkdir()
+        (profile / 'Local State').write_text(json.dumps({
+            'dns_over_https': {'mode': 'secure',
+                               'templates': f'https://127.0.0.1:{server.server_port}/dns-query'},
+            'async_dns': {'enabled': True},
+        }))
+        (profile / 'Default/Preferences').write_text(json.dumps({'helium': {
+            'ublock': {'enabled': enabled, 'install_allowed': enabled},
+            'services': {'ublock_assets': False, 'user_consented': False},
+        }}))
+        start(name, profile, dns_fixture=server)
+        if enabled:
+            wd('POST', session + '/url', {'url': f'chrome-extension://{UBLOCK}/dashboard.html'})
+            wait_js('return !!document.querySelector("#dashboard-nav") && '
+                    '!document.body.classList.contains("notReady")')
+        wd('POST', session + '/url', {'url': f'https://shop.example.test:{server.server_port}/'})
+        result = js("""
+            const done = arguments[0];
+            Promise.all(['allowed', 'metrics'].map(host => new Promise(resolve => {
+              const script = document.createElement('script');
+              script.src = 'https://' + host + '.example.test:' + location.port + '/probe.js';
+              script.onload = () => resolve('loaded');
+              script.onerror = () => resolve('blocked');
+              document.body.append(script);
+            }))).then(done);
+        """, True)
+        expect_block = enabled and alias
+        assert result == ['loaded', 'blocked' if expect_block else 'loaded'], result
+        assert {'allowed.example.test', 'metrics.example.test'} <= server.lookups, server.lookups
+        expected = ['allowed.example.test'] + ([] if expect_block else ['metrics.example.test'])
+        assert sorted(server.requests) == expected, server.requests
+        passed(name, {'events': result, 'requests': sorted(server.requests)})
+        close()
+
+
 def varint(number):
     result = bytearray()
     while number > 127:
@@ -212,7 +354,67 @@ try:
             return False
 
     wait(driver_ready)
+    if args.only in ('all', 'cname'):
+        check_cname()
+        server.shutdown()
+        server.server_close()
+        server = None
+    if args.previous_output and args.only in ('all', 'upgrade'):
+        check_previous_setup(args.previous_output.resolve())
     if args.only in ('all', 'configuration'):
+        check_preloading()
+        for consent in (False, True):
+            for opted_out in (False, True):
+                profile = new_profile('lune-legacy-services-')
+                (profile / 'Default').mkdir()
+                old = dict(enabled=True, user_consented=consent,
+                           ext_proxy=True, bangs=not opted_out,
+                           ublock_assets=True, component_updates=True)
+                (profile / 'Default/Preferences').write_text(json.dumps({
+                    'helium': {'completed_onboarding': True, 'services': old},
+                    'profile': {'created_by_version': '159.0.8154.113'},
+                }))
+                start('legacy-services', profile)
+                values = prefs()
+                for key in ('future_enabled', 'web_push', 'connectivity_check'):
+                    assert values['services.' + key] == (consent and not opted_out), values
+                assert values['block_page_preloading'] is True
+                assert values['services.user_consented'] == consent
+                close()
+        passed('legacy_service_and_preloading_migration')
+
+        profile = start('all-on')
+        privacy()
+        assert prefs()['block_page_preloading'] is False
+        click('input[id="block_page_preloading-toggle"]')
+        next_step('services')
+        click('input[id="services.browser_updates-toggle"]')
+        click('input[id="search.suggest_enabled-toggle"]')
+        next_step('data-import')
+        assert prefs()['services.future_enabled'] is True
+        close()
+        start('all-on-restart', profile)
+        assert prefs()['services.future_enabled'] is True
+        assert prefs()['block_page_preloading'] is True
+        set_pref('block_page_preloading', False)
+        assert prefs()['block_page_preloading'] is False
+        close()
+        passed('local_choices_independent_of_future_services')
+
+        for service in HELIUM:
+            profile = start('omit-' + service)
+            services()
+            assert all(prefs()['services.' + key] for key in HELIUM)
+            click(f'input[id="services.{service}-toggle"]')
+            next_step('data-import')
+            assert prefs()['services.future_enabled'] is False
+            assert prefs()['services.enabled']
+            close()
+            start('omit-restart-' + service, profile)
+            assert prefs()['services.future_enabled'] is False
+            assert not prefs()['services.' + service]
+            close()
+        passed('single_opt_out_survives_restart_and_disables_future_defaults')
         profile = start('pending')
         blocker_absent()
         privacy()
@@ -306,6 +508,7 @@ try:
                 click('.welcome-actions .ghost')
                 wait_js("return location.href.includes('newtab') || location.href.includes('new-tab-page')")
                 nav_setup()
+                assert prefs()['services.future_enabled'] is True
             else:
                 privacy()
                 click('.setup-progress > button:nth-child(6)')
