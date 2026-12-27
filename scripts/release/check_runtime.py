@@ -96,7 +96,14 @@ def main():
                     selection = js("""const inputs=[...document.querySelectorAll('#services-page input')];
                         for(const input of inputs) if(input.checked)input.click();
                         return inputs.map(input=>({id:input.id,checked:input.checked}));""")
-                    assert len(selection) == 6 and all(not row['checked'] for row in selection), selection
+                    expected = {
+                        'services.browser_updates-toggle', 'search.suggest_enabled-toggle',
+                        'services.ext_proxy-toggle', 'services.bangs-toggle',
+                        'services.ublock_assets-toggle', 'services.component_updates-toggle',
+                        'services.web_push-toggle', 'services.connectivity_check-toggle',
+                    }
+                    assert sorted(row['id'] for row in selection) == sorted(expected), selection
+                    assert all(not row['checked'] for row in selection), selection
                     next_step()
                     for step in ('data-import', 'password-manager', 'finish'):
                         wait_for(f"return document.querySelector('#{step}-page.visible')")
