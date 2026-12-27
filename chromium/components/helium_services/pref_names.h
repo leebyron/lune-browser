@@ -13,6 +13,13 @@ inline constexpr char kHeliumSchemaVersion[] =
 inline constexpr char kHeliumDisableSchemaAlerts[] =
     "helium.services.disable_schema_alerts";
 
+inline constexpr char kHeliumTrackingQueryAsset[] =
+    "helium.tracking_query_asset";
+inline constexpr char kHeliumCleanTrackingLinksEnabled[] =
+    "helium.clean_tracking_links";
+inline constexpr char kHeliumTrackingQueryExcludedDomains[] =
+    "helium.tracking_query_excluded_domains";
+
 inline constexpr char kHeliumPrefPrefix[] = "helium.";
 
 inline constexpr char kHeliumServicesEnabled[] =

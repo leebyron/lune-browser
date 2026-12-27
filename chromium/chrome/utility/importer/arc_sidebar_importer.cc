@@ -13,6 +13,9 @@
 #include "base/files/file_util.h"
 #include "base/json/json_reader.h"
 #include "base/logging.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/values.h"
@@ -161,7 +164,7 @@ void WalkItem(const std::string& item_id,
 }
 
 struct SpaceInfo {
-  std::string id;
+  std::string title;
   std::string pinned_container_id;
 };
 
@@ -182,7 +185,12 @@ std::vector<SpaceInfo> ParseSpaces(const base::ListValue* spaces_list) {
     }
 
     SpaceInfo space;
-    space.id = *space_id;
+    if (const auto* title = space_dict->FindString("title")) {
+      space.title = base::TrimWhitespaceASCII(*title, base::TRIM_ALL);
+    }
+    if (space.title.empty() && space_id->contains("defaultPersonalSpaceID")) {
+      space.title = "Personal";
+    }
 
     const auto* container_ids = space_dict->FindList("containerIDs");
     if (container_ids) {
@@ -268,6 +276,19 @@ void ArcSidebarImporter::ImportBookmarksImpl() {
   }
 
   const auto* data_container = (*containers)[1].GetIfDict();
+  // Arc stores key/payload pairs. A Little Arc window can precede the
+  // global sidebar, so prefer the global payload over the first pair.
+  for (size_t i = 0; i + 1 < containers->size(); i += 2) {
+    const auto* key = (*containers)[i].GetIfDict();
+    if (!key || !key->FindDict("global")) {
+      continue;
+    }
+    const auto* payload = (*containers)[i + 1].GetIfDict();
+    if (payload && payload->FindList("items")) {
+      data_container = payload;
+      break;
+    }
+  }
   if (!data_container) {
     return;
   }
@@ -304,9 +325,17 @@ void ArcSidebarImporter::ImportBookmarksImpl() {
     }
   }
 
-  bool multiple_spaces = spaces.size() > 1;
-
+  const bool multiple_spaces = spaces.size() > 1;
+  std::unordered_set<std::string> space_titles;
   for (const auto& space : spaces) {
+    if (!space.title.empty()) {
+      space_titles.insert(space.title);
+    }
+  }
+  std::unordered_set<std::string> used_folder_names;
+
+  for (size_t i = 0; i < spaces.size(); ++i) {
+    const auto& space = spaces[i];
     if (space.pinned_container_id.empty()) {
       continue;
     }
@@ -318,11 +347,20 @@ void ArcSidebarImporter::ImportBookmarksImpl() {
 
     std::vector<std::u16string> path_parts;
     if (multiple_spaces) {
-      std::string space_name = space.id;
-      if (space_name.contains("defaultPersonalSpaceID")) {
-        space_name = "Personal";
+      std::string base_name = space.title;
+      if (base_name.empty()) {
+        base_name = base::StrCat({"Space ", base::NumberToString(i + 1)});
       }
-      path_parts.push_back(base::UTF8ToUTF16(space_name));
+      std::string folder_name = base_name;
+      // The bookmark writer reuses a folder for an identical path.
+      for (size_t suffix = 2;
+           (folder_name != space.title && space_titles.contains(folder_name)) ||
+           !used_folder_names.insert(folder_name).second;
+           ++suffix) {
+        folder_name =
+            base::StrCat({base_name, " (", base::NumberToString(suffix), ")"});
+      }
+      path_parts.push_back(base::UTF8ToUTF16(folder_name));
     }
 
     for (const auto& child_id : it->second.children_ids) {
