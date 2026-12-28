@@ -108,6 +108,10 @@ release. Defer drag detection to Chromium. A long hold or a drag restores
 the title and favicon and cancels the click. Preserve multi-selection.
 
 Start the editor at the tab, retain its favicon and select the full URL.
+When the address panel takes keyboard focus, keep the main browser window’s
+traffic lights active. Let them dim normally when another window or app
+takes focus, even if the address editor stays open.
+
 On a labeled left tab keep the icon and text fixed, allowing the panel
 to cross the window edge. If the display edge intervenes, animate the
 whole panel inward with its padding intact. Align result icons and text
@@ -144,6 +148,10 @@ buttons and that dragging the sidebar and window edges still resizes.
 On each side, drag from the empty slot before the menu and check that
 the window moves. Compare its right-click menu with the empty tab area.
 
+Run `scripts/check-address-traffic-lights.py <source> --arch <arch>` in a
+graphical session to compare the three native buttons during editing, in a
+footer panel and after switching windows.
+
 Run `scripts/check-native-address-morph.py <source> --arch <arch>` after
 generating the build files. It changes two results to five and then three
 with the list above and below the input. For visual review, click the
@@ -159,3 +167,7 @@ With two windows, hover the selected row in the background window and
 click it. Check that the title remains until the pointer exits and returns,
 then click the URL to edit. Repeat after switching apps while the URL is
 visible, and with the pointer over the favicon.
+
+[December 28 validation](../builds/2026-12-28-address-panel-traffic-lights.json)
+covers the accepted address panel appearance, strict source comparison and
+both architectures. Intel checks ran under Rosetta on Apple silicon.
