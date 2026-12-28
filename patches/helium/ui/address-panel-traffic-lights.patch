@@ -1,0 +1,75 @@
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -163,6 +163,7 @@
+ #include "components/omnibox/browser/location_bar_model.h"
+ #include "components/omnibox/browser/omnibox_pref_names.h"
+ #import "components/remote_cocoa/app_shim/bridged_content_view.h"
++#import "components/remote_cocoa/app_shim/browser_native_widget_window_mac.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+@@ -4205,6 +4206,11 @@
+ - (BOOL)canBecomeMainWindow { return NO; }
+ @end
+ 
++@interface HeliumAddressPanel : HeliumKeyablePanel <BrowserChromeEditingPanel>
++@end
++@implementation HeliumAddressPanel
++@end
++
+ // The window draws the shadow outside its bounds. An additional shadow
+ // on the material would be clipped to the panel's rectangular frame.
+ @interface HeliumFooterPanelSurface : HeliumGlassSurface
+@@ -6346,7 +6352,7 @@
+       _tabPageSymbol = helium::NativeMenuFallbackGlobe();
+     const auto font = GetSidebarFont(views::Label::GetDefaultFontList());
+     _address.font = (__bridge NSFont*)font.GetPrimaryFont().GetCTFont();
+-    _tabPanel = [[HeliumKeyablePanel alloc]
++    _tabPanel = [[HeliumAddressPanel alloc]
+         initWithContentRect:outer styleMask:NSWindowStyleMaskBorderless
+         backing:NSBackingStoreBuffered defer:NO];
+     _tabPanel.releasedWhenClosed = NO;
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
+@@ -7,6 +7,11 @@
+ 
+ #import "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
+ 
++// A child panel that edits the browser's own chrome can take keyboard
++// focus while its parent keeps the active window appearance.
++@protocol BrowserChromeEditingPanel
++@end
++
+ REMOTE_COCOA_APP_SHIM_EXPORT
+ @interface BrowserNativeWidgetWindow : NativeWidgetMacNSWindow
+ // When set to `YES`, the traffic lights will always be shown. When set to `NO`,
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
+@@ -17,6 +17,7 @@
+ }  // namespace
+ @interface NSWindow (PrivateBrowserNativeWidgetAPI)
+ + (Class)frameViewClassForStyleMask:(NSUInteger)windowStyle;
++- (BOOL)hasKeyAppearance;
+ @end
+ 
+ @interface NSThemeFrame (PrivateBrowserNativeWidgetAPI)
+@@ -172,6 +173,19 @@
+ 
+ // NSWindow (PrivateAPI) overrides.
+ 
++- (BOOL)hasKeyAppearance {
++  // Like NativeWidgetMacNSWindow, avoid querying UI state off the main thread.
++  // An editor can remain attached across app switches, so check live focus.
++  if (NSThread.isMainThread && NSApp.active && self.isMainWindow) {
++    NSWindow* key = NSApp.keyWindow;
++    if (key.parentWindow == self &&
++        [key conformsToProtocol:@protocol(BrowserChromeEditingPanel)]) {
++      return YES;
++    }
++  }
++  return [super hasKeyAppearance];
++}
++
+ + (Class)frameViewClassForStyleMask:(NSUInteger)windowStyle {
+   // - NSThemeFrame and its subclasses will be nil if it's missing at runtime.
+   if ([BrowserWindowFrame class])
